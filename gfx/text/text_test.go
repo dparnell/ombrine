@@ -179,6 +179,8 @@ func TestSyntheticBoldIsBolder(t *testing.T) {
 }
 
 func TestDrawTextMaskVsPath(t *testing.T) {
+	defer func(c float64) { SmallTextContrast = c }(SmallTextContrast)
+	SmallTextContrast = 0 // path fills use linear coverage
 	db := goOnlyDB()
 	f := db.Match([]string{"Go"}, 400, StyleNormal, 100)
 	run := Shape(f, 18, "Hello", ShapeOptions{})
@@ -314,6 +316,10 @@ func TestSegmentationWrappers(t *testing.T) {
 }
 
 func TestGoldenText(t *testing.T) {
+	// The reference predates the small-text contrast boost (see
+	// TestSmallTextContrast); render it with linear coverage.
+	defer func(c float64) { SmallTextContrast = c }(SmallTextContrast)
+	SmallTextContrast = 0
 	db := goOnlyDB()
 	img := image.NewRGBA(image.Rect(0, 0, 260, 120))
 	c := gfx.NewCanvas(img)

@@ -1,7 +1,6 @@
 package text
 
 import (
-	"math"
 	"unicode"
 	"unicode/utf8"
 
@@ -23,6 +22,31 @@ type ShapeOptions struct {
 	// the Bidi_Mirrored property are mirrored and glyphs are returned in
 	// visual (left-to-right) order.
 	RTL bool
+
+	// Features are OpenType feature settings applied after the defaults
+	// (CSS font-feature-settings, and the font-variant-* properties mapped
+	// through FeaturesForVariant). Value 0 disables a feature, 1 enables
+	// it, larger values select alternates.
+	Features []Feature
+	// Variations are variable-font axis settings (CSS
+	// font-variation-settings), applied on top of the instance FontDB.Match
+	// selected from font-weight/font-stretch/font-style.
+	Variations []Variation
+	// Language is a BCP 47 tag (the content language) used to select the
+	// OpenType language system; empty means the script default.
+	Language string
+}
+
+// Feature is one OpenType feature setting.
+type Feature struct {
+	Tag   string // 4-character OpenType feature tag, e.g. "liga", "smcp"
+	Value int    // 0 = off, 1 = on, n = alternate n
+}
+
+// Variation is one variable-font axis setting.
+type Variation struct {
+	Tag   string // 4-character axis tag, e.g. "wght", "wdth", "opsz"
+	Value float64
 }
 
 // Glyph is a positioned glyph.
@@ -33,6 +57,10 @@ type Glyph struct {
 	Cluster int     // byte offset in the source string of the character it renders
 	X, Y    float64 // pen position relative to the run origin (Y is a baseline shift)
 	Advance float64 // horizontal advance in px, including kerning and spacing
+	// XOffset, YOffset displace the glyph from its pen position (px, y
+	// down) without moving the pen: GPOS mark attachment, cursive
+	// attachment, superscript positioning. Drawn at X+XOffset, Y+YOffset.
+	XOffset, YOffset float64
 }
 
 // Glyphs is a shaped run in visual order.
@@ -56,7 +84,7 @@ func (gs Glyphs) Width() float64 {
 func (gs Glyphs) Path(origin geom.Point) *gfx.Path {
 	out := &gfx.Path{}
 	for _, g := range gs {
-		appendGlyphPath(out, g, origin.X+g.X, origin.Y+g.Y)
+		appendGlyphPath(out, g, origin.X+g.X+g.XOffset, origin.Y+g.Y+g.YOffset)
 	}
 	return out
 }
@@ -153,14 +181,9 @@ type fallbackFace interface {
 	FaceForRune(r rune) Face
 }
 
-// Shape converts s into positioned glyphs using face (a MatchedFace from
-// FontDB.Match provides per-character fallback), at size px. Cluster
-// indices are byte offsets into s. Newlines and other control characters
-// produce no glyphs; tabs render as spaces (layout handles tab stops).
-func Shape(face Face, size float64, s string, opts ShapeOptions) Glyphs {
-	if face == nil || !(size > 0) || math.IsInf(size, 0) {
-		return nil
-	}
+// shapeSimple is the per-character shaper used for faces that are not
+// backed by an OpenType font (cmap, pair kerning, simple ligatures).
+func shapeSimple(face Face, size float64, s string, opts ShapeOptions) Glyphs {
 	out := make(Glyphs, 0, utf8.RuneCountInString(s))
 	fb, _ := face.(fallbackFace)
 	primary := face

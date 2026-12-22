@@ -16,6 +16,7 @@ import (
 	"golang.org/x/image/math/fixed"
 
 	"browser/gfx"
+	"browser/gfx/text/ot"
 	"browser/internal/geom"
 )
 
@@ -110,6 +111,52 @@ type sfntFace struct {
 	kerns    map[uint32]float64
 
 	ligs ligatureTable // GSUB standard ligatures (read-only after load)
+
+	// data is the whole font file (shared, read-only) and index the face
+	// index inside a collection; used to read extra tables (layout,
+	// color, variations) that sfnt does not expose.
+	data  []byte
+	index int
+	dirMu sync.Mutex
+	dir   *sfntDir
+
+	// color font tables (COLR/CPAL, CBDT, sbix), parsed lazily; see colorglyph.go
+	colorOnce sync.Once
+	color     *colorTables
+
+	// variable fonts (see variable.go): vsh is the variation data shared
+	// with all instances (parsed lazily under vonce); vi is non-nil only
+	// for non-default instances.
+	vonce sync.Once
+	vsh   *varShared
+	vi    *varInst
+
+	otInst *ot.Font  // layout font with this instance's coordinates (otface.go)
+	fast   fastCache // lock-free Latin-1 cmap and advance caches (otface.go)
+}
+
+// rawTable returns the bytes of table tag of this face (a sub-slice of the
+// shared font data; do not modify), or nil if absent or larger than max.
+func (f *sfntFace) rawTable(tag string, max int) []byte {
+	if f == nil || f.data == nil {
+		return nil
+	}
+	f.dirMu.Lock()
+	if f.dir == nil {
+		d, err := openDir(bytes.NewReader(f.data), int64(len(f.data)), f.index)
+		if err != nil {
+			f.dirMu.Unlock()
+			return nil
+		}
+		f.dir = d
+	}
+	d := f.dir
+	f.dirMu.Unlock()
+	t, ok := d.tables[tag]
+	if !ok || int64(t.length) > int64(max) || int64(t.off)+int64(t.length) > int64(len(f.data)) {
+		return nil
+	}
+	return f.data[t.off : t.off+t.length : t.off+t.length]
 }
 
 // emPPEM is the pixels-per-em at which outlines and metrics are loaded
@@ -184,6 +231,7 @@ func newSFNTFace(data []byte, idx int, meta *fontMeta) (face *sfntFace, err erro
 	} else if meta.Oblique {
 		fc.style = StyleOblique
 	}
+	fc.data, fc.index = data, idx
 	fc.metrics = fc.computeMetrics(meta)
 	fc.ligs = loadLigatures(data, idx)
 	return fc, nil
@@ -297,10 +345,14 @@ func (f *sfntFace) GlyphIndex(r rune) (g GlyphID, ok bool) {
 	if f.cover != nil && !f.cover.contains(r) {
 		return 0, false
 	}
+	if v, ok := f.fast.glyph(r); ok {
+		return GlyphID(max(v, 0)), v > 0
+	}
 	f.mu.Lock()
 	v, hit := f.runeMap[r]
 	f.mu.Unlock()
 	if hit {
+		f.fast.setGlyph(r, v)
 		return GlyphID(max(v, 0)), v > 0
 	}
 	idx := int32(-1)
@@ -319,19 +371,28 @@ func (f *sfntFace) GlyphIndex(r rune) (g GlyphID, ok bool) {
 	}
 	f.runeMap[r] = idx
 	f.mu.Unlock()
+	f.fast.setGlyph(r, idx)
 	return GlyphID(max(idx, 0)), idx > 0
 }
 
 func (f *sfntFace) Advance(g GlyphID) float64 {
+	if v, ok := f.fast.advance(g); ok {
+		return v
+	}
 	f.mu.Lock()
 	v, hit := f.advances[g]
 	f.mu.Unlock()
 	if hit {
+		f.fast.setAdvance(g, v)
 		return v
 	}
 	adv := 0.0
 	func() {
 		defer func() { recover() }()
+		if a, ok := f.varAdvance(g); ok { // variable-font instance
+			adv = a
+			return
+		}
 		b := f.buf()
 		defer f.bufPool.Put(b)
 		a, err := f.f.GlyphAdvance(b, sfnt.GlyphIndex(g), f.ppem, font.HintingNone)
@@ -348,6 +409,7 @@ func (f *sfntFace) Advance(g GlyphID) float64 {
 	}
 	f.advances[g] = adv
 	f.mu.Unlock()
+	f.fast.setAdvance(g, adv)
 	return adv
 }
 
@@ -391,6 +453,9 @@ func (f *sfntFace) GlyphPath(g GlyphID) *gfx.Path {
 	p = &gfx.Path{}
 	func() {
 		defer func() { recover() }()
+		if f.varGlyphPath(g, p) { // variable-font instance
+			return
+		}
 		b := f.buf()
 		defer f.bufPool.Put(b)
 		segs, err := f.f.LoadGlyph(b, sfnt.GlyphIndex(g), f.ppem, nil)

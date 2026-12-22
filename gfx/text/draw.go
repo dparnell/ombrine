@@ -26,6 +26,7 @@ type maskKey struct {
 	sub   uint8
 	bold  bool
 	obliq bool
+	tune  uint16 // small-text contrast setting the mask was built with
 }
 
 type maskCache struct {
@@ -40,6 +41,10 @@ var glyphMasks = &maskCache{m: map[maskKey]*image.Alpha{}}
 func glyphMask(f Face, g GlyphID, devSize float64, sub int) *image.Alpha {
 	bold, obl := syntheticFlags(f)
 	key := maskKey{face: f.ID(), gid: g, size: int32(math.Round(devSize * 16)), sub: uint8(sub), bold: bold, obliq: obl}
+	lut := smallTextLUT(devSize)
+	if lut != nil {
+		key.tune = uint16(lut[128]) | 1<<8
+	}
 	glyphMasks.mu.Lock()
 	m, ok := glyphMasks.m[key]
 	glyphMasks.mu.Unlock()
@@ -63,6 +68,11 @@ func glyphMask(f Face, g GlyphID, devSize float64, sub int) *image.Alpha {
 			r = r.Intersect(image.Rect(-2*maxMaskGlyphPx, -2*maxMaskGlyphPx, 2*maxMaskGlyphPx, 2*maxMaskGlyphPx))
 		}
 		mask = gfx.RasterizeMask(tp, geom.Identity, gfx.NonZero, r)
+		if lut != nil {
+			for i, a := range mask.Pix {
+				mask.Pix[i] = lut[a]
+			}
+		}
 	}
 	glyphMasks.mu.Lock()
 	if len(glyphMasks.m) >= maxMaskCacheLen {
@@ -73,12 +83,71 @@ func glyphMask(f Face, g GlyphID, devSize float64, sub int) *image.Alpha {
 	return mask
 }
 
+// SmallTextContrast is the coverage boost applied to glyph masks of
+// small text (0 disables it). Skia on Linux, which Chrome uses, renders
+// text with gamma 1.2 and contrast 0.2 against linear coverage, so thin
+// stems at 12-14px look darker and crisper than plain linear coverage.
+// The boost is full up to smallTextFull px and fades out at smallTextMax px.
+// Change it only between frames: masks are cached per setting.
+var SmallTextContrast = 0.25
+
+const (
+	smallTextFull = 14.0
+	smallTextMax  = 24.0
+)
+
+var smallLUTs struct {
+	mu   sync.Mutex
+	key  float64
+	luts [11]*[256]uint8 // by fade step
+}
+
+// smallTextLUT returns the coverage curve for devSize, or nil for none.
+func smallTextLUT(devSize float64) *[256]uint8 {
+	c := SmallTextContrast
+	if !(c > 0) || devSize >= smallTextMax {
+		return nil
+	}
+	c = math.Min(c, 1)
+	step := 10
+	if devSize > smallTextFull {
+		step = int(math.Round(10 * (smallTextMax - devSize) / (smallTextMax - smallTextFull)))
+	}
+	if step <= 0 {
+		return nil
+	}
+	smallLUTs.mu.Lock()
+	defer smallLUTs.mu.Unlock()
+	if smallLUTs.key != c {
+		smallLUTs.key = c
+		smallLUTs.luts = [11]*[256]uint8{}
+	}
+	if l := smallLUTs.luts[step]; l != nil {
+		return l
+	}
+	k := c * float64(step) / 10
+	l := new([256]uint8)
+	for i := range l {
+		a := float64(i) / 255
+		// gamma lift of partial coverage plus a contrast S-curve that
+		// keeps 0 and 1 fixed.
+		g := math.Pow(a, 1/(1+k))
+		s := g + k*g*(1-g)*(g-0.5)*2
+		l[i] = uint8(math.Round(255 * math.Max(0, math.Min(1, s))))
+	}
+	smallLUTs.luts[step] = l
+	return l
+}
+
 // DrawText fills the glyphs of run with paint, the run's baseline origin
 // at origin (user space), honoring the canvas transform, clip, alpha,
 // operator and shadow. Unrotated text uses cached subpixel-positioned
 // coverage masks; other transforms fill the outlines.
 func DrawText(c *gfx.Canvas, run ShapedRun, origin geom.Point, paint gfx.Paint) {
 	if len(run) == 0 {
+		return
+	}
+	if drawColorRun(c, run, origin, paint) { // color glyphs (colorglyph.go)
 		return
 	}
 	m := c.Transform()
@@ -117,8 +186,8 @@ func drawMasked(c *gfx.Canvas, run ShapedRun, origin geom.Point, paint gfx.Paint
 		if g.Face == nil {
 			continue
 		}
-		x := m.E + s*(origin.X+g.X)
-		y := m.F + s*(origin.Y+g.Y)
+		x := m.E + s*(origin.X+g.X+g.XOffset)
+		y := m.F + s*(origin.Y+g.Y+g.YOffset)
 		if !finite(x) || !finite(y) || math.Abs(x) > 1<<24 || math.Abs(y) > 1<<24 {
 			continue
 		}
@@ -192,4 +261,5 @@ func ClearGlyphCache() {
 	glyphMasks.mu.Lock()
 	clear(glyphMasks.m)
 	glyphMasks.mu.Unlock()
+	clearBitmapCache()
 }

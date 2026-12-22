@@ -49,6 +49,7 @@ type faceEntry struct {
 	face     *sfntFace
 	loadErr  error
 	metaInfo fontMeta
+	vax      *entryAxes // variable-font axes (variable.go); nil if static
 }
 
 // FontDB indexes font faces and implements CSS font matching. It is safe
@@ -120,6 +121,9 @@ var fallbackFamilies = []string{
 	"Noto Serif CJK SC", "WenQuanYi Zen Hei", "Droid Sans Fallback", "AR PL UMing CN",
 	"Noto Sans Symbols", "Noto Sans Symbols2", "Noto Sans Math", "Noto Emoji", "Symbola",
 	"FreeSerif", "FreeSans", "DejaVu Serif", "Liberation Sans",
+	// last resort for pictographs no outline font covers; clusters with
+	// emoji presentation pick the color font first (shaping.go itemize)
+	"Noto Color Emoji",
 }
 
 // DefaultFontDirs are scanned for system fonts.
@@ -259,11 +263,10 @@ func (db *FontDB) indexFile(path string) {
 		if err != nil {
 			continue
 		}
-		// only outline fonts sfnt can render
-		if _, ok := d.tables["glyf"]; !ok {
-			if _, ok := d.tables["CFF "]; !ok {
-				continue
-			}
+		// only outline fonts sfnt can render, or color fonts (bitmap-only
+		// emoji fonts such as Noto Color Emoji have CBDT but no outlines)
+		if !hasRenderableGlyphs(d) {
+			continue
 		}
 		m, err := readMeta(d)
 		if err != nil || m.Family == "" {
@@ -275,6 +278,9 @@ func (db *FontDB) indexFile(path string) {
 			e.style = StyleItalic
 		} else if m.Oblique {
 			e.style = StyleOblique
+		}
+		if fv, err := d.table("fvar", 1<<16); err == nil {
+			e.applyVarAxes(fv) // variable font: weight/stretch ranges from axes
 		}
 		db.addEntry(e)
 	}
@@ -385,7 +391,7 @@ func matchInFamily(faces []*faceEntry, weight int, style Style, stretch int) *fa
 	}[style]
 	cands = narrow(cands, func(e *faceEntry) float64 {
 		for i, s := range order {
-			if e.style == s {
+			if entryHasStyle(e, s) {
 				return float64(i)
 			}
 		}
@@ -500,13 +506,21 @@ func (db *FontDB) familyFaces(key string) []*faceEntry {
 }
 
 // faceFor returns a usable Face for an entry with synthesis applied.
-func (db *FontDB) faceFor(e *faceEntry, weight int, style Style) Face {
+func (db *FontDB) faceFor(e *faceEntry, weight int, style Style, stretch int) Face {
 	f := db.load(e)
 	if f == nil {
 		return nil
 	}
 	bold := weight >= 600 && e.wmax < 600 && e.weight <= 500
 	obl := style != StyleNormal && e.style == StyleNormal
+	if e.vax != nil { // variable font: instance at the requested weight/width/style
+		var vf Face
+		vf, bold, obl = varFaceFor(e, f, weight, style, stretch, bold, obl)
+		if bold || obl {
+			return &synthFace{Face: vf, bold: bold, oblique: obl}
+		}
+		return vf
+	}
 	if bold || obl {
 		return &synthFace{Face: f, bold: bold, oblique: obl}
 	}
@@ -532,14 +546,14 @@ func (db *FontDB) Match(families []string, weight int, style Style, stretch int)
 			continue
 		}
 		e := matchInFamily(faces, weight, style, stretch)
-		if f := db.faceFor(e, weight, style); f != nil {
+		if f := db.faceFor(e, weight, style, stretch); f != nil {
 			mf.list = append(mf.list, f)
 		}
 	}
 	// UA default, then the guaranteed Go fallback.
 	for _, fam := range []string{db.DefaultFamily, "Go"} {
 		if faces := db.lookupFamily(fam); len(faces) > 0 {
-			if f := db.faceFor(matchInFamily(faces, weight, style, stretch), weight, style); f != nil {
+			if f := db.faceFor(matchInFamily(faces, weight, style, stretch), weight, style, stretch); f != nil {
 				mf.list = append(mf.list, f)
 			}
 		}
@@ -562,7 +576,7 @@ func (db *FontDB) fallbackFor(r rune, weight int, style Style, stretch int) Face
 		if e == nil {
 			return nil
 		}
-		return db.faceFor(e, weight, style)
+		return db.faceFor(e, weight, style, stretch)
 	}
 	if len(db.fallback) > 1<<14 {
 		clear(db.fallback)
@@ -607,7 +621,7 @@ func (db *FontDB) fallbackFor(r rune, weight int, style Style, stretch int) Face
 	if found == nil {
 		return nil
 	}
-	return db.faceFor(found, weight, style)
+	return db.faceFor(found, weight, style, stretch)
 }
 
 // Families returns the sorted list of known family names (scanning system
@@ -684,6 +698,7 @@ func (db *FontDB) AddWebFont(family string, data []byte, desc WebFontDescriptor)
 	if e.unicode != nil {
 		face.cover = e.unicode
 	}
+	e.vax = face.entryAxes() // variable web font: Match instances it within the descriptor ranges
 	db.mu.Lock()
 	db.addEntry(e)
 	e.face = face

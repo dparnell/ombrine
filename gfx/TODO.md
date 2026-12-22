@@ -38,20 +38,52 @@
 - Mask clips (`ClipPath`) are stored as 8-bit coverage over the clip bounds.
 
 ## gfx/text
-- No GSUB: ligatures, contextual alternates, small-caps synthesis, and complex-script shaping
-  (Arabic joining, Indic reordering) are not implemented; Arabic renders isolated forms.
-  Mark positioning relies on the font's zero-advance marks (no GPOS mark attachment).
-- Kerning uses x/image/font/sfnt (GPOS pair adjustment "kern" feature for latn/DFLT, or the
-  kern table). Go fonts have no kerning data.
-- Variable fonts (fvar/gvar) are not supported by sfnt: web-font weight ranges select the
-  default instance; color fonts (COLR/CBDT/sbix emoji) render nothing / outline fallback only.
-- No hinting; small text is unhinted grayscale AA (no gamma/contrast boost, no LCD AA).
+- Shaping is an OpenType engine in gfx/text/ot. It covers:
+  - GSUB 1-8 and GPOS 1-9 with GDEF classes and mark filtering sets;
+  - script/language selection, FeatureVariations, and the default features
+    per script plus ShapeOptions.Features;
+  - Arabic/Syriac/N'Ko, Hebrew, Thai/Lao, Hangul, Indic (deva/beng/guru/
+    gujr/orya/taml/telu/knda/mlym, new and old spec), Khmer, Myanmar, and a
+    USE subset (Sinhala, Tibetan, Javanese, ...);
+  - normalization, fallback mark positioning, and legacy `kern` when there
+    is no GPOS kern.
+  Budgets: operations ≤ max(16384, 64·n), buffer ≤ max(8192, 32·n),
+  nesting 16, context 64, digest build ≤ 4M entries. recover() falls back
+  to cmap+advance shaping.
+- Gaps against HarfBuzz:
+  - no AAT (morx/kerx) and no Graphite;
+  - the USE category table is derived from Indic_Syllabic_Category, not
+    HarfBuzz's generated USE table, so rare scripts can cluster differently;
+  - no Arabic MCM reordering (modifier combining marks);
+  - no vertical shaping (vert/vrt2, vertical origins);
+  - no `aalt`/random alternates UI;
+  - mark fallback positioning is basic (no per-class tables);
+  - Myanmar has no pre-base reordering of kinzi;
+  - Indic Telugu/Kannada split matras and Malayalam dot-reph are not tested
+    because no installed font covers them.
+- Variable fonts (gfx/text/otvar): fvar/avar/gvar/HVAR (glyf outlines
+  only). CFF2 is not supported, and neither are MVAR (metrics) or VVAR.
+  GPOS/GDEF device deltas use the GDEF ItemVariationStore.
+- Color fonts (gfx/text/otcolor): COLR v0/v1 + CPAL, CBDT/CBLC, sbix
+  (PNG). SVG-in-OpenType is not supported.
+- Emoji: grapheme-level clusters (ZWJ, VS15/16, modifiers, tags, regional
+  indicator pairs, keycaps), UTS #51 presentation, and a color-font
+  fallback (the generic "emoji" family, then fallbackFamilies).
+- Small text (< 24px) gets a gamma/contrast boost on glyph masks
+  (`SmallTextContrast`, default 0.25, 0 = linear coverage), so stems look
+  closer to Skia on Linux. Path-rendered (rotated) text is not boosted.
+  There is no hinting and no LCD AA.
 - Glyph masks are positioned at 1/4 px horizontally and whole pixels vertically for
   unrotated text (path rendering otherwise); cache is a global 8192-entry map, cleared when full.
 - Synthetic bold does not widen advances.
 - Fallback search reads cmap coverage of every indexed system face lazily (one-time cost
   on the first uncovered character); results cached per (rune, weight, style).
 - Vertical text (writing-mode vertical-*) metrics/rotation not implemented.
+- face.go still parses the legacy GSUB ligature table at load (gsub.go).
+  It is used only by shapeSimple (non-sfnt faces) and could be made lazy.
+- Benchmark: a 10k-char Latin paragraph (DejaVu Sans, kerning plus
+  ligatures) takes about 3.2 ms CPU, single-threaded
+  (BenchmarkShapeLatin10k).
 
 ## gfx/text/segment (from its author)
 - Bidi L1 trailing-whitespace reset is applied per paragraph, not per laid-out line; layout
@@ -74,3 +106,17 @@
 - Turbulence verified by sanity tests only (no reference image).
 - Single-threaded; Morphology vertical pass is cache-unfriendly.
 - No feImage, filter region or primitive-chain resolution (svg package).
+
+## Performance notes (engine pipeline benchmark)
+
+- `Canvas.ClipPath` always allocates a full `w*h` coverage mask for the
+  intersection of the clip box and the path bounds, then scans it for the
+  nonzero box and for "fully opaque". For an even-odd path made of a huge
+  rectangle with a small hole (layout's outer box-shadow clip) that is a
+  canvas-sized mask per call: 70% of paint allocations on the engine
+  stress page (layout/TODO.md "Performance hot spots" 1 has the layout
+  fix). A span/RLE clip representation, or a fast path for
+  "rectangle minus a rounded rectangle", would make such clips cheap.
+- (resolved) gfx/text `sfntFace.ligatures` lookups: sfnt faces now shape
+  through gfx/text/ot, which uses digest-filtered lookups and lock-free
+  cmap and advance caches for Latin-1.
