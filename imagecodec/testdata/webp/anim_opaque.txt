@@ -1,0 +1,3 @@
+frames 3
+loop 0
+durations 10 20 30

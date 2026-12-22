@@ -1,0 +1,738 @@
+package text
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+
+	"golang.org/x/image/font/gofont/gobold"
+	"golang.org/x/image/font/gofont/gobolditalic"
+	"golang.org/x/image/font/gofont/goitalic"
+	"golang.org/x/image/font/gofont/gomedium"
+	"golang.org/x/image/font/gofont/gomediumitalic"
+	"golang.org/x/image/font/gofont/gomono"
+	"golang.org/x/image/font/gofont/gomonobold"
+	"golang.org/x/image/font/gofont/gomonobolditalic"
+	"golang.org/x/image/font/gofont/gomonoitalic"
+	"golang.org/x/image/font/gofont/goregular"
+	"golang.org/x/image/font/gofont/gosmallcaps"
+	"golang.org/x/image/font/gofont/gosmallcapsitalic"
+
+	"browser/gfx"
+	"browser/gfx/text/woff"
+)
+
+// faceEntry is one indexed face (embedded, system or web).
+type faceEntry struct {
+	family   string // display family name
+	key      string // normalized family key
+	weight   int
+	wmax     int // weight range max (web fonts may declare ranges)
+	style    Style
+	stretch  int
+	smax     int
+	path     string
+	index    int
+	data     []byte // in-memory font (embedded/web)
+	size     int64
+	cover    runeRanges // nil = not loaded yet
+	coverOK  bool
+	unicode  runeRanges // CSS unicode-range restriction (web fonts)
+	origin   int        // 0 embedded, 1 system, 2 web
+	seq      int
+	face     *sfntFace
+	loadErr  error
+	metaInfo fontMeta
+}
+
+// FontDB indexes font faces and implements CSS font matching. It is safe
+// for concurrent use.
+type FontDB struct {
+	mu       sync.Mutex
+	entries  []*faceEntry
+	byKey    map[string][]*faceEntry
+	scanned  bool
+	dirs     []string
+	system   bool
+	coverIdx bool // coverage of all system fonts loaded
+	fallback map[fallbackKey]*faceEntry
+	seq      int
+	// DefaultFamily is used when no family in a list matches (CSS UA default).
+	DefaultFamily string
+}
+
+type fallbackKey struct {
+	r      rune
+	weight int
+	style  Style
+}
+
+// Generic family preferences (first available wins; Go fonts are the
+// guaranteed last resort).
+var genericFamilies = map[string][]string{
+	"serif":      {"DejaVu Serif", "Liberation Serif", "Noto Serif", "FreeSerif", "Times New Roman", "Tinos", "Nimbus Roman", "Go"},
+	"sans-serif": {"DejaVu Sans", "Liberation Sans", "Noto Sans", "FreeSans", "Arial", "Arimo", "Nimbus Sans", "Lato", "Go"},
+	"monospace":  {"DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono", "FreeMono", "Courier New", "Cousine", "Nimbus Mono PS", "Go Mono"},
+	"cursive":    {"Comic Neue", "Comic Sans MS", "URW Chancery L", "Z003", "DejaVu Serif", "Go"},
+	"fantasy":    {"Impact", "Quicksand", "DejaVu Sans", "Go"},
+	"system-ui":  {"Noto Sans", "DejaVu Sans", "Liberation Sans", "Lato", "Go"},
+	"math":       {"Noto Sans Math", "DejaVu Math TeX Gyre", "STIX Two Math", "FreeSerif", "DejaVu Serif", "Go"},
+	"emoji":      {"Noto Color Emoji", "Noto Emoji", "Symbola", "DejaVu Sans", "Go"},
+	"fangsong":   {"Noto Serif CJK SC", "AR PL UMing CN", "Noto Serif", "Go"},
+}
+
+var genericAliases = map[string]string{
+	"ui-sans-serif": "sans-serif", "ui-serif": "serif", "ui-monospace": "monospace", "ui-rounded": "sans-serif",
+	"-apple-system": "system-ui", "blinkmacsystemfont": "system-ui",
+}
+
+// Common web font names mapped to metric-compatible or similar Linux fonts
+// when the named font is not installed.
+var familyAliases = map[string][]string{
+	"arial":           {"Liberation Sans", "Arimo", "DejaVu Sans"},
+	"helvetica":       {"Liberation Sans", "Nimbus Sans", "Arimo", "DejaVu Sans"},
+	"helvetica neue":  {"Liberation Sans", "Nimbus Sans", "DejaVu Sans"},
+	"times new roman": {"Liberation Serif", "Tinos", "Nimbus Roman", "DejaVu Serif"},
+	"times":           {"Liberation Serif", "Nimbus Roman", "DejaVu Serif"},
+	"courier new":     {"Liberation Mono", "Cousine", "Nimbus Mono PS", "DejaVu Sans Mono"},
+	"courier":         {"Liberation Mono", "Nimbus Mono PS", "DejaVu Sans Mono"},
+	"verdana":         {"DejaVu Sans"},
+	"tahoma":          {"DejaVu Sans"},
+	"georgia":         {"Gelasio", "DejaVu Serif"},
+	"segoe ui":        {"Noto Sans", "DejaVu Sans"},
+	"roboto":          {"Noto Sans", "DejaVu Sans"},
+	"consolas":        {"DejaVu Sans Mono", "Liberation Mono"},
+	"menlo":           {"DejaVu Sans Mono"},
+	"monaco":          {"DejaVu Sans Mono"},
+	"sf mono":         {"DejaVu Sans Mono"},
+}
+
+// Fonts tried (in order) for characters no listed family supports.
+var fallbackFamilies = []string{
+	"DejaVu Sans", "Noto Sans", "Noto Sans CJK SC", "Noto Sans CJK JP", "Noto Sans CJK KR", "Noto Sans CJK TC",
+	"Noto Serif CJK SC", "WenQuanYi Zen Hei", "Droid Sans Fallback", "AR PL UMing CN",
+	"Noto Sans Symbols", "Noto Sans Symbols2", "Noto Sans Math", "Noto Emoji", "Symbola",
+	"FreeSerif", "FreeSans", "DejaVu Serif", "Liberation Sans",
+}
+
+// DefaultFontDirs are scanned for system fonts.
+func DefaultFontDirs() []string {
+	dirs := []string{"/usr/share/fonts", "/usr/local/share/fonts"}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		dirs = append(dirs, filepath.Join(home, ".fonts"), filepath.Join(home, ".local", "share", "fonts"))
+	}
+	return dirs
+}
+
+// NewFontDB returns a database containing the embedded Go fonts. System
+// fonts from DefaultFontDirs are indexed lazily on the first lookup that
+// needs them.
+func NewFontDB() *FontDB {
+	db := &FontDB{byKey: map[string][]*faceEntry{}, dirs: DefaultFontDirs(), system: true,
+		fallback: map[fallbackKey]*faceEntry{}, DefaultFamily: "serif"}
+	for _, ef := range []struct {
+		data   []byte
+		family string
+		weight int
+		style  Style
+	}{
+		{goregular.TTF, "Go", 400, StyleNormal},
+		{goitalic.TTF, "Go", 400, StyleItalic},
+		{gomedium.TTF, "Go", 500, StyleNormal},
+		{gomediumitalic.TTF, "Go", 500, StyleItalic},
+		{gobold.TTF, "Go", 700, StyleNormal},
+		{gobolditalic.TTF, "Go", 700, StyleItalic},
+		{gomono.TTF, "Go Mono", 400, StyleNormal},
+		{gomonoitalic.TTF, "Go Mono", 400, StyleItalic},
+		{gomonobold.TTF, "Go Mono", 700, StyleNormal},
+		{gomonobolditalic.TTF, "Go Mono", 700, StyleItalic},
+		{gosmallcaps.TTF, "Go Smallcaps", 400, StyleNormal},
+		{gosmallcapsitalic.TTF, "Go Smallcaps", 400, StyleItalic},
+	} {
+		db.addEntry(&faceEntry{family: ef.family, weight: ef.weight, style: ef.style, stretch: 100, data: ef.data, origin: 0})
+	}
+	return db
+}
+
+// SetSystemFontDirs replaces the directories scanned for system fonts
+// (nil disables system fonts). Must be called before the first lookup.
+func (db *FontDB) SetSystemFontDirs(dirs []string) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	db.dirs = dirs
+	db.system = len(dirs) > 0
+	db.scanned = false
+}
+
+func normKey(s string) string {
+	s = strings.TrimSpace(strings.ToLower(s))
+	s = strings.Trim(s, `"'`)
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func (db *FontDB) addEntry(e *faceEntry) {
+	if e.wmax == 0 {
+		e.wmax = e.weight
+	}
+	if e.stretch == 0 {
+		e.stretch = 100
+	}
+	if e.smax == 0 {
+		e.smax = e.stretch
+	}
+	e.key = normKey(e.family)
+	db.seq++
+	e.seq = db.seq
+	db.entries = append(db.entries, e)
+	db.byKey[e.key] = append(db.byKey[e.key], e)
+}
+
+// ensureScanned indexes system fonts once. Caller holds db.mu.
+func (db *FontDB) ensureScanned() {
+	if db.scanned {
+		return
+	}
+	db.scanned = true
+	if !db.system {
+		return
+	}
+	const maxFiles = 20000
+	n := 0
+	seen := map[string]bool{}
+	for _, dir := range db.dirs {
+		filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				if d != nil && d.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			if d.IsDir() {
+				if strings.Count(path, string(os.PathSeparator))-strings.Count(dir, string(os.PathSeparator)) > 8 {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			if n >= maxFiles {
+				return fs.SkipAll
+			}
+			ext := strings.ToLower(filepath.Ext(path))
+			if ext != ".ttf" && ext != ".otf" && ext != ".ttc" && ext != ".otc" {
+				return nil
+			}
+			real, err := filepath.EvalSymlinks(path)
+			if err != nil || seen[real] {
+				return nil
+			}
+			seen[real] = true
+			n++
+			db.indexFile(real)
+			return nil
+		})
+	}
+}
+
+func (db *FontDB) indexFile(path string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.Size() > maxFontBytes || st.Size() < 12 {
+		return
+	}
+	defer func() { recover() }()
+	cnt, err := numFontsInFile(f, st.Size())
+	if err != nil {
+		return
+	}
+	for i := 0; i < cnt; i++ {
+		d, err := openDir(f, st.Size(), i)
+		if err != nil {
+			continue
+		}
+		// only outline fonts sfnt can render
+		if _, ok := d.tables["glyf"]; !ok {
+			if _, ok := d.tables["CFF "]; !ok {
+				continue
+			}
+		}
+		m, err := readMeta(d)
+		if err != nil || m.Family == "" {
+			continue
+		}
+		e := &faceEntry{family: m.Family, weight: m.Weight, stretch: widthClassToPercent(m.Width), path: path, index: i,
+			size: st.Size(), origin: 1, metaInfo: m}
+		if m.Italic {
+			e.style = StyleItalic
+		} else if m.Oblique {
+			e.style = StyleOblique
+		}
+		db.addEntry(e)
+	}
+}
+
+// load returns the parsed face of e. Caller holds db.mu.
+func (db *FontDB) load(e *faceEntry) *sfntFace {
+	if e.face != nil || e.loadErr != nil {
+		return e.face
+	}
+	data := e.data
+	if data == nil {
+		b, err := os.ReadFile(e.path)
+		if err != nil {
+			e.loadErr = err
+			return nil
+		}
+		data = b
+	}
+	var meta *fontMeta
+	if e.origin == 1 {
+		meta = &e.metaInfo
+	}
+	f, err := newSFNTFace(data, e.index, meta)
+	if err != nil {
+		e.loadErr = err
+		return nil
+	}
+	// The DB's view of the face wins (web font descriptors, embedded names).
+	f.family = e.family
+	f.weight = e.weight
+	f.style = e.style
+	f.stretch = e.stretch
+	if e.unicode != nil {
+		f.cover = e.unicode
+	}
+	e.face = f
+	return f
+}
+
+// coverage returns the cmap coverage of e (loading it lazily).
+func (db *FontDB) coverage(e *faceEntry) runeRanges {
+	if e.coverOK {
+		return e.cover
+	}
+	e.coverOK = true
+	func() {
+		defer func() { recover() }()
+		var d *sfntDir
+		var err error
+		if e.data != nil {
+			d, err = openDir(bytes.NewReader(e.data), int64(len(e.data)), e.index)
+		} else {
+			f, ferr := os.Open(e.path)
+			if ferr != nil {
+				return
+			}
+			defer f.Close()
+			d, err = openDir(f, e.size, e.index)
+			if err == nil {
+				e.cover, _ = readCoverage(d)
+			}
+			return
+		}
+		if err == nil {
+			e.cover, _ = readCoverage(d)
+		}
+	}()
+	return e.cover
+}
+
+func (db *FontDB) hasRune(e *faceEntry, r rune) bool {
+	if e.unicode != nil && !e.unicode.contains(r) {
+		return false
+	}
+	return db.coverage(e).contains(r)
+}
+
+// ---- CSS font matching ----
+
+// matchInFamily applies the CSS Fonts 4 §5.2 narrowing (stretch, style,
+// weight) to the faces of one family.
+func matchInFamily(faces []*faceEntry, weight int, style Style, stretch int) *faceEntry {
+	if len(faces) == 0 {
+		return nil
+	}
+	cands := faces
+	// 1. font-stretch
+	cands = narrow(cands, func(e *faceEntry) float64 {
+		s := clampRange(stretch, e.stretch, e.smax)
+		d := float64(s - stretch)
+		if stretch <= 100 {
+			if s <= stretch {
+				return -d // narrower first, closest first
+			}
+			return 1000 + d
+		}
+		if s >= stretch {
+			return d
+		}
+		return 1000 - d
+	})
+	// 2. font-style
+	order := map[Style][3]Style{
+		StyleNormal:  {StyleNormal, StyleOblique, StyleItalic},
+		StyleItalic:  {StyleItalic, StyleOblique, StyleNormal},
+		StyleOblique: {StyleOblique, StyleItalic, StyleNormal},
+	}[style]
+	cands = narrow(cands, func(e *faceEntry) float64 {
+		for i, s := range order {
+			if e.style == s {
+				return float64(i)
+			}
+		}
+		return 9
+	})
+	// 3. font-weight
+	cands = narrow(cands, func(e *faceEntry) float64 {
+		w := clampRange(weight, e.weight, e.wmax)
+		d := float64(w - weight)
+		switch {
+		case weight >= 400 && weight <= 500:
+			if w >= weight && w <= 500 {
+				return d // up to 500 ascending
+			}
+			if w < weight {
+				return 1000 - d // lighter, descending
+			}
+			return 3000 + d // heavier than 500, ascending
+		case weight < 400:
+			if w <= weight {
+				return -d
+			}
+			return 1000 + d
+		default:
+			if w >= weight {
+				return d
+			}
+			return 1000 - d
+		}
+	})
+	// prefer most recently added web fonts, then lowest sequence
+	sort.SliceStable(cands, func(i, j int) bool {
+		if cands[i].origin != cands[j].origin {
+			return cands[i].origin > cands[j].origin
+		}
+		return cands[i].seq < cands[j].seq
+	})
+	return cands[0]
+}
+
+func clampRange(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func narrow(c []*faceEntry, score func(*faceEntry) float64) []*faceEntry {
+	best := 0.0
+	var out []*faceEntry
+	for _, e := range c {
+		s := score(e)
+		if len(out) == 0 || s < best {
+			best = s
+			out = out[:0]
+			out = append(out, e)
+		} else if s == best {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// lookupFamily resolves one family name (generic or specific) to faces
+// that exist. Caller holds db.mu.
+func (db *FontDB) lookupFamily(name string) []*faceEntry {
+	key := normKey(name)
+	if g, ok := genericAliases[key]; ok {
+		key = g
+	}
+	if prefs, ok := genericFamilies[key]; ok {
+		for _, p := range prefs {
+			if fs := db.familyFaces(normKey(p)); len(fs) > 0 {
+				return fs
+			}
+		}
+		return nil
+	}
+	if fs := db.familyFaces(key); len(fs) > 0 {
+		return fs
+	}
+	for _, a := range familyAliases[key] {
+		if fs := db.familyFaces(normKey(a)); len(fs) > 0 {
+			return fs
+		}
+	}
+	return nil
+}
+
+func (db *FontDB) familyFaces(key string) []*faceEntry {
+	if fs := db.byKey[key]; len(fs) > 0 {
+		// web fonts shadow other faces of the same family
+		var web []*faceEntry
+		for _, e := range fs {
+			if e.origin == 2 {
+				web = append(web, e)
+			}
+		}
+		if len(web) > 0 {
+			return web
+		}
+		return fs
+	}
+	if !db.scanned && db.system {
+		db.ensureScanned()
+		return db.byKey[key]
+	}
+	return nil
+}
+
+// faceFor returns a usable Face for an entry with synthesis applied.
+func (db *FontDB) faceFor(e *faceEntry, weight int, style Style) Face {
+	f := db.load(e)
+	if f == nil {
+		return nil
+	}
+	bold := weight >= 600 && e.wmax < 600 && e.weight <= 500
+	obl := style != StyleNormal && e.style == StyleNormal
+	if bold || obl {
+		return &synthFace{Face: f, bold: bold, oblique: obl}
+	}
+	return f
+}
+
+// Match performs CSS font matching for a family list (names and generic
+// families). The result supports per-glyph fallback through the rest of
+// the list and system fonts when used with Shape. It never returns nil.
+func (db *FontDB) Match(families []string, weight int, style Style, stretch int) Face {
+	if weight <= 0 {
+		weight = 400
+	}
+	if stretch <= 0 {
+		stretch = 100
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	mf := &MatchedFace{db: db, weight: weight, style: style, stretch: stretch}
+	for _, fam := range families {
+		faces := db.lookupFamily(fam)
+		if len(faces) == 0 {
+			continue
+		}
+		e := matchInFamily(faces, weight, style, stretch)
+		if f := db.faceFor(e, weight, style); f != nil {
+			mf.list = append(mf.list, f)
+		}
+	}
+	// UA default, then the guaranteed Go fallback.
+	for _, fam := range []string{db.DefaultFamily, "Go"} {
+		if faces := db.lookupFamily(fam); len(faces) > 0 {
+			if f := db.faceFor(matchInFamily(faces, weight, style, stretch), weight, style); f != nil {
+				mf.list = append(mf.list, f)
+			}
+		}
+	}
+	if len(mf.list) == 0 {
+		// Cannot happen with embedded fonts, but stay safe.
+		f, _ := newSFNTFace(goregular.TTF, 0, nil)
+		mf.list = append(mf.list, f)
+	}
+	mf.primary = mf.list[0]
+	return mf
+}
+
+// fallbackFor finds a face for rune r not covered by the matched list.
+func (db *FontDB) fallbackFor(r rune, weight int, style Style, stretch int) Face {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	k := fallbackKey{r, weight, style}
+	if e, ok := db.fallback[k]; ok {
+		if e == nil {
+			return nil
+		}
+		return db.faceFor(e, weight, style)
+	}
+	if len(db.fallback) > 1<<14 {
+		clear(db.fallback)
+	}
+	db.ensureScanned()
+	try := func(faces []*faceEntry) *faceEntry {
+		var cov []*faceEntry
+		for _, e := range faces {
+			if db.hasRune(e, r) {
+				cov = append(cov, e)
+			}
+		}
+		if len(cov) == 0 {
+			return nil
+		}
+		return matchInFamily(cov, weight, style, stretch)
+	}
+	var found *faceEntry
+	for _, fam := range fallbackFamilies {
+		if found = try(db.byKey[normKey(fam)]); found != nil {
+			break
+		}
+	}
+	if found == nil {
+		// Any indexed face covering r; group by family for matching.
+		fams := map[string][]*faceEntry{}
+		var keys []string
+		for _, e := range db.entries {
+			if db.hasRune(e, r) {
+				if _, ok := fams[e.key]; !ok {
+					keys = append(keys, e.key)
+				}
+				fams[e.key] = append(fams[e.key], e)
+			}
+		}
+		sort.Strings(keys)
+		if len(keys) > 0 {
+			found = matchInFamily(fams[keys[0]], weight, style, stretch)
+		}
+	}
+	db.fallback[k] = found
+	if found == nil {
+		return nil
+	}
+	return db.faceFor(found, weight, style)
+}
+
+// Families returns the sorted list of known family names (scanning system
+// fonts if needed).
+func (db *FontDB) Families() []string {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	db.ensureScanned()
+	seen := map[string]bool{}
+	var out []string
+	for _, e := range db.entries {
+		if !seen[e.family] {
+			seen[e.family] = true
+			out = append(out, e.family)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// WebFontDescriptor holds @font-face descriptors. Zero values mean CSS
+// initial values (weight 400, normal style, stretch 100%, all code points).
+type WebFontDescriptor struct {
+	Weight        [2]int // range (min, max); [0,0] = 400; equal values = single weight
+	Style         Style
+	Stretch       [2]int // percentage range
+	UnicodeRanges [][2]rune
+}
+
+// MaxWebFontBytes caps @font-face payload sizes (compressed or not).
+var MaxWebFontBytes = 32 << 20
+
+// AddWebFont registers an @font-face font (TTF, OTF, TTC index 0, WOFF or
+// WOFF2) under the CSS family name. The data is validated by parsing it.
+func (db *FontDB) AddWebFont(family string, data []byte, desc WebFontDescriptor) (Face, error) {
+	if normKey(family) == "" {
+		return nil, errors.New("text: empty font family")
+	}
+	if len(data) > MaxWebFontBytes {
+		return nil, fmt.Errorf("text: web font too large (%d bytes)", len(data))
+	}
+	raw, err := woff.Decode(data)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxFontBytes {
+		return nil, errors.New("text: decoded font too large")
+	}
+	face, err := newSFNTFace(raw, 0, nil)
+	if err != nil {
+		return nil, err
+	}
+	e := &faceEntry{family: strings.Trim(strings.TrimSpace(family), `"'`), data: raw, origin: 2, style: desc.Style}
+	e.weight, e.wmax = desc.Weight[0], desc.Weight[1]
+	if e.weight == 0 && e.wmax == 0 {
+		e.weight, e.wmax = 400, 400
+	}
+	if e.wmax < e.weight {
+		e.wmax = e.weight
+	}
+	e.stretch, e.smax = desc.Stretch[0], desc.Stretch[1]
+	if e.stretch == 0 && e.smax == 0 {
+		e.stretch, e.smax = 100, 100
+	}
+	if e.smax < e.stretch {
+		e.smax = e.stretch
+	}
+	if len(desc.UnicodeRanges) > 0 {
+		rr := append(runeRanges(nil), desc.UnicodeRanges...)
+		sort.Slice(rr, func(i, j int) bool { return rr[i][0] < rr[j][0] })
+		e.unicode = rr
+	}
+	face.family, face.weight, face.style, face.stretch = e.family, e.weight, e.style, e.stretch
+	if e.unicode != nil {
+		face.cover = e.unicode
+	}
+	db.mu.Lock()
+	db.addEntry(e)
+	e.face = face
+	clear(db.fallback)
+	db.mu.Unlock()
+	return face, nil
+}
+
+// MatchedFace is the result of FontDB.Match: the primary face plus the
+// faces of the remaining families, used for per-character fallback.
+type MatchedFace struct {
+	db      *FontDB
+	primary Face
+	list    []Face
+	weight  int
+	style   Style
+	stretch int
+}
+
+func (m *MatchedFace) Metrics() Metrics                  { return m.primary.Metrics() }
+func (m *MatchedFace) Family() string                    { return m.primary.Family() }
+func (m *MatchedFace) Weight() int                       { return m.primary.Weight() }
+func (m *MatchedFace) Style() Style                      { return m.primary.Style() }
+func (m *MatchedFace) Stretch() int                      { return m.primary.Stretch() }
+func (m *MatchedFace) GlyphIndex(r rune) (GlyphID, bool) { return m.primary.GlyphIndex(r) }
+func (m *MatchedFace) Advance(g GlyphID) float64         { return m.primary.Advance(g) }
+func (m *MatchedFace) Kern(a, b GlyphID) float64         { return m.primary.Kern(a, b) }
+func (m *MatchedFace) GlyphPath(g GlyphID) *gfx.Path     { return m.primary.GlyphPath(g) }
+func (m *MatchedFace) ID() uint64                        { return m.primary.ID() }
+func (m *MatchedFace) Synthetic() (bool, bool)           { return syntheticFlags(m.primary) }
+
+// Primary returns the first matched face.
+func (m *MatchedFace) Primary() Face { return m.primary }
+
+// Faces returns the matched faces in family-list order.
+func (m *MatchedFace) Faces() []Face { return m.list }
+
+// FaceForRune returns the face that renders r: the first listed face with
+// a glyph, else a system fallback face, else the primary (which renders
+// .notdef).
+func (m *MatchedFace) FaceForRune(r rune) Face {
+	for _, f := range m.list {
+		if _, ok := f.GlyphIndex(r); ok {
+			return f
+		}
+	}
+	if m.db != nil {
+		if f := m.db.fallbackFor(r, m.weight, m.style, m.stretch); f != nil {
+			return f
+		}
+	}
+	return m.primary
+}

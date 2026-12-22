@@ -243,7 +243,7 @@ func (c *Canvas) PushLayer(opacity float64) / PopLayer()   // group opacity / is
 func (c *Canvas) PushMask(mask *image.Alpha) / PopMask()
 func StrokeToPath(p *Path, s StrokeStyle, tolerance float64) *Path  // reusable stroker (used by SVG hit testing, canvas isPointInStroke)
 func (p *Path) Contains(pt geom.Point, rule FillRule) bool
-func DecodeImage(r io.Reader) (image.Image, string, error)  // PNG, JPEG, GIF (first frame; DecodeAll for animation), WebP, BMP, ICO via stdlib/x/image; enforce max pixel count
+func DecodeImage(r io.Reader) (image.Image, string, error)  // wraps our own imagecodec (PNG/APNG, JPEG, GIF, WebP, BMP, ICO); DecodeImageAll for animation; limits enforced
 ```
 
 ### gfx/text
