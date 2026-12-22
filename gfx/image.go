@@ -196,6 +196,11 @@ func ToRGBA(src image.Image) *image.RGBA {
 		return s
 	}
 	b := src.Bounds()
+	if b.Dx() <= 0 || b.Dy() <= 0 || b.Dx() > MaxImageDimension || b.Dy() > MaxImageDimension || int64(b.Dx())*int64(b.Dy()) > MaxImagePixels {
+		// Unbounded sources (image.Uniform) or oversized images: refuse
+		// rather than allocate without limit.
+		return image.NewRGBA(image.Rectangle{})
+	}
 	dst := image.NewRGBA(b)
 	w := b.Dx()
 	switch s := src.(type) {

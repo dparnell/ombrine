@@ -169,6 +169,12 @@ func (c *Canvas) SetCompositeOp(op CompositeOp) {
 }
 func (c *Canvas) CompositeOp() CompositeOp { return c.st.op }
 
+// Shadow limits applied by SetShadow.
+const (
+	MaxShadowBlur   = 1000.0
+	MaxShadowOffset = 1 << 20
+)
+
 func (c *Canvas) SetShadow(s Shadow) {
 	if !finite(s.OffsetX) || !finite(s.OffsetY) {
 		return
@@ -176,6 +182,11 @@ func (c *Canvas) SetShadow(s Shadow) {
 	if !(s.Blur >= 0) || !finite(s.Blur) {
 		s.Blur = 0
 	}
+	// Clamp so that offscreen buffer sizes and integer conversions stay sane
+	// (a blur radius beyond this is visually indistinguishable from "gone").
+	s.Blur = math.Min(s.Blur, MaxShadowBlur)
+	s.OffsetX = math.Max(-MaxShadowOffset, math.Min(MaxShadowOffset, s.OffsetX))
+	s.OffsetY = math.Max(-MaxShadowOffset, math.Min(MaxShadowOffset, s.OffsetY))
 	c.st.shadow = s
 }
 func (c *Canvas) Shadow() Shadow { return c.st.shadow }
@@ -697,7 +708,15 @@ func (c *Canvas) Stroke(p *Path, s StrokeStyle, paint Paint) {
 	if !(sc > 0) {
 		return
 	}
-	out := StrokeToPath(p, s, DefaultTolerance/sc)
+	tol := DefaultTolerance / sc
+	// Floor the user-space tolerance relative to the geometry so extreme
+	// transforms (e.g. scale(1e12, 1)) cannot explode the segment count.
+	if b := p.ControlBounds(); !b.Empty() || b.W() > 0 || b.H() > 0 {
+		if floor := (math.Max(b.W(), b.H()) + s.Width) * 1e-6; tol < floor {
+			tol = floor
+		}
+	}
+	out := StrokeToPath(p, s, tol)
 	cv, ok := c.pathCoverage(out, c.st.ctm, NonZero)
 	if !ok {
 		return
