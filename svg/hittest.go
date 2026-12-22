@@ -1,6 +1,8 @@
 package svg
 
 import (
+	"image"
+	"math"
 	"strings"
 
 	"browser/css"
@@ -15,7 +17,7 @@ func (r *renderer) hitNode(cx *ctx, n *dom.Node, ps *css.ComputedStyle, p geom.P
 		return nil
 	}
 	switch n.LocalName {
-	case "g", "a", "svg", "switch", "use", "rect", "circle", "ellipse", "line", "polyline", "polygon", "path", "text", "image":
+	case "g", "a", "svg", "switch", "use", "rect", "circle", "ellipse", "line", "polyline", "polygon", "path", "text", "image", "foreignObject":
 	default:
 		return nil
 	}
@@ -34,6 +36,8 @@ func (r *renderer) hitNode(cx *ctx, n *dom.Node, ps *css.ComputedStyle, p geom.P
 		return x
 	}
 	switch n.LocalName {
+	case "foreignObject":
+		return r.hitForeignObject(cx, n, cs, p)
 	case "g", "a", "switch":
 		bb := r.lazyBBox(cx, n, cs)
 		m := cx.ctm.Mul(r.localTransform(n, cs, lc, bb))
@@ -65,8 +69,8 @@ func (r *renderer) hitNode(cx *ctx, n *dom.Node, ps *css.ComputedStyle, p geom.P
 		if t == nil || cx.useDepth >= MaxUseDepth || r.active[t] || t.Contains(n) {
 			return nil
 		}
-		x := attrLength(n, "x", Length{}).resolve(lc, axisX)
-		y := attrLength(n, "y", Length{}).resolve(lc, axisY)
+		x := attrLength(r.av(n), "x", Length{}).resolve(lc, axisX)
+		y := attrLength(r.av(n), "y", Length{}).resolve(lc, axisY)
 		bb := r.lazyBBox(cx, n, cs)
 		m := cx.ctm.Mul(r.localTransform(n, cs, lc, bb)).Mul(geom.Translate(x, y))
 		if !invertible(m) || !r.hitClip(cx, n, cs, m, bb, p) {
@@ -84,19 +88,19 @@ func (r *renderer) hitNode(cx *ctx, n *dom.Node, ps *css.ComputedStyle, p geom.P
 		case "symbol", "svg":
 			tcs := r.st.compute(t, cs)
 			tlc := r.lenCtx(&cc, tcs)
-			w := attrLength(t, "width", Length{V: 100, U: uPct})
-			h := attrLength(t, "height", Length{V: 100, U: uPct})
-			if s, ok := n.GetAttribute("width"); ok {
+			w := attrLength(r.av(t), "width", Length{V: 100, U: uPct})
+			h := attrLength(r.av(t), "height", Length{V: 100, U: uPct})
+			if s, ok := r.getAttr(n, "width"); ok {
 				if l, ok := parseLength(s); ok {
 					w = l
 				}
 			}
-			if s, ok := n.GetAttribute("height"); ok {
+			if s, ok := r.getAttr(n, "height"); ok {
 				if l, ok := parseLength(s); ok {
 					h = l
 				}
 			}
-			vp := geom.RectXYWH(attrLength(t, "x", Length{}).resolve(tlc, axisX), attrLength(t, "y", Length{}).resolve(tlc, axisY), w.resolve(tlc, axisX), h.resolve(tlc, axisY))
+			vp := geom.RectXYWH(attrLength(r.av(t), "x", Length{}).resolve(tlc, axisX), attrLength(r.av(t), "y", Length{}).resolve(tlc, axisY), w.resolve(tlc, axisX), h.resolve(tlc, axisY))
 			return r.hitViewport(&cc, t, tcs, vp, nil, p)
 		}
 		return r.hitNode(&cc, t, cs, p)
@@ -260,7 +264,7 @@ func (r *renderer) hitViewport(cx *ctx, n *dom.Node, cs *css.ComputedStyle, vp g
 	if vp.W() <= 0 || vp.H() <= 0 {
 		return nil
 	}
-	vb, st := parseViewBox(n.GetAttr("viewBox"))
+	vb, st := parseViewBox(r.getAttrS(n, "viewBox"))
 	if st == vbDisabled {
 		return nil
 	}
@@ -281,15 +285,49 @@ func (r *renderer) hitViewport(cx *ctx, n *dom.Node, cs *css.ComputedStyle, vp g
 	sub.ctm = m.Mul(geom.Translate(vp.Min.X, vp.Min.Y))
 	sub.vpW, sub.vpH = vp.W(), vp.H()
 	if st == vbValid {
-		sub.ctm = m.Mul(ViewBoxTransform(vb, ParseAspect(n.GetAttr("preserveAspectRatio")), vp))
+		sub.ctm = m.Mul(ViewBoxTransform(vb, ParseAspect(r.getAttrS(n, "preserveAspectRatio")), vp))
 		sub.vpW, sub.vpH = vb.W(), vb.H()
 	}
 	return r.hitChildren(&sub, n, cs, p)
 }
 
-// hitClip reports whether p passes the element's clip-path (masks are
-// ignored for hit testing, as in browsers).
+// MaskHitThreshold is the mask coverage (0..1) at or above which a point
+// inside a masked element counts as a hit.
+var MaskHitThreshold = 0.5
+
+// hitClip reports whether p passes the element's clip-path and mask
+// (m maps the element's user space to device space).
 func (r *renderer) hitClip(cx *ctx, n *dom.Node, cs *css.ComputedStyle, m geom.Matrix, bbox func() geom.Rect, p geom.Point) bool {
+	return r.hitClipPath(cx, n, cs, m, bbox, p) && r.hitMask(cx, n, cs, m, bbox, p)
+}
+
+// hitMask approximates mask hit testing: the mask is rendered for the one
+// device pixel under p and compared with MaskHitThreshold.
+func (r *renderer) hitMask(cx *ctx, n *dom.Node, cs *css.ComputedStyle, m geom.Matrix, bbox func() geom.Rect, p geom.Point) bool {
+	mu := maskURL(n, cs)
+	if mu == "" {
+		return true
+	}
+	el := r.refElement(mu)
+	if !isSVG(el, "mask") {
+		return true
+	}
+	if !finite(p.X) || !finite(p.Y) {
+		return false
+	}
+	px, py := int(math.Floor(clampCoord(p.X))), int(math.Floor(clampCoord(p.Y)))
+	limit := image.Rect(px, py, px+1, py+1)
+	cc := *cx
+	cc.ctm = m
+	a := r.renderMaskIn(&cc, el, bbox, limit)
+	if a == nil || !a.Rect.Overlaps(limit) {
+		return false
+	}
+	return float64(a.AlphaAt(px, py).A)/255 >= MaskHitThreshold
+}
+
+// hitClipPath reports whether p passes the element's clip-path.
+func (r *renderer) hitClipPath(cx *ctx, n *dom.Node, cs *css.ComputedStyle, m geom.Matrix, bbox func() geom.Rect, p geom.Point) bool {
 	switch cs.ClipPath.Kind {
 	case css.ShapeURL:
 		el := r.refElement(cs.ClipPath.URL)

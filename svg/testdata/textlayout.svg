@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="300" height="220">
+  <rect width="300" height="220" fill="white"/>
+  <line x1="10" x2="10" y1="0" y2="100" stroke="red"/><line x1="210" x2="210" y1="0" y2="100" stroke="red"/>
+  <text x="10" y="30" font-size="20" textLength="200">Spacing</text>
+  <text x="10" y="60" font-size="20" textLength="200" lengthAdjust="spacingAndGlyphs">Glyphs</text>
+  <text x="10" y="90" font-size="20">Natural <tspan textLength="80" lengthAdjust="spacingAndGlyphs" fill="blue">tspan</tspan>!</text>
+  <text x="250" y="10" font-size="20" writing-mode="vertical-rl">Vertical 日本語</text>
+  <text x="280" y="10" font-size="20" writing-mode="tb" style="text-orientation: upright">ABC</text>
+  <text x="220" y="210" font-size="16" writing-mode="vertical-rl" text-anchor="end">end</text>
+</svg>

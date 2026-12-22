@@ -54,6 +54,20 @@ type placedGlyph struct {
 	hidden bool // off the end of a textPath
 	char   int
 	onPath bool
+	sx     float64 // horizontal glyph scale (lengthAdjust=spacingAndGlyphs); 0 = 1
+	// inline-axis extent (x for horizontal text, y for vertical) used by
+	// text-anchor
+	inl0, inl1 float64
+	upright    bool // upright glyph in vertical text
+}
+
+// mat returns the glyph's placement matrix (origin, rotation, scale).
+func (g *placedGlyph) mat() geom.Matrix {
+	m := geom.Translate(g.x, g.y).Mul(rotM(g.rot))
+	if g.sx != 0 && g.sx != 1 {
+		m = m.Mul(geom.Scale(g.sx, 1))
+	}
+	return m
 }
 
 type decoLine struct {
@@ -67,13 +81,37 @@ type decoLine struct {
 
 // textLayout is the result of laying out a <text> element.
 type textLayout struct {
-	root   *textElem
-	glyphs []placedGlyph
-	decos  []decoLine
-	bbox   geom.Rect
-	elems  []*textElem
-	chars  []tchar
-	length float64 // total advance (getComputedTextLength)
+	root     *textElem
+	glyphs   []placedGlyph
+	decos    []decoLine
+	bbox     geom.Rect
+	elems    []*textElem
+	chars    []tchar
+	length   float64 // total advance (getComputedTextLength)
+	vertical bool
+}
+
+// uprightRune reports whether r is set upright in vertical text with
+// text-orientation: mixed (UAX #50 Vertical_Orientation U/Tu, simplified).
+func uprightRune(r rune) bool {
+	switch {
+	case r >= 0x1100 && r <= 0x11FF, // Hangul Jamo
+		r >= 0x2E80 && r <= 0x2FFF, // CJK radicals, Kangxi, IDC
+		r >= 0x3000 && r <= 0x303F, // CJK symbols and punctuation
+		r >= 0x3040 && r <= 0x33FF, // Kana, Bopomofo, Hangul compat, Kanbun, CJK strokes, enclosed
+		r >= 0x3400 && r <= 0x4DBF, // CJK Ext A
+		r >= 0x4E00 && r <= 0x9FFF, // CJK unified
+		r >= 0xA960 && r <= 0xA97F,
+		r >= 0xAC00 && r <= 0xD7FF, // Hangul
+		r >= 0xF900 && r <= 0xFAFF, // CJK compatibility
+		r >= 0xFE30 && r <= 0xFE4F, // CJK compatibility forms
+		r >= 0xFF00 && r <= 0xFF60, // fullwidth forms
+		r >= 0xFFE0 && r <= 0xFFE6,
+		r >= 0x1F000 && r <= 0x1FAFF, // symbols, emoji
+		r >= 0x20000 && r <= 0x3FFFF: // CJK Ext B+
+		return true
+	}
+	return false
 }
 
 type textKey struct {
@@ -197,7 +235,7 @@ func (r *renderer) doLayoutText(cx *ctx, n *dom.Node, cs *css.ComputedStyle) *te
 		}
 		lc := r.lenCtx(cx, e.cs)
 		apply := func(attr string, dst []float64, ax axis) {
-			s, ok := e.n.GetAttribute(attr)
+			s, ok := r.getAttr(e.n, attr)
 			if !ok {
 				return
 			}
@@ -214,7 +252,7 @@ func (r *renderer) doLayoutText(cx *ctx, n *dom.Node, cs *css.ComputedStyle) *te
 		apply("y", ys, axisY)
 		apply("dx", dxs, axisX)
 		apply("dy", dys, axisY)
-		if s, ok := e.n.GetAttribute("rotate"); ok {
+		if s, ok := r.getAttr(e.n, "rotate"); ok {
 			l, _ := parseNumberList(s)
 			if len(l) > 0 {
 				for i := e.start; i < e.end; i++ {
@@ -253,6 +291,51 @@ func (r *renderer) doLayoutText(cx *ctx, n *dom.Node, cs *css.ComputedStyle) *te
 		})
 		i = j
 	}
+
+	// textLength / lengthAdjust (SVG 2 §11.8.3): per character extra
+	// advance and glyph scale, outer elements first.
+	extra := make([]float64, nc)
+	gscale := make([]float64, nc)
+	for i := range gscale {
+		gscale[i] = 1
+	}
+	for _, e := range tl.elems {
+		s, ok := r.getAttr(e.n, "textLength")
+		if !ok || e.end <= e.start {
+			continue
+		}
+		l, ok := parseLength(s)
+		if !ok {
+			continue
+		}
+		want := l.resolve(r.lenCtx(cx, e.cs), axisX)
+		if !(want >= 0) || !finite(want) {
+			continue
+		}
+		total := 0.0
+		for i := e.start; i < e.end; i++ {
+			total += info[i].adv*gscale[i] + extra[i]
+		}
+		if strings.TrimSpace(r.getAttrS(e.n, "lengthAdjust")) == "spacingAndGlyphs" {
+			if total > 0 {
+				k := want / total
+				for i := e.start; i < e.end; i++ {
+					gscale[i] *= k
+					extra[i] *= k
+				}
+			}
+		} else {
+			d := (want - total) / float64(e.end-e.start)
+			for i := e.start; i < e.end; i++ {
+				extra[i] += d
+			}
+		}
+	}
+
+	// Writing mode.
+	vertical := tl.root.cs.WritingMode != css.WritingModeHorizontalTb
+	sideways := tl.root.cs.WritingMode == css.WritingModeSidewaysRl || tl.root.cs.WritingMode == css.WritingModeSidewaysLr
+	tl.vertical = vertical
 
 	// Layout pass.
 	px, py := 0.0, 0.0
@@ -305,31 +388,76 @@ func (r *renderer) doLayoutText(cx *ctx, n *dom.Node, cs *css.ComputedStyle) *te
 			chunks = append(chunks, chunk{start: len(tl.glyphs), anchor: ch.owner.cs.TextAnchor, path: pe})
 		}
 		shift := baselineShift(ch.owner, info[i].asc, info[i].desc)
-		for _, g := range info[i].glyphs {
-			pg := placedGlyph{g: g, adv: g.Advance, asc: info[i].asc, desc: info[i].desc, owner: ch.owner, char: i}
+		upright := false
+		if vertical && pe == nil && !sideways {
+			switch ch.owner.cs.TextOrientation {
+			case css.TextOrientationUpright:
+				upright = true
+			case css.TextOrientationMixed:
+				upright = uprightRune(ch.r)
+			}
+		}
+		k := gscale[i]
+		for gi, g := range info[i].glyphs {
+			adv := g.Advance * k
+			pg := placedGlyph{g: g, adv: adv, asc: info[i].asc, desc: info[i].desc, owner: ch.owner, char: i, sx: k}
 			if !math.IsNaN(rots[i]) {
 				pg.rot = rots[i]
 			}
-			if pe != nil {
+			last := gi == len(info[i].glyphs)-1
+			step := adv
+			if last {
+				step += extra[i]
+			}
+			switch {
+			case pe != nil:
 				pg.onPath = true
 				pg.x = pathPos // along-path start; resolved after anchoring
 				pg.y = py + shift
-				pathPos += g.Advance
-			} else {
+				pg.inl0, pg.inl1 = pathPos, pathPos+adv
+				pathPos += step
+			case vertical && upright:
+				em := info[i].asc + info[i].desc
+				if em <= 0 {
+					em = ch.owner.cs.FontSize
+				}
+				pg.upright = true
+				pg.x = px - adv/2 - shift
+				pg.y = py + info[i].asc
+				pg.inl0, pg.inl1 = py, py+em
+				if last {
+					py += em + extra[i]
+				} else {
+					py += em
+				}
+			case vertical:
+				// Sideways: rotated 90° clockwise, centered on the
+				// vertical line (central baseline).
+				pg.rot += math.Pi / 2
+				pg.x = px - (info[i].asc-info[i].desc)/2 - shift
+				pg.y = py
+				pg.inl0, pg.inl1 = py, py+adv
+				py += step
+			default:
 				pg.x = px
 				pg.y = py + shift
-				px += g.Advance
+				pg.inl0, pg.inl1 = px, px+adv
+				px += step
 			}
 			tl.glyphs = append(tl.glyphs, pg)
 		}
-		if len(info[i].glyphs) == 0 && info[i].adv == 0 {
-			continue
+		if len(info[i].glyphs) == 0 && extra[i] != 0 && pe == nil {
+			if vertical {
+				py += extra[i]
+			} else {
+				px += extra[i]
+			}
 		}
 	}
 	if len(chunks) > 0 {
 		chunks[len(chunks)-1].end = len(tl.glyphs)
 	}
-	// text-anchor per chunk.
+	// text-anchor per chunk (along the inline axis).
 	for _, c := range chunks {
 		if c.end <= c.start {
 			continue
@@ -337,13 +465,13 @@ func (r *renderer) doLayoutText(cx *ctx, n *dom.Node, cs *css.ComputedStyle) *te
 		minX, maxX := math.Inf(1), math.Inf(-1)
 		for k := c.start; k < c.end; k++ {
 			g := &tl.glyphs[k]
-			minX = math.Min(minX, g.x)
-			maxX = math.Max(maxX, g.x+g.adv)
+			minX = math.Min(minX, g.inl0)
+			maxX = math.Max(maxX, g.inl1)
 		}
 		w := maxX - minX
 		d := 0.0
 		anchor := c.anchor
-		if tl.root.cs.Direction == css.DirectionRtl {
+		if tl.root.cs.Direction == css.DirectionRtl && !vertical {
 			switch anchor {
 			case css.TextAnchorStart:
 				anchor = css.TextAnchorEnd
@@ -359,7 +487,14 @@ func (r *renderer) doLayoutText(cx *ctx, n *dom.Node, cs *css.ComputedStyle) *te
 		}
 		if d != 0 {
 			for k := c.start; k < c.end; k++ {
-				tl.glyphs[k].x += d
+				g := &tl.glyphs[k]
+				if vertical && !g.onPath {
+					g.y += d
+				} else {
+					g.x += d
+				}
+				g.inl0 += d
+				g.inl1 += d
 			}
 		}
 	}
@@ -409,6 +544,10 @@ func (r *renderer) doLayoutText(cx *ctx, n *dom.Node, cs *css.ComputedStyle) *te
 		cell := geom.RectXYWH(0, -g.asc, g.adv, g.asc+g.desc)
 		m := geom.Translate(g.x, g.y).Mul(rotM(g.rot))
 		b := m.TransformRect(cell)
+		if g.upright {
+			// The upright glyph's inline extent is the em box.
+			b = b.Union(geom.RectXYWH(g.x, g.inl0, g.adv, g.inl1-g.inl0))
+		}
 		if first {
 			tl.bbox, first = b, false
 		} else {
@@ -610,7 +749,7 @@ func baselineShiftOf(cs *css.ComputedStyle, n *dom.Node) float64 {
 func (r *renderer) textPathGeometry(cx *ctx, tp *dom.Node, cs *css.ComputedStyle) *textPathInfo {
 	var p *gfx.Path
 	var el *dom.Node
-	if d, ok := tp.GetAttribute("path"); ok {
+	if d, ok := r.getAttr(tp, "path"); ok {
 		p = parsePathData(d).path
 	} else {
 		el = r.hrefElement(tp)
@@ -636,14 +775,14 @@ func (r *renderer) textPathGeometry(cx *ctx, tp *dom.Node, cs *css.ComputedStyle
 	info := &textPathInfo{path: p, length: p.Length(0)}
 	vs := p.Verbs()
 	info.closed = len(vs) > 0 && vs[len(vs)-1] == gfx.VerbClose && p.SubpathCount() == 1
-	if s, ok := tp.GetAttribute("startOffset"); ok {
+	if s, ok := r.getAttr(tp, "startOffset"); ok {
 		if l, ok := parseLength(s); ok {
 			if l.U == uPct {
 				info.startOffset = l.V / 100 * info.length
 			} else {
 				v := l.resolve(r.lenCtx(cx, cs), axisX)
 				if el != nil {
-					if pl, ok := el.GetAttribute("pathLength"); ok {
+					if pl, ok := r.getAttr(el, "pathLength"); ok {
 						if plv, ok := parseNumber(pl); ok && plv > 0 {
 							v *= info.length / plv
 						}
@@ -691,7 +830,7 @@ func (r *renderer) buildDecorations(tl *textLayout) {
 						y = -e.cs.FontSize * 0.3
 					}
 				}
-				if g.hidden {
+				if g.hidden || g.upright {
 					continue
 				}
 				tl.decos = append(tl.decos, decoLine{owner: e, x0: 0, x1: g.adv, y: y, thick: thick, rot: g.rot, ox: g.x, oy: g.y, kind: kind})
@@ -725,7 +864,7 @@ func (tl *textLayout) outline() *gfx.Path {
 		}
 		gp := text.Glyphs{g.g}
 		gp[0].X, gp[0].Y = 0, 0
-		p.Append(gp.Path(geom.Point{}), geom.Translate(g.x, g.y).Mul(rotM(g.rot)))
+		p.Append(gp.Path(geom.Point{}), g.mat())
 	}
 	for _, d := range tl.decos {
 		m := geom.Translate(d.ox, d.oy).Mul(rotM(d.rot))
@@ -806,7 +945,7 @@ func (r *renderer) drawGlyphs(c *gfx.Canvas, ctm geom.Matrix, gs []placedGlyph, 
 		if g.hidden || g.g.Face == nil {
 			continue
 		}
-		if g.rot == 0 {
+		if g.rot == 0 && (g.sx == 0 || g.sx == 1) {
 			gl := g.g
 			gl.X, gl.Y = g.x, g.y
 			run = append(run, gl)
@@ -814,7 +953,7 @@ func (r *renderer) drawGlyphs(c *gfx.Canvas, ctm geom.Matrix, gs []placedGlyph, 
 		}
 		gl := g.g
 		gl.X, gl.Y = 0, 0
-		lm := geom.Translate(g.x, g.y).Mul(geom.Rotate(g.rot))
+		lm := g.mat()
 		p := paint
 		if inv, ok := lm.Invert(); ok {
 			p = transformPaint(paint, inv)

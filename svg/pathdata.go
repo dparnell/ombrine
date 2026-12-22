@@ -23,6 +23,9 @@ type pathSeg struct {
 	kind   segKind
 	p0, p1 geom.Point
 	t0, t1 geom.Point
+	// k0, k1 are the signed curvatures at both ends (curves only; the
+	// sign follows cross(B', B'')), used by stroke-linejoin: arcs.
+	k0, k1 float64
 }
 
 // pathData is parsed path data.
@@ -185,7 +188,8 @@ func parsePathData(d string) *pathData {
 			}
 			c2, pt = c2.Add(base), pt.Add(base)
 			path.CubicTo(c1.X, c1.Y, c2.X, c2.Y, pt.X, pt.Y)
-			addSeg(pathSeg{kind: segCurve, p0: cur, p1: pt, t0: tangentStart(cur, c1, c2, pt), t1: tangentEnd(cur, c1, c2, pt)})
+			addSeg(pathSeg{kind: segCurve, p0: cur, p1: pt, t0: tangentStart(cur, c1, c2, pt), t1: tangentEnd(cur, c1, c2, pt),
+				k0: cubicCurvature(cur, c1, c2, pt, false), k1: cubicCurvature(cur, c1, c2, pt, true)})
 			cur, lastCtrl = pt, c2
 		case 'Q', 'T':
 			var q geom.Point
@@ -211,7 +215,9 @@ func parsePathData(d string) *pathData {
 			}
 			pt = pt.Add(base)
 			path.QuadTo(q.X, q.Y, pt.X, pt.Y)
-			addSeg(pathSeg{kind: segCurve, p0: cur, p1: pt, t0: tangentStart(cur, q, q, pt), t1: tangentEnd(cur, q, q, pt)})
+			qc1, qc2 := cur.Add(q.Sub(cur).Mul(2.0/3)), pt.Add(q.Sub(pt).Mul(2.0/3))
+			addSeg(pathSeg{kind: segCurve, p0: cur, p1: pt, t0: tangentStart(cur, q, q, pt), t1: tangentEnd(cur, q, q, pt),
+				k0: cubicCurvature(cur, qc1, qc2, pt, false), k1: cubicCurvature(cur, qc1, qc2, pt, true)})
 			cur, lastCtrl = pt, q
 		case 'A':
 			rx, ok := p.number()
@@ -241,8 +247,8 @@ func parsePathData(d string) *pathData {
 				return fail()
 			}
 			pt = pt.Add(base)
-			t0, t1 := arcSegment(path, cur, math.Abs(rx), math.Abs(ry), rot, large, sweep, pt)
-			addSeg(pathSeg{kind: segCurve, p0: cur, p1: pt, t0: t0, t1: t1})
+			t0, t1, k0, k1 := arcSegment(path, cur, math.Abs(rx), math.Abs(ry), rot, large, sweep, pt)
+			addSeg(pathSeg{kind: segCurve, p0: cur, p1: pt, t0: t0, t1: t1, k0: k0, k1: k1})
 			cur, lastCtrl = pt, pt
 		}
 		prevCmd = cmd
@@ -310,30 +316,54 @@ func tangentEnd(p0, c1, c2, p1 geom.Point) geom.Point {
 
 func isZeroVec(v geom.Point) bool { return math.Abs(v.X) < 1e-12 && math.Abs(v.Y) < 1e-12 }
 
-// arcSegment appends an SVG arc to path and returns its end tangents.
-func arcSegment(path *gfx.Path, cur geom.Point, rx, ry, rot float64, large, sweep bool, pt geom.Point) (geom.Point, geom.Point) {
+// cubicCurvature returns the signed curvature of a cubic at its start
+// (end=false) or end.
+func cubicCurvature(p0, c1, c2, p1 geom.Point, end bool) float64 {
+	var d1, d2 geom.Point
+	if !end {
+		d1 = c1.Sub(p0).Mul(3)
+		d2 = p0.Sub(c1.Mul(2)).Add(c2).Mul(6)
+	} else {
+		d1 = p1.Sub(c2).Mul(3)
+		d2 = c1.Sub(c2.Mul(2)).Add(p1).Mul(6)
+	}
+	l := math.Hypot(d1.X, d1.Y)
+	if l < 1e-9 {
+		return 0
+	}
+	k := (d1.X*d2.Y - d1.Y*d2.X) / (l * l * l)
+	if !finite(k) {
+		return 0
+	}
+	return k
+}
+
+// arcSegment appends an SVG arc to path and returns its end tangents and
+// curvatures.
+func arcSegment(path *gfx.Path, cur geom.Point, rx, ry, rot float64, large, sweep bool, pt geom.Point) (t0, t1 geom.Point, k0, k1 float64) {
 	if cur.Eq(pt) {
 		// Omitted entirely per spec (F.6.2): no segment drawn.
-		return geom.Point{}, geom.Point{}
+		return geom.Point{}, geom.Point{}, 0, 0
 	}
 	if rx == 0 || ry == 0 {
 		path.LineTo(pt.X, pt.Y)
-		return pt.Sub(cur), pt.Sub(cur)
+		return pt.Sub(cur), pt.Sub(cur), 0, 0
 	}
 	// Build the arc separately to read its first/last control points.
 	tmp := gfx.NewPath()
 	tmp.MoveTo(cur.X, cur.Y)
 	tmp.ArcToSVG(rx, ry, rot, large, sweep, pt.X, pt.Y)
-	var t0, t1 geom.Point
 	first := true
 	tmp.Iterate(func(v gfx.Verb, pts []geom.Point) {
 		switch v {
 		case gfx.VerbCubicTo:
 			if first {
 				t0 = tangentStart(cur, pts[0], pts[1], pts[2])
+				k0 = cubicCurvature(cur, pts[0], pts[1], pts[2], false)
 				first = false
 			}
 			t1 = tangentEnd(cur, pts[0], pts[1], pts[2])
+			k1 = cubicCurvature(cur, pts[0], pts[1], pts[2], true)
 			cur = pts[2]
 		case gfx.VerbLineTo:
 			if first {
@@ -345,5 +375,5 @@ func arcSegment(path *gfx.Path, cur geom.Point, rx, ry, rot float64, large, swee
 		}
 	})
 	path.ArcToSVG(rx, ry, rot, large, sweep, pt.X, pt.Y)
-	return t0, t1
+	return t0, t1, k0, k1
 }

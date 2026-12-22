@@ -1,6 +1,7 @@
 package svg
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -64,5 +65,72 @@ func FuzzRenderDocument(f *testing.F) {
 		if d := time.Since(start); d > 10*time.Second {
 			t.Fatalf("render took %v", d)
 		}
+	})
+}
+
+func FuzzTimingAttrs(f *testing.F) {
+	for _, s := range []string{
+		"1s; a.end+2s; b.begin - 0.5s; click; btn.mouseover+1s; c.repeat(2); indefinite",
+		"accessKey(x)+1s", "wallclock(2000-01-01)", "01:02:03.5", "2min", "x\\.y.click", "-", "+.", "a.end+-1s",
+		"0;1;0.5", "0 0 1 1; .5 .5 .5 .5", "1e400", ";;;",
+	} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		if l, ok := parseTimeList(s); ok {
+			if len(l) > maxTimeListEntries {
+				t.Fatalf("too many entries: %d", len(l))
+			}
+			for _, ts := range l {
+				if !finite(ts.off) {
+					t.Fatalf("non-finite offset in %q", s)
+				}
+			}
+		}
+		for _, fn := range []func(string) (float64, bool){parseClock, parseOffset, parseDur, parseRepeatCount, parseRepeatDur} {
+			if v, ok := fn(s); ok && math.IsNaN(v) {
+				t.Fatalf("NaN from %q", s)
+			}
+		}
+		parseMinMax(s, true)
+		parseMinMax(s, false)
+		if kt, ok := parseKeyTimes(s); ok {
+			for _, v := range kt {
+				if v < 0 || v > 1 {
+					t.Fatalf("keyTime out of range: %v", v)
+				}
+			}
+		}
+		parseKeySplines(s)
+		v := parseAval(s, vcGeneric)
+		_ = lerp(v, v, 0.5).String()
+		p := parsePathValue
+		if pv, ok := p(s); ok {
+			_ = lerp(pv, pv, 0.3).String()
+			newMotionPath(pv)
+		}
+		transformParams("rotate", s)
+	})
+}
+
+func FuzzAnimationDoc(f *testing.F) {
+	f.Add(`<animate attributeName="x" values="0;10" keyTimes="0;1" dur="1s" begin="0;a.end" id="a"/>`, 1.5)
+	f.Add(`<animateMotion path="M0 0 L10 0" keyPoints="0;1" keyTimes="0;1" rotate="auto" dur="1s"/>`, 0.3)
+	f.Add(`<animateTransform attributeName="transform" type="rotate" by="90" dur="1s" accumulate="sum" repeatCount="indefinite"/>`, 100.0)
+	f.Add(`<set attributeName="fill" to="red" begin="a.repeat(1)" id="a"/>`, 2.0)
+	f.Fuzz(func(t *testing.T, anim string, at float64) {
+		src := `<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect id="r" width="10" height="10">` + anim + `</rect></svg>`
+		doc, err := xml.ParseString(src, xml.Options{ContentType: "image/svg+xml"})
+		if err != nil {
+			return
+		}
+		tl := NewTimeline()
+		tl.Update(doc, 0)
+		if r := doc.GetElementByID("r"); r != nil {
+			tl.Trigger(r, "click", 0.1)
+		}
+		tl.Update(doc, at)
+		tl.Update(doc, at/2)
+		_ = RenderDocumentAt(doc, 20, 20, nil, at)
 	})
 }

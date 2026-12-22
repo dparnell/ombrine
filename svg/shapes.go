@@ -22,7 +22,7 @@ func (r *renderer) shapeGeometry(cx *ctx, n *dom.Node, cs *css.ComputedStyle) *p
 		if pd, ok := r.pathCache[n]; ok {
 			return pd
 		}
-		d, _ := n.GetAttribute("d")
+		d, _ := r.getAttr(n, "d")
 		pd := parsePathData(d)
 		if len(r.pathCache) < 1<<16 {
 			r.pathCache[n] = pd
@@ -114,10 +114,10 @@ func (r *renderer) shapeGeometry(cx *ctx, n *dom.Node, cs *css.ComputedStyle) *p
 		p.EllipseShape(cxv, cyv, rx, ry)
 		return &pathData{path: p, errAt: -1}
 	case "line":
-		x1 := attrLength(n, "x1", Length{}).resolve(lc, axisX)
-		y1 := attrLength(n, "y1", Length{}).resolve(lc, axisY)
-		x2 := attrLength(n, "x2", Length{}).resolve(lc, axisX)
-		y2 := attrLength(n, "y2", Length{}).resolve(lc, axisY)
+		x1 := attrLength(r.av(n), "x1", Length{}).resolve(lc, axisX)
+		y1 := attrLength(r.av(n), "y1", Length{}).resolve(lc, axisY)
+		x2 := attrLength(r.av(n), "x2", Length{}).resolve(lc, axisX)
+		y2 := attrLength(r.av(n), "y2", Length{}).resolve(lc, axisY)
 		p := gfx.NewPath()
 		p.MoveTo(x1, y1)
 		p.LineTo(x2, y2)
@@ -127,7 +127,7 @@ func (r *renderer) shapeGeometry(cx *ctx, n *dom.Node, cs *css.ComputedStyle) *p
 			{kind: segLine, p0: a, p1: b, t0: b.Sub(a), t1: b.Sub(a)},
 		}}
 	case "polyline", "polygon":
-		s, _ := n.GetAttribute("points")
+		s, _ := r.getAttr(n, "points")
 		nums, _ := parseNumberList(s)
 		if len(nums)%2 == 1 {
 			nums = nums[:len(nums)-1] // odd count: render up to the error
@@ -240,7 +240,9 @@ func (r *renderer) strokeStyle(cx *ctx, n *dom.Node, cs *css.ComputedStyle, path
 	case css.StrokeLinejoinMiterClip:
 		s.Join = gfx.MiterClipJoin
 	case css.StrokeLinejoinArcs:
-		s.Join = gfx.MiterJoin // arcs unsupported by gfx: fall back to miter
+		// Between straight segments arcs equals miter-clip; joins with
+		// curves are handled by strokeArcs.
+		s.Join = gfx.MiterClipJoin
 	}
 	if len(cs.StrokeDasharray) > 0 {
 		dash := make([]float64, 0, len(cs.StrokeDasharray))
@@ -258,7 +260,7 @@ func (r *renderer) strokeStyle(cx *ctx, n *dom.Node, cs *css.ComputedStyle, path
 		if valid && sum > 0 {
 			off := resolveCSS(cs.StrokeDashoffset, lc, axisOther)
 			// pathLength scales dash lengths (SVG 2 §9.4.3).
-			if pl, ok := n.GetAttribute("pathLength"); ok && pathLen != nil {
+			if pl, ok := r.getAttr(n, "pathLength"); ok && pathLen != nil {
 				if v, ok := parseNumber(pl); ok && v > 0 {
 					scale := pathLen() / v
 					for i := range dash {
@@ -351,6 +353,11 @@ func (r *renderer) paintPath(cx *ctx, n *dom.Node, cs *css.ComputedStyle, pd *pa
 				continue
 			}
 			if paint, ok := r.resolvePaint(cx, n, cs.Stroke, cs.StrokeOpacity, bbox, true); ok {
+				if cs.StrokeLinejoin == css.StrokeLinejoinArcs && len(st.Dash) == 0 && !st.NonScaling && hasCurvedJoin(pd.segs) {
+					if r.strokeArcs(cx, pd, st, paint) {
+						continue
+					}
+				}
 				c.SetTransform(cx.ctm)
 				c.Stroke(pd.path, st, paint)
 			}

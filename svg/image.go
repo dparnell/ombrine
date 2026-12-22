@@ -55,7 +55,7 @@ type imageSource struct {
 }
 
 func (r *renderer) imageSourceOf(n *dom.Node) (imageSource, bool) {
-	h, ok := href(n)
+	h, ok := r.href(n)
 	if !ok {
 		return imageSource{}, false
 	}
@@ -146,7 +146,7 @@ func (r *renderer) renderImage(cx *ctx, n *dom.Node, cs *css.ComputedStyle) {
 	lc := r.lenCtx(cx, cs)
 	bb := func() geom.Rect { return vp }
 	local := r.localTransform(n, cs, lc, bb)
-	par, _ := n.GetAttribute("preserveAspectRatio")
+	par, _ := r.getAttr(n, "preserveAspectRatio")
 	a := ParseAspect(par)
 	r.paintElement(cx, n, cs, local, bb, func(cc *ctx) {
 		if cs.Visibility != css.VisibilityVisible {
@@ -192,6 +192,10 @@ func (r *renderer) renderSVGImage(cx *ctx, src imageSource, vp geom.Rect, a Aspe
 	}
 	sub.work = r.work / 2
 	sub.pixels = r.pixels
+	if t, ok := r.imageTime(doc); ok {
+		sub.anim = imageSnapshot(doc, t)
+		sub.animTime, sub.hasTime = t, true
+	}
 	c := cx.c
 	c.Save()
 	c.SetTransform(cx.ctm)
@@ -200,7 +204,7 @@ func (r *renderer) renderSVGImage(cx *ctx, src imageSource, vp geom.Rect, a Aspe
 	// viewBox it is then mapped by its own preserveAspectRatio, otherwise
 	// the image's preserveAspectRatio scales the intrinsic box.
 	box := fitRect(src.w, src.h, a, vp)
-	if _, st := parseViewBox(root.GetAttr("viewBox")); st == vbValid {
+	if _, st := parseViewBox(sub.getAttrS(root, "viewBox")); st == vbValid {
 		// SVG 2 §12.3: the referenced root's viewBox is mapped with the
 		// <image>'s preserveAspectRatio.
 		box = vp
@@ -213,4 +217,19 @@ func (r *renderer) renderSVGImage(cx *ctx, src imageSource, vp geom.Rect, a Aspe
 		r.work = 0
 	}
 	r.pixels = sub.pixels
+}
+
+// imageTime returns the animation time for an SVG document used as an
+// image inside this render: the provider's DocumentClock if any, else the
+// time of the host document's animations.
+func (r *renderer) imageTime(doc *dom.Document) (float64, bool) {
+	if dc, ok := r.res.(DocumentClock); ok {
+		if t, ok := dc.SVGDocumentTime(doc); ok {
+			return t, true
+		}
+	}
+	if r.hasTime {
+		return r.animTime, true
+	}
+	return 0, false
 }

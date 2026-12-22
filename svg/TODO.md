@@ -2,28 +2,19 @@
 
 ## Needs from other packages (worked around inside svg/)
 
-1. **Presentation attributes are not part of the cascade** (css/style).
-   `style/style.go:320` calls `r.Engine.Compute(Element(n), r.inlineDecls(n), parent, ...)`
-   with only the `style` attribute; `fill="red"`, `stroke-width="2"`, `transform="..."`,
-   `x`, `r`, `d`... on SVG elements never reach css.Engine.
-   Repro: `<svg xmlns="http://www.w3.org/2000/svg"><rect fill="red"/></svg>` →
-   `style.NewResolver(doc).Style(rect).Fill.Kind` is the initial value (black), not red.
-   Workaround: svg/style.go computes SVG element styles itself. It parses presentation
-   attributes with `css.ParseDeclarations` and drops any that a matching author rule
-   also declares (author index over `r.Sheets()`, with @media/@supports/@layer/@container/@scope
-   and shorthand overlap). The rest goes to `r.Engine.Compute` as "inline" declarations
-   in front of the style attribute. Specificity 0 at author level is right for everything
-   except one rare case: an author rule that declares the property but loses on
-   `!important`/layer order from a UA rule.
-   **Impact on layout**: `Resolver.Style(svgRoot)` ignores `<svg width="100" height="50">`,
-   so layout should size replaced `<svg>` boxes with `svg.IntrinsicSize`, which reads the attributes.
-   Fix: add presentation-attribute declarations (spec 0, author origin, before all
-   author rules) in style.Resolver / css.Engine for SVG-namespace elements.
+1. **Presentation attributes**: style.Resolver now installs presentational hints
+   (style/hints.go), so `Resolver.Style(svgElement)` sees `fill="red"` etc. svg/style.go
+   still computes SVG element styles itself, because it must (a) inherit through `<use>`
+   instances from the `<use>` element, (b) inject SMIL-animated properties and
+   attributes on top of the cascade, and (c) map the `mask` attribute (not in
+   style's hint list) to the `mask` shorthand. It also applies `Resolver.Override`
+   (CSS animations/transitions) to SVG elements. The duplicated hint declarations
+   are harmless (svg's copies win only where no author rule competes).
 
-2. **No `mask` shorthand in css** (`css/props_def.go:657` only defines `mask-image`).
-   Repro: `<rect style="mask: url(#m)"/>` has no effect on the computed style.
-   Workaround: svg reads the `mask` presentation attribute directly, and uses
-   `MaskImage` when it holds a `url()`. `mask: url(#m)` in a stylesheet is ignored.
+2. ~~No `mask` shorthand in css~~: css now has the `mask` shorthand. svg maps
+   the `mask` presentation attribute to it (author `mask`/`mask-image` rules
+   win, `mask: none` in a sheet disables `mask="url(#m)"`), and masks are
+   read only from `MaskImage`.
 
 3. css resolves `url(#id)` in style sheets against the document URL (`url(doc.svg#id)`).
    svg handles this by accepting same-document absolute URLs in `fragmentID`.
@@ -31,25 +22,54 @@
 
 ## Not implemented / known gaps
 
-- SMIL animation (`<animate>`, `<set>`, `<animateTransform>`, `<animateMotion>`): out of scope; static rendering only.
-- `<foreignObject>` is not rendered (it would need layout), is not hit-testable and adds nothing to bboxes.
-  Inside `<switch>` it can still be chosen as the child to render, which then shows nothing.
-- External references in `<use href="other.svg#id">`, paint servers, filters and clips in other documents are unsupported (by design).
-  `<image>` and `feImage` do load external rasters/SVGs through `resource.Provider`.
-- Filter inputs `BackgroundImage`, `BackgroundAlpha`, `FillPaint` and `StrokePaint` are transparent black (same as Chrome/Firefox for Background*).
-- Filters on rotated or skewed content run in a scaled, axis-aligned user space and are then transformed, so
-  resolution can differ slightly from browsers. Huge filter regions are rendered at reduced resolution (cap `MaxBufferPixels`).
-- `stroke-linejoin: arcs` falls back to miter (as in Chrome). `miter-clip` is supported.
-- Text: no bidi reordering inside SVG text beyond the per-run direction, no vertical writing modes, no
-  `textLength`/`lengthAdjust`, no `text-overflow`/`inline-size` (SVG 2 auto-wrapped text), no SVG fonts.
-  `dominant-baseline`/`alignment-baseline` use font metric approximations (ideographic, mathematical, hanging).
+- SMIL (svg/anim*.go, contract in README.md): `wallclock()` begin/end values never resolve;
+  `accessKey()` needs the engine to call `TriggerAccessKey`. Syncbase instance times are
+  re-derived when an interval changes, but SMIL's "interval pruning" on restart is
+  simplified. `<animate attributeName="transform">` (not animateTransform) is discrete.
+  Interpolation of lengths with different relative units (`%` vs `em`) is discrete;
+  absolute units are converted to px. `min`/`max` clamp the active duration only.
+  Values of CSS properties that are not presentation attributes animate only with
+  `attributeType="CSS"`. The base value of a CSS property for to/by/additive animations
+  is its presentation attribute, else the computed value for colors, paints, opacities,
+  stroke-width, stroke-dashoffset, stroke-miterlimit and font-size; other properties
+  without an attribute animate as if the base were empty (discrete).
+  getBBox/getCTM (svg.BBox etc.) ignore animated values.
+- `<foreignObject>` renders through `RenderForeignObject`/`HitTestForeignObject`, which
+  the engine must wire to layout (layout/TODO.md, engine/TODO.md "Requests from svg");
+  until then it paints nothing and hit tests return the foreignObject.
+- Mask hit testing renders the mask for the pixel under the pointer and compares it with
+  `MaskHitThreshold` (0.5); browsers ignore masks for hit testing.
+- `BackgroundImage`/`BackgroundAlpha` read the pixels already painted on the current
+  canvas target (the nearest group/layer, e.g. an opacity group), not an
+  `enable-background` accumulation buffer. `FillPaint`/`StrokePaint` fill the filter
+  region with the element's fill/stroke paint (gradients relative to its bbox).
+- Filters on rotated or skewed content run in the element's user space (axis aligned,
+  scaled to device resolution) and are then transformed to device space, as the spec
+  requires. Huge filter regions are rendered at reduced resolution (cap `MaxBufferPixels`).
+- `stroke-linejoin: arcs` is exact for straight segments (miter-clip); joins touching
+  curves use bevel stroking plus a computed arcs region (osculating circles of the offset
+  curves, clipped at the miter length), rasterized as one coverage mask. Dashed and
+  non-scaling strokes fall back to miter-clip. Text strokes use miter-clip.
+- Text: no bidi reordering inside SVG text beyond the per-run direction, no `text-overflow`/
+  `inline-size` (SVG 2 auto-wrapped text), no SVG fonts. `textLength` spreads the difference
+  over the characters' advances (`spacing`) or scales glyphs horizontally
+  (`spacingAndGlyphs`), innermost element last. Vertical writing modes
+  (`vertical-rl/lr`, `sideways-*`, SVG 1.1 `tb`): text-orientation `mixed` uses a simplified
+  UAX #50 table (CJK/Hangul/Kana/emoji upright), upright glyphs advance by ascent+descent
+  (no vertical metrics/`vert` features), textPath stays horizontal, decorations are not
+  drawn under upright glyphs. `dominant-baseline`/`alignment-baseline` use font metric
+  approximations (ideographic, mathematical, hanging).
 - `enable-background`, `color-profile`, `color-rendering`, `shape-rendering` and `text-rendering` are ignored (always anti-aliased).
 - `clip-path` with `<geometry-box>` keywords (e.g. `clip-path: circle() stroke-box`) uses the fill box.
 - `vector-effect` values other than `non-scaling-stroke` (`non-scaling-size`, `non-rotation`, `fixed-position`) are ignored.
 - `pointer-events: bounding-box` uses the fill bbox. Hit testing on text uses glyph cells, not outlines.
-- `requiredFeatures` is ignored (SVG 2 behavior). `requiredExtensions` with any value is false.
+- `requiredFeatures` is ignored (SVG 2 behavior). `requiredExtensions` is true only for the XHTML namespace once foreignObject rendering is wired.
+- External references in `<use href="other.svg#id">`, paint servers, filters and clips in other documents are unsupported (by design).
+  `<image>` and `feImage` do load external rasters/SVGs through `resource.Provider`.
 - Self-referencing `<image href="self.svg">` renders up to `MaxImageDepth` levels deep; Chrome renders nothing.
 - XML: entity references declared in an external DTD are not expanded (see xml/TODO.md).
+- `Render`/`HitTest` with a nil resolver now create a resolver for the document (presentation
+  attributes need a cascade), so document style sheets apply there too.
 
 ## Housekeeping
 

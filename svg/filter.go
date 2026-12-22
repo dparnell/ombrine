@@ -124,6 +124,35 @@ func (r *renderer) drawFiltered(cx *ctx, n *dom.Node, cs *css.ComputedStyle, fil
 	if !r.chargePixels(R) {
 		return
 	}
+	// BackgroundImage: the backdrop already painted on the current target
+	// (the nearest group/layer), resampled into filter space on demand.
+	target := cx.c.Target()
+	bgDirect, bgToDevice := direct, toDevice
+	prevBackdrop := r.filterBackdrop
+	r.filterBackdrop = func(rc image.Rectangle) *image.RGBA {
+		out := image.NewRGBA(rc)
+		if target == nil || rc.Empty() {
+			return out
+		}
+		if bgDirect {
+			tb := target.Bounds().Intersect(rc)
+			for y := tb.Min.Y; y < tb.Max.Y; y++ {
+				copy(out.Pix[out.PixOffset(tb.Min.X, y):out.PixOffset(tb.Max.X, y)], target.Pix[target.PixOffset(tb.Min.X, y):target.PixOffset(tb.Max.X, y)])
+			}
+			return out
+		}
+		inv, ok := bgToDevice.Invert()
+		if !ok {
+			return out
+		}
+		oc := gfx.NewCanvas(out)
+		oc.SetTransform(inv)
+		tb := target.Bounds()
+		tr := geom.Rect{Min: geom.Pt(float64(tb.Min.X), float64(tb.Min.Y)), Max: geom.Pt(float64(tb.Max.X), float64(tb.Max.Y))}
+		oc.DrawImage(target, tr, tr, true)
+		return out
+	}
+	defer func() { r.filterBackdrop = prevBackdrop }()
 	src := image.NewRGBA(R)
 	sc := gfx.NewCanvas(src)
 	sub := *cx
@@ -169,11 +198,11 @@ func (r *renderer) filterRegion(cx *ctx, el *dom.Node, bbox func() geom.Rect) (g
 	chain := r.filterChain(el)
 	fcs := r.st.styleOf(el)
 	lc := r.lenCtx(cx, fcs)
-	units, _ := chainAttr(chain, "filterUnits")
+	units, _ := r.chainAttr(chain, "filterUnits")
 	obb := strings.TrimSpace(units) != "userSpaceOnUse"
 	get := func(name string, def Length, ax axis) float64 {
 		l := def
-		if s, ok := chainAttr(chain, name); ok {
+		if s, ok := r.chainAttr(chain, name); ok {
 			if v, ok := parseLength(s); ok {
 				l = v
 			}
@@ -261,8 +290,46 @@ type fctx struct {
 	source   *fimg
 	alpha    *fimg
 	results  map[string]*fimg
+	bboxFn   func() geom.Rect
 	last     *fimg
 	lastRect image.Rectangle
+	backdrop func(image.Rectangle) *image.RGBA
+	bg       *fimg
+	paints   [2]*fimg
+}
+
+// paintInput returns the FillPaint/StrokePaint input: the filter region
+// filled with the element's fill or stroke paint (SVG 1.1 §15.7.2).
+func (fc *fctx) paintInput(stroke bool) *fimg {
+	k := 0
+	if stroke {
+		k = 1
+	}
+	if fc.paints[k] != nil {
+		return fc.paints[k]
+	}
+	img := image.NewRGBA(fc.region)
+	out := &fimg{img: img}
+	fc.paints[k] = out
+	if fc.cs == nil || !fc.r.chargePixels(fc.region) {
+		return out
+	}
+	p, op := fc.cs.Fill, fc.cs.FillOpacity
+	if stroke {
+		p, op = fc.cs.Stroke, fc.cs.StrokeOpacity
+	}
+	bb := fc.bbox
+	if bb.Empty() && fc.bboxFn != nil {
+		bb = fc.bboxFn()
+	}
+	paint, ok := fc.r.resolvePaint(fc.cx, fc.n, p, op, func() geom.Rect { return bb }, stroke)
+	if !ok {
+		return out
+	}
+	c := gfx.NewCanvas(img)
+	c.SetTransform(fc.sp.m())
+	c.FillRect(fc.regionU, paint)
+	return out
 }
 
 func (fc *fctx) getInput(name string) *fimg {
@@ -279,8 +346,22 @@ func (fc *fctx) getInput(name string) *fimg {
 			fc.alpha = &fimg{img: alphaOnly(fc.source.img)}
 		}
 		return fc.alpha
-	case "BackgroundImage", "BackgroundAlpha", "FillPaint", "StrokePaint":
-		return &fimg{img: image.NewRGBA(image.Rectangle{})}
+	case "BackgroundImage", "BackgroundAlpha":
+		if fc.bg == nil {
+			var img *image.RGBA
+			if fc.backdrop != nil && fc.r.chargePixels(fc.region) {
+				img = fc.backdrop(fc.region)
+			} else {
+				img = image.NewRGBA(image.Rectangle{})
+			}
+			fc.bg = &fimg{img: img}
+		}
+		if strings.TrimSpace(name) == "BackgroundAlpha" {
+			return &fimg{img: alphaOnly(fc.bg.img)}
+		}
+		return fc.bg
+	case "FillPaint", "StrokePaint":
+		return fc.paintInput(strings.TrimSpace(name) == "StrokePaint")
 	}
 	if v, ok := fc.results[strings.TrimSpace(name)]; ok {
 		return v
@@ -351,8 +432,8 @@ func (r *renderer) applyFilterElement(cx *ctx, n *dom.Node, cs *css.ComputedStyl
 	if pr.Empty() {
 		return nil
 	}
-	pu, _ := chainAttr(chain, "primitiveUnits")
-	fc := &fctx{r: r, cx: cx, n: n, cs: cs, sp: sp, region: pr, regionU: region, obb: strings.TrimSpace(pu) == "objectBoundingBox", results: map[string]*fimg{}}
+	pu, _ := r.chainAttr(chain, "primitiveUnits")
+	fc := &fctx{r: r, cx: cx, n: n, cs: cs, sp: sp, region: pr, regionU: region, obb: strings.TrimSpace(pu) == "objectBoundingBox", results: map[string]*fimg{}, backdrop: r.filterBackdrop, bboxFn: bbox}
 	if fc.obb {
 		fc.bbox = bbox()
 	}
@@ -402,7 +483,7 @@ func (r *renderer) applyFilterElement(cx *ctx, n *dom.Node, cs *css.ComputedStyl
 		}
 		fc.last = res
 		fc.lastRect = sub
-		if name, ok := c.GetAttribute("result"); ok && strings.TrimSpace(name) != "" {
+		if name, ok := r.getAttr(c, "result"); ok && strings.TrimSpace(name) != "" {
 			fc.results[strings.TrimSpace(name)] = res
 		}
 	}
@@ -431,7 +512,7 @@ func (fc *fctx) subregion(c *dom.Node, pcs *css.ComputedStyle) (image.Rectangle,
 			if a == "in2" && !needsIn2(c.LocalName) {
 				continue
 			}
-			v, _ := c.GetAttribute(a)
+			v, _ := fc.r.getAttr(c, a)
 			v = strings.TrimSpace(v)
 			var rc image.Rectangle
 			switch v {
@@ -465,7 +546,7 @@ func (fc *fctx) subregion(c *dom.Node, pcs *css.ComputedStyle) (image.Rectangle,
 				if !isSVG(m, "feMergeNode") {
 					continue
 				}
-				v, _ := m.GetAttribute("in")
+				v, _ := fc.r.getAttr(m, "in")
 				v = strings.TrimSpace(v)
 				if res, ok := fc.results[v]; ok && res.img != nil {
 					if first {
@@ -487,7 +568,7 @@ func (fc *fctx) subregion(c *dom.Node, pcs *css.ComputedStyle) (image.Rectangle,
 	// Explicit attributes override per component.
 	x0, y0, x1, y1 := float64(def.Min.X), float64(def.Min.Y), float64(def.Max.X), float64(def.Max.Y)
 	userX := func(name string, ax axis) (float64, bool) {
-		s, ok := c.GetAttribute(name)
+		s, ok := fc.r.getAttr(c, name)
 		if !ok {
 			return 0, false
 		}
@@ -505,7 +586,7 @@ func (fc *fctx) subregion(c *dom.Node, pcs *css.ComputedStyle) (image.Rectangle,
 		return l.resolve(lc, ax), true
 	}
 	userLen := func(name string, ax axis) (float64, bool) {
-		s, ok := c.GetAttribute(name)
+		s, ok := fc.r.getAttr(c, name)
 		if !ok {
 			return 0, false
 		}
@@ -558,7 +639,12 @@ func needsIn2(name string) bool {
 	return false
 }
 
-func attrNum(n *dom.Node, name string, def float64) float64 {
+// attrGetter reads (possibly animated) attributes.
+type attrGetter interface {
+	GetAttribute(string) (string, bool)
+}
+
+func attrNum(n attrGetter, name string, def float64) float64 {
 	if s, ok := n.GetAttribute(name); ok {
 		if v, ok := parseNumber(s); ok {
 			return v
@@ -587,13 +673,13 @@ func linearColor(c color.NRGBA) color.NRGBA {
 
 // primitive evaluates one filter primitive.
 func (fc *fctx) primitive(c *dom.Node, pcs *css.ComputedStyle, sub image.Rectangle, linear bool, inputsRect image.Rectangle) *fimg {
-	inAttr, hasIn := c.GetAttribute("in")
+	inAttr, hasIn := fc.r.getAttr(c, "in")
 	if !hasIn {
 		inAttr = ""
 	}
 	in := func() *image.RGBA { return toSpace(fc.getInput(inAttr), linear) }
 	in2 := func() *image.RGBA {
-		v, ok := c.GetAttribute("in2")
+		v, ok := fc.r.getAttr(c, "in2")
 		if !ok {
 			v = ""
 		}
@@ -601,7 +687,7 @@ func (fc *fctx) primitive(c *dom.Node, pcs *css.ComputedStyle, sub image.Rectang
 	}
 	out := func(img *image.RGBA) *fimg { return &fimg{img: img, linear: linear} }
 	edge := func(def filter.EdgeMode) filter.EdgeMode {
-		switch v, _ := c.GetAttribute("edgeMode"); strings.TrimSpace(v) {
+		switch v, _ := fc.r.getAttr(c, "edgeMode"); strings.TrimSpace(v) {
 		case "duplicate":
 			return filter.EdgeDuplicate
 		case "wrap":
@@ -614,7 +700,7 @@ func (fc *fctx) primitive(c *dom.Node, pcs *css.ComputedStyle, sub image.Rectang
 	switch c.LocalName {
 	case "feGaussianBlur":
 		sx, sy := 0.0, 0.0
-		if s, ok := c.GetAttribute("stdDeviation"); ok {
+		if s, ok := fc.r.getAttr(c, "stdDeviation"); ok {
 			a, b, ok := parseNumberOptionalNumber(s)
 			if ok && a >= 0 && b >= 0 {
 				sx, sy = a, b
@@ -629,8 +715,8 @@ func (fc *fctx) primitive(c *dom.Node, pcs *css.ComputedStyle, sub image.Rectang
 		}
 		return out(filter.GaussianBlur(in(), sub, sx, sy, edge(filter.EdgeNone)))
 	case "feOffset":
-		dx := fc.px(attrNum(c, "dx", 0), axisX)
-		dy := fc.px(attrNum(c, "dy", 0), axisY)
+		dx := fc.px(attrNum(fc.r.av(c), "dx", 0), axisX)
+		dy := fc.px(attrNum(fc.r.av(c), "dy", 0), axisY)
 		return out(filter.Offset(in(), sub, dx, dy))
 	case "feFlood":
 		col := nrgba(pcs.FloodColor, pcs.FloodOpacity)
@@ -639,10 +725,10 @@ func (fc *fctx) primitive(c *dom.Node, pcs *css.ComputedStyle, sub image.Rectang
 		}
 		return out(filter.Flood(sub, col, 1))
 	case "feDropShadow":
-		dx := fc.px(attrNum(c, "dx", 2), axisX)
-		dy := fc.px(attrNum(c, "dy", 2), axisY)
+		dx := fc.px(attrNum(fc.r.av(c), "dx", 2), axisX)
+		dy := fc.px(attrNum(fc.r.av(c), "dy", 2), axisY)
 		sx, sy := 2.0, 2.0
-		if s, ok := c.GetAttribute("stdDeviation"); ok {
+		if s, ok := fc.r.getAttr(c, "stdDeviation"); ok {
 			if a, b, ok := parseNumberOptionalNumber(s); ok && a >= 0 && b >= 0 {
 				sx, sy = a, b
 			}
@@ -654,8 +740,8 @@ func (fc *fctx) primitive(c *dom.Node, pcs *css.ComputedStyle, sub image.Rectang
 		}
 		return out(filter.DropShadow(in(), sub, dx, dy, std, col))
 	case "feColorMatrix":
-		typ, _ := c.GetAttribute("type")
-		vals, _ := c.GetAttribute("values")
+		typ, _ := fc.r.getAttr(c, "type")
+		vals, _ := fc.r.getAttr(c, "values")
 		nums, ok := parseNumberList(vals)
 		m := filter.IdentityMatrix
 		switch strings.TrimSpace(typ) {
@@ -681,7 +767,7 @@ func (fc *fctx) primitive(c *dom.Node, pcs *css.ComputedStyle, sub image.Rectang
 		return out(filter.ColorMatrix(in(), sub, m))
 	case "feComposite":
 		op := filter.CompositeOver
-		switch v, _ := c.GetAttribute("operator"); strings.TrimSpace(v) {
+		switch v, _ := fc.r.getAttr(c, "operator"); strings.TrimSpace(v) {
 		case "in":
 			op = filter.CompositeIn
 		case "out":
@@ -695,14 +781,14 @@ func (fc *fctx) primitive(c *dom.Node, pcs *css.ComputedStyle, sub image.Rectang
 		case "lighter":
 			op = filter.CompositeLighter
 		}
-		return out(filter.Composite(in(), in2(), sub, op, attrNum(c, "k1", 0), attrNum(c, "k2", 0), attrNum(c, "k3", 0), attrNum(c, "k4", 0)))
+		return out(filter.Composite(in(), in2(), sub, op, attrNum(fc.r.av(c), "k1", 0), attrNum(fc.r.av(c), "k2", 0), attrNum(fc.r.av(c), "k3", 0), attrNum(fc.r.av(c), "k4", 0)))
 	case "feMerge":
 		var layers []*image.RGBA
 		for m := c.FirstChild; m != nil; m = m.NextSibling {
 			if !isSVG(m, "feMergeNode") {
 				continue
 			}
-			v, ok := m.GetAttribute("in")
+			v, ok := fc.r.getAttr(m, "in")
 			if !ok {
 				v = ""
 			}
@@ -716,7 +802,7 @@ func (fc *fctx) primitive(c *dom.Node, pcs *css.ComputedStyle, sub image.Rectang
 			"hard-light": filter.BlendHardLight, "soft-light": filter.BlendSoftLight, "difference": filter.BlendDifference,
 			"exclusion": filter.BlendExclusion, "hue": filter.BlendHue, "saturation": filter.BlendSaturation, "color": filter.BlendColor,
 			"luminosity": filter.BlendLuminosity}
-		if v, ok := c.GetAttribute("mode"); ok {
+		if v, ok := fc.r.getAttr(c, "mode"); ok {
 			if m, ok := modes[strings.TrimSpace(v)]; ok {
 				mode = m
 			}
@@ -724,11 +810,11 @@ func (fc *fctx) primitive(c *dom.Node, pcs *css.ComputedStyle, sub image.Rectang
 		return out(filter.Blend(in(), in2(), sub, mode))
 	case "feMorphology":
 		op := filter.Erode
-		if v, _ := c.GetAttribute("operator"); strings.TrimSpace(v) == "dilate" {
+		if v, _ := fc.r.getAttr(c, "operator"); strings.TrimSpace(v) == "dilate" {
 			op = filter.Dilate
 		}
 		rx, ry := 0.0, 0.0
-		if s, ok := c.GetAttribute("radius"); ok {
+		if s, ok := fc.r.getAttr(c, "radius"); ok {
 			if a, b, ok := parseNumberOptionalNumber(s); ok {
 				rx, ry = a, b
 			}
@@ -746,7 +832,7 @@ func (fc *fctx) primitive(c *dom.Node, pcs *css.ComputedStyle, sub image.Rectang
 			if f.Type != dom.ElementNode || f.Namespace != dom.NamespaceSVG {
 				continue
 			}
-			tf := transferFunc(f)
+			tf := fc.r.transferFunc(f)
 			switch f.LocalName {
 			case "feFuncR":
 				fr = tf
@@ -761,17 +847,17 @@ func (fc *fctx) primitive(c *dom.Node, pcs *css.ComputedStyle, sub image.Rectang
 		return out(filter.ComponentTransfer(in(), sub, fr, fg, fb, fa))
 	case "feTurbulence":
 		bx, by := 0.0, 0.0
-		if s, ok := c.GetAttribute("baseFrequency"); ok {
+		if s, ok := fc.r.getAttr(c, "baseFrequency"); ok {
 			if a, b, ok := parseNumberOptionalNumber(s); ok && a >= 0 && b >= 0 {
 				bx, by = a, b
 			}
 		}
-		oct := int(attrNum(c, "numOctaves", 1))
+		oct := int(attrNum(fc.r.av(c), "numOctaves", 1))
 		if oct > filter.MaxOctaves {
 			oct = filter.MaxOctaves
 		}
-		typ, _ := c.GetAttribute("type")
-		st, _ := c.GetAttribute("stitchTiles")
+		typ, _ := fc.r.getAttr(c, "type")
+		st, _ := fc.r.getAttr(c, "stitchTiles")
 		// Pixel → filter user space (inverse of sp; obb primitive units
 		// make the user space the bbox unit square).
 		inv := geom.Matrix{A: 1 / fc.sp.kx, D: 1 / fc.sp.ky, E: -fc.sp.tx / fc.sp.kx, F: -fc.sp.ty / fc.sp.ky}
@@ -779,7 +865,7 @@ func (fc *fctx) primitive(c *dom.Node, pcs *css.ComputedStyle, sub image.Rectang
 			inv = geom.Matrix{A: 1 / fc.bbox.W(), D: 1 / fc.bbox.H(), E: -fc.bbox.Min.X / fc.bbox.W(), F: -fc.bbox.Min.Y / fc.bbox.H()}.Mul(inv)
 		}
 		tu := inv.TransformRect(geom.Rect{Min: geom.Pt(float64(sub.Min.X), float64(sub.Min.Y)), Max: geom.Pt(float64(sub.Max.X), float64(sub.Max.Y))})
-		p := filter.TurbulenceParams{BaseFreqX: bx, BaseFreqY: by, NumOctaves: oct, Seed: attrNum(c, "seed", 0),
+		p := filter.TurbulenceParams{BaseFreqX: bx, BaseFreqY: by, NumOctaves: oct, Seed: attrNum(fc.r.av(c), "seed", 0),
 			Stitch: strings.TrimSpace(st) == "stitch", FractalNoise: strings.TrimSpace(typ) == "fractalNoise",
 			Transform: [6]float64{inv.A, inv.B, inv.C, inv.D, inv.E, inv.F}, Tile: [4]float64{tu.Min.X, tu.Min.Y, tu.W(), tu.H()}}
 		// Turbulence output is defined in the primitive's color space.
@@ -794,9 +880,9 @@ func (fc *fctx) primitive(c *dom.Node, pcs *css.ComputedStyle, sub image.Rectang
 		}
 		return out(filter.Tile(img, img.Bounds(), sub))
 	case "feDisplacementMap":
-		scale := fc.px(attrNum(c, "scale", 0), axisOther)
+		scale := fc.px(attrNum(fc.r.av(c), "scale", 0), axisOther)
 		ch := func(name string) filter.Channel {
-			switch v, _ := c.GetAttribute(name); strings.TrimSpace(v) {
+			switch v, _ := fc.r.getAttr(c, name); strings.TrimSpace(v) {
 			case "R":
 				return filter.ChannelR
 			case "G":
@@ -807,7 +893,7 @@ func (fc *fctx) primitive(c *dom.Node, pcs *css.ComputedStyle, sub image.Rectang
 			return filter.ChannelA
 		}
 		// in2 (the map) is used in its own color space per spec.
-		v2, ok := c.GetAttribute("in2")
+		v2, ok := fc.r.getAttr(c, "in2")
 		if !ok {
 			v2 = ""
 		}
@@ -815,7 +901,7 @@ func (fc *fctx) primitive(c *dom.Node, pcs *css.ComputedStyle, sub image.Rectang
 		return out(filter.DisplacementMap(in(), m.img, sub, scale, ch("xChannelSelector"), ch("yChannelSelector")))
 	case "feConvolveMatrix":
 		ox, oy := 3, 3
-		if s, ok := c.GetAttribute("order"); ok {
+		if s, ok := fc.r.getAttr(c, "order"); ok {
 			a, b, ok := parseNumberOptionalNumber(s)
 			if !ok || a != math.Trunc(a) || b != math.Trunc(b) || a < 1 || b < 1 {
 				return out(image.NewRGBA(sub))
@@ -825,19 +911,19 @@ func (fc *fctx) primitive(c *dom.Node, pcs *css.ComputedStyle, sub image.Rectang
 		if ox*oy > filter.MaxConvolveKernel {
 			return out(image.NewRGBA(sub))
 		}
-		ks, _ := c.GetAttribute("kernelMatrix")
+		ks, _ := fc.r.getAttr(c, "kernelMatrix")
 		kern, ok := parseNumberList(ks)
 		if !ok || len(kern) != ox*oy {
 			return out(image.NewRGBA(sub))
 		}
-		div := attrNum(c, "divisor", 0)
-		tx := int(attrNum(c, "targetX", float64(ox/2)))
-		ty := int(attrNum(c, "targetY", float64(oy/2)))
+		div := attrNum(fc.r.av(c), "divisor", 0)
+		tx := int(attrNum(fc.r.av(c), "targetX", float64(ox/2)))
+		ty := int(attrNum(fc.r.av(c), "targetY", float64(oy/2)))
 		if tx < 0 || tx >= ox || ty < 0 || ty >= oy {
 			return out(image.NewRGBA(sub))
 		}
-		pa, _ := c.GetAttribute("preserveAlpha")
-		return out(filter.ConvolveMatrix(in(), sub, ox, oy, kern, div, attrNum(c, "bias", 0), tx, ty, edge(filter.EdgeDuplicate), strings.TrimSpace(pa) == "true"))
+		pa, _ := fc.r.getAttr(c, "preserveAlpha")
+		return out(filter.ConvolveMatrix(in(), sub, ox, oy, kern, div, attrNum(fc.r.av(c), "bias", 0), tx, ty, edge(filter.EdgeDuplicate), strings.TrimSpace(pa) == "true"))
 	case "feDiffuseLighting", "feSpecularLighting":
 		light, ok := fc.light(c)
 		if !ok {
@@ -847,18 +933,19 @@ func (fc *fctx) primitive(c *dom.Node, pcs *css.ComputedStyle, sub image.Rectang
 		if linear {
 			col = linearColor(col)
 		}
-		ss := attrNum(c, "surfaceScale", 1)
+		ss := attrNum(fc.r.av(c), "surfaceScale", 1)
 		if c.LocalName == "feDiffuseLighting" {
-			return out(filter.DiffuseLighting(in(), sub, ss, attrNum(c, "diffuseConstant", 1), col, light))
+			return out(filter.DiffuseLighting(in(), sub, ss, attrNum(fc.r.av(c), "diffuseConstant", 1), col, light))
 		}
-		return out(filter.SpecularLighting(in(), sub, ss, attrNum(c, "specularConstant", 1), attrNum(c, "specularExponent", 1), col, light))
+		return out(filter.SpecularLighting(in(), sub, ss, attrNum(fc.r.av(c), "specularConstant", 1), attrNum(fc.r.av(c), "specularExponent", 1), col, light))
 	}
 	// Unknown primitive: per spec the filter chain is in error → treat as
 	// transparent black.
 	return out(image.NewRGBA(sub))
 }
 
-func transferFunc(f *dom.Node) filter.TransferFunc {
+func (r *renderer) transferFunc(fn *dom.Node) filter.TransferFunc {
+	f := r.av(fn)
 	typ, _ := f.GetAttribute("type")
 	var t filter.TransferType
 	switch strings.TrimSpace(typ) {
@@ -897,7 +984,7 @@ func (fc *fctx) light(c *dom.Node) (filter.Light, bool) {
 			continue
 		}
 		pt := func(xn, yn, zn string) (float64, float64, float64) {
-			x, y, z := attrNum(l, xn, 0), attrNum(l, yn, 0), attrNum(l, zn, 0)
+			x, y, z := attrNum(fc.r.av(l), xn, 0), attrNum(fc.r.av(l), yn, 0), attrNum(fc.r.av(l), zn, 0)
 			if fc.obb {
 				x = fc.bbox.Min.X + x*fc.bbox.W()
 				y = fc.bbox.Min.Y + y*fc.bbox.H()
@@ -907,7 +994,7 @@ func (fc *fctx) light(c *dom.Node) (filter.Light, bool) {
 		}
 		switch l.LocalName {
 		case "feDistantLight":
-			return filter.Light{Type: filter.DistantLight, Azimuth: attrNum(l, "azimuth", 0), Elevation: attrNum(l, "elevation", 0)}, true
+			return filter.Light{Type: filter.DistantLight, Azimuth: attrNum(fc.r.av(l), "azimuth", 0), Elevation: attrNum(fc.r.av(l), "elevation", 0)}, true
 		case "fePointLight":
 			x, y, z := pt("x", "y", "z")
 			return filter.Light{Type: filter.PointLight, X: x, Y: y, Z: z}, true
@@ -915,8 +1002,8 @@ func (fc *fctx) light(c *dom.Node) (filter.Light, bool) {
 			x, y, z := pt("x", "y", "z")
 			px, py, pz := pt("pointsAtX", "pointsAtY", "pointsAtZ")
 			lt := filter.Light{Type: filter.SpotLight, X: x, Y: y, Z: z, PointsAtX: px, PointsAtY: py, PointsAtZ: pz,
-				SpecularExponent: attrNum(l, "specularExponent", 1)}
-			if s, ok := l.GetAttribute("limitingConeAngle"); ok {
+				SpecularExponent: attrNum(fc.r.av(l), "specularExponent", 1)}
+			if s, ok := fc.r.getAttr(l, "limitingConeAngle"); ok {
 				if v, ok := parseNumber(s); ok {
 					lt.LimitingConeAngle = v
 					lt.HasCone = true
@@ -935,7 +1022,7 @@ func (fc *fctx) feImage(c *dom.Node, pcs *css.ComputedStyle, sub image.Rectangle
 	if sub.Empty() {
 		return &fimg{img: out}
 	}
-	h, ok := href(c)
+	h, ok := r.href(c)
 	if !ok {
 		return &fimg{img: out}
 	}
@@ -962,7 +1049,7 @@ func (fc *fctx) feImage(c *dom.Node, pcs *css.ComputedStyle, sub image.Rectangle
 		return &fimg{img: out}
 	}
 	b := img.Bounds()
-	par, _ := c.GetAttribute("preserveAspectRatio")
+	par, _ := r.getAttr(c, "preserveAspectRatio")
 	a := ParseAspect(par)
 	vp := geom.Rect{Min: geom.Pt(float64(sub.Min.X), float64(sub.Min.Y)), Max: geom.Pt(float64(sub.Max.X), float64(sub.Max.Y))}
 	dst := fitRect(float64(b.Dx()), float64(b.Dy()), a, vp)

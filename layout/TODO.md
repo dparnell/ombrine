@@ -205,3 +205,164 @@ used (the go.dev icons failed for that reason, not only for ligatures).
    render `<span class="material-icons">home</span>`. Measured width is
    96px at 24px (4 glyphs) instead of 24px (1 ligature glyph). Seen on
    go.dev: the nav shows "Why Goarrow_drop_down", "Docsarrow_drop_down".
+
+## Performance hot spots (engine pipeline benchmark)
+
+Measured with `go test ./engine -run '^$' -bench 'Pipeline$' -benchtime 5x`
+(engine/pipeline_bench_test.go, generated ~5.6k-element stress page,
+1280x800, DPR 1, AMD Ryzen 5 8540U; pprof with `-cpuprofile`).
+
+1. **Outer box-shadow clip allocates a canvas-sized mask per box**
+   (paintborder.go `paintOuterShadows`). The "hole" path is the border box
+   inflated by `far := 1e5`, so `gfx.Canvas.ClipPath` rasterizes an
+   anti-aliased mask covering the whole clip box (the full canvas) for
+   every box with a shadow. On the stress page (400 small shadowed pills)
+   this is 70% of all paint allocations: PaintViewport 84 ms / 69 MB per
+   frame, PaintFull (1280x8000 canvas) **10.8 s / 10.7 GB**. Bounding the
+   hole by the shadow extent instead fixes it:
+   ```go
+   far := 0.0
+   for _, s := range shadows {
+       if !s.Inset {
+           far = math.Max(far, math.Abs(s.OffsetX)+math.Abs(s.OffsetY)+math.Max(0, s.Spread)+s.Blur*1.5+2)
+       }
+   }
+   ```
+   With that change (tried in a scratch copy): PaintViewport 28 ms / 3.9 MB,
+   PaintFull 0.30 s / 29 MB (36x faster). Inset shadows and other
+   `ClipPath` users with huge rectangles should be checked the same way.
+2. **Culling walks every display item** (paint.go `visibleItem`):
+   `inkMargin` + `docRect` run for all ~10k items of the document on every
+   Paint, even for a 800 px viewport: 20% of PaintViewport CPU after fix 1
+   (inkMargin 6% flat). Cache each item's document-space ink rect per
+   paint generation, or keep a coarse y-bucket index of top-level items.
+3. **::before/::after styles computed for every element**: `addPseudo`
+   (build.go:328) calls `Resolver.PseudoStyle`, which runs a full
+   `css.Engine.Compute` (~2 KB ComputedStyle + all-properties loop) for each
+   element whenever any `::before`/`::after` rule exists (the UA sheet
+   has some), only to find `content: none`. style now has
+   `Resolver.PseudoBox(n, p)`, which returns nil without computing when no
+   rule targets that pseudo-element of n. Switching addPseudo to it cut
+   the Relayout benchmark (cold styles + layout) from ~530 to ~415 ms CPU
+   per op (-22%) in a scratch copy.
+4. Layout proper (warm style cache) is ~89 ms; the biggest subtrees are
+   grid intrinsic sizing (`grid.contentWidths` → `lctx.contribution` →
+   `tableWrapperWidth` / `table.IntrinsicWidths`, 22% of Layout), line
+   breaking (`runLines`/`lineBreaker.finish`, 11%) and box tree building
+   (10%). `lctx.font` map lookups (fontKey struct hashing) show up at 1-2%.
+   GC is ~25% of Layout CPU (292k allocations per layout).
+
+## Requests from svg
+
+**foreignObject rendering.** svg cannot import layout, so it calls hooks
+that the engine will wire to two new layout functions (svg/foreign.go,
+svg/README.md):
+
+```go
+// PaintForeignObject lays out the child nodes of fo (an SVG
+// <foreignObject>, usually HTML elements and text) as an independent block
+// formatting context whose containing block is box.W()×box.H() CSS px
+// (fo acts like a root: it establishes a stacking context and is the
+// containing block for absolute/fixed descendants), and paints it with the
+// content box's top-left corner at box.Min. c's current transform maps
+// box's coordinate space to device pixels (it may scale, rotate or skew);
+// the overflow clip and fo's own opacity/filter/clip/mask are already
+// applied by svg. Styles come from r (r.Style(child)); fo's computed style
+// is the parent style for inheritance. res is the document's provider.
+func PaintForeignObject(c *gfx.Canvas, fo *dom.Node, r *style.Resolver, res resource.Provider, box geom.Rect)
+
+// HitTestForeignObject returns the deepest node (element or text parent)
+// under p, given in box's coordinate space, or nil (pointer-events aware,
+// like Tree.HitTest).
+func HitTestForeignObject(fo *dom.Node, r *style.Resolver, res resource.Provider, box geom.Rect, p geom.Point) *dom.Node
+```
+
+Both are called once per paint / hit test of the inline SVG, so cache the
+laid-out subtree per `fo` keyed by (`doc.Version`, resolver styles
+generation, box size) and keep the work bounded (the same limits as
+iframes/replaced content). Nested `<svg>` inside the HTML content should
+go through the normal replaced-SVG path (it re-enters svg.Render).
+The box tree builder should not create boxes for foreignObject children in
+the main tree (the `<svg>` is replaced content).
+
+## Requests from text shaping
+
+gfx/text.Shape is now an OpenType shaper (GSUB/GPOS, script shapers,
+variable and color fonts, emoji clusters). The API is backward compatible;
+these changes let layout use the new parts.
+
+1. **Pass CSS font features** in `shapeOpts` (layout/fonts.go) through
+   `text.ShapeOptions.Features` (`[]text.Feature{Tag, Value}`, applied after
+   the defaults, so later entries win):
+   - Font variants, in this order, then `font-feature-settings`:
+     - `font-variant-ligatures`: common → liga, clig; discretionary → dlig;
+       historical → hlig; contextual → calt; `no-*` → the same tags = 0.
+       Keep `NoLigatures` for `none`.
+     - `font-variant-caps`: small-caps → smcp; all-small-caps → smcp + c2sc;
+       petite-caps → pcap; all-petite-caps → pcap + c2pc; unicase → unic;
+       titling-caps → titl.
+     - `font-variant-numeric`: lining-nums → lnum; oldstyle-nums → onum;
+       proportional-nums → pnum; tabular-nums → tnum;
+       diagonal-fractions → frac; stacked-fractions → afrc; ordinal → ordn;
+       slashed-zero → zero.
+     - `font-variant-east-asian`: jis78/83/90/04 → jp78/jp83/jp90/jp04;
+       simplified → smpl; traditional → trad; full-width → fwid;
+       proportional-width → pwid; ruby → ruby.
+     - `font-variant-position`: sub → subs; super → sups.
+   - `font-feature-settings` (`cs.FontFeatureSettings`) goes last, verbatim.
+   - Synthesized small caps should only be used when the face lacks smcp
+     (`text` has no query yet; keep the current behavior until then).
+2. **Pass `font-variation-settings`** (`cs.FontVariationSettings`) as
+   `ShapeOptions.Variations` (`[]text.Variation{Tag, Value}`). Weight,
+   width and slant already go through `FontDB.Match`.
+   `font-optical-sizing: auto` is applied automatically (opsz = font size
+   in px). For `none`, pass `Variation{"opsz", <axis default>}`; get the
+   default from `text.VariationAxes(face)`.
+3. **Pass the content language** (the `lang` attribute, inherited) as
+   `ShapeOptions.Language` (BCP 47, e.g. "tr", "sr-Latn", "ur"). It selects
+   the OpenType language system (Turkish i, Serbian forms, Urdu digits).
+   It must be part of any shaping cache key.
+4. **Mark offsets.** `text.Glyph` has new `XOffset` and `YOffset` fields
+   (GPOS mark and cursive displacement in px, y down). `DrawText` and
+   `Glyphs.Path` draw at `X+XOffset, Y+YOffset`.
+   - sliceGlyphs, justifyGlyphs and the RTL and tab re-basing in inline.go
+     copy whole Glyph structs, so the offsets survive. Keep it that way:
+     never rebuild Glyphs from only ID, X and Advance.
+   - The paint-band hash in bands.go (around line 516) must also hash
+     `g.XOffset` and `g.YOffset`. Otherwise a change in mark position can
+     reuse a stale band.
+5. **Cluster semantics.**
+   - `Glyph.Cluster` is the UTF-8 byte offset of the cluster start.
+   - A cluster can span several characters (ligatures, Indic syllables,
+     emoji ZWJ sequences, flags, base + marks), and several glyphs can
+     share one cluster. Marks have `Advance == 0`.
+   - Clusters are monotonic: non-decreasing for LTR, non-increasing for an
+     RTL run (visual order), so the `it.cum` loop in inline.go is valid once
+     RTL runs are reversed to logical order.
+   - Line breaking and `sliceGlyphs` must never split a cluster.
+   - justifyGlyphs should widen only the last glyph of a cluster whose
+     source byte is a space. It already does this, because space clusters
+     are single glyphs.
+6. **Caret, selection and DOM offsets.**
+   - Use `text.UTF16Offset(s, byteOff)`, `text.ByteOffset(s, u16)` and
+     `Glyphs.UTF16Clusters(s)` to convert between glyph clusters and DOM
+     (UTF-16) offsets.
+   - Inside a multi-character cluster (an "ffi" ligature, an Indic
+     conjunct), selection.go should split the cluster advance evenly among
+     its grapheme boundaries (`text.GraphemeBoundaries`). Never place a
+     caret inside an emoji sequence or a syllable whose glyphs were
+     reordered.
+7. **Bidi and script.**
+   - Shape one bidi level run at a time with `RTL` set, as now.
+   - Script itemization and font fallback (including the color emoji font
+     for emoji-presentation clusters) happen inside Shape. Pass whole level
+     runs; do not split by script or font in layout. Splitting breaks
+     Arabic joining and Indic syllables across the split.
+   - Arabic joining also crosses inline element boundaries in browsers
+     (`<b>` inside a word). To get that, shape the whole text of the
+     paragraph's level run once and slice the glyphs per element by cluster,
+     instead of shaping each inline item separately.
+8. **Color glyphs.** `DrawText` draws COLR/CPAL, CBDT and sbix glyphs
+   itself. Do not replace a glyph's paint with the text color for emoji.
+   Text-shadow and `color` only affect outline glyphs (and COLR
+   foreground-color layers), as in browsers.

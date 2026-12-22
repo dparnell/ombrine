@@ -19,8 +19,8 @@
    4MB in each direction. `rt.NewArrayBuffer([]byte)` and
    `(*Object).Bytes()` would remove that cost (fetch bodies, canvas
    `ImageData`, Blob).
-7. **dom: no shadow DOM.** `attachShadow` is left undefined on purpose,
-   so libraries fall back to light DOM. `Element.shadowRoot` is `null`.
+7. (done) Shadow DOM and custom elements are implemented (shadow.go,
+   customelements.go).
 8. **dom: date/time sanitization and `email multiple` are missing**
    (`dom/forms.go`). Range min/max/step is done in dom now.
 9. **canvas: `Encode` accepts `image/jpg` as JPEG** (browsers fall back to
@@ -42,8 +42,16 @@
 
 - No `storage` event, no BroadcastChannel, no MessageChannel or workers.
   `postMessage` works to self, to frames, and to parent/top.
-- `customElements` is a registry only: no upgrades, lifecycle callbacks or
-  `is=`.
+- Custom elements: no scoped registries (`new CustomElementRegistry()`),
+  no `connectedMoveCallback`/`moveBefore`, no `formStateRestoreCallback`
+  (no session history restore) and no `formDisabledCallback` (disabled
+  state changes are not observed). ElementInternals ARIA properties are
+  stored but not exposed to accessibility. Elements created in other
+  documents (DOMParser, `document.implementation`) are never upgraded,
+  as in the spec without a browsing context. `window.event` is always
+  undefined.
+- ShadowRoot has no `onslotchange` handler property (use addEventListener)
+  and no `fullscreenElement`/`pointerLockElement`.
 - Selection: a single range (dom.Selection). The engine renders it and
   copies it. `Selection.modify` is a no-op, `execCommand` and `designMode`
   are stubs, and selections inside text controls are not reflected in
@@ -83,3 +91,37 @@
 - Canvas: no `transferControlToOffscreen`/`captureStream`, video frames draw
   nothing, and `premultiplyAlpha`/`colorSpaceConversion` are ignored.
 - `<dialog>` has no top layer or inertness.
+
+## Requests from svg
+
+SMIL animation DOM APIs (contract: svg/README.md). Detect an optional host
+extension (the engine implements it, engine/TODO.md "Requests from svg"):
+
+```go
+type SVGTimelineHost interface {
+    SVGTimeline() (tl *svg.Timeline, now float64) // tl nil: no timeline
+}
+```
+
+* `SVGAnimationElement` (interfaces `SVGAnimateElement`, `SVGSetElement`,
+  `SVGAnimateTransformElement`, `SVGAnimateMotionElement`, `SVGMPathElement`
+  for `<mpath>`; wrap.go has no entries for them yet):
+  `beginElement()` → `tl.BeginElement(el, now)`, `beginElementAt(o)` →
+  `tl.BeginElementAt(el, o, now)`, `endElement()` / `endElementAt(o)` →
+  `tl.EndElement*`, all returning undefined (ignore errors);
+  `getStartTime()` → `tl.StartTime(el)`, throw `InvalidStateError` when
+  `!ok`; `getCurrentTime()` → `tl.CurrentTime(now)`;
+  `getSimpleDuration()` → `tl.SimpleDuration(el)`, throw
+  `NotSupportedError` when `!ok`; `targetElement` (href target or parent);
+  `onbegin`/`onend`/`onrepeat` event handler IDL attributes.
+* `SVGSVGElement`: replace the stubs at webapi/element.go:482 with
+  `pauseAnimations()` → `tl.Pause(now)`, `unpauseAnimations()` →
+  `tl.Unpause(now)`, `animationsPaused()` → `tl.Paused()`,
+  `getCurrentTime()` → `tl.CurrentTime(now)`, `setCurrentTime(t)` →
+  `tl.SetCurrentTime(t, now)`.
+* `TimeEvent` interface (`view`, `detail`, `initTimeEvent`) for the
+  beginEvent/endEvent/repeatEvent the engine dispatches.
+* `SVGAnimatedLength/Number/String/Transform….animVal`: may use
+  `tl.AnimatedValue(el, attr, baseVal) (string, bool)`.
+* `getBBox()`, `getCTM()` etc. currently ignore animation (svg.BBox has no
+  resources); fine for now.

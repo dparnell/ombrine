@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="320" height="200" viewBox="0 0 320 200">
+  <rect width="320" height="200" fill="#f8f8f8"/>
+  <!-- syncbase chain: a, then b at a.end, then c at b.end+0.5s -->
+  <rect x="10" y="10" width="20" height="20" fill="crimson">
+    <animate id="a" attributeName="x" from="10" to="110" dur="1s" fill="freeze"/>
+  </rect>
+  <rect x="10" y="40" width="20" height="20" fill="seagreen">
+    <animate id="b" attributeName="x" from="10" to="110" begin="a.end" dur="1s" fill="freeze"/>
+  </rect>
+  <rect x="10" y="70" width="20" height="20" fill="royalblue">
+    <animate attributeName="x" from="10" to="110" begin="b.end+0.5s" dur="1s" fill="freeze"/>
+    <animate attributeName="fill" values="royalblue;orange;purple" begin="b.end+0.5s" dur="1s" fill="freeze"/>
+  </rect>
+  <!-- path morph with spline easing -->
+  <path fill="gold" stroke="black" d="M160,20 L200,20 L200,60 L160,60 Z">
+    <animate attributeName="d" values="M160,20 L200,20 L200,60 L160,60 Z;M180,10 L210,40 L180,70 L150,40 Z" keyTimes="0;1" keySplines="0.42 0 0.58 1" calcMode="spline" dur="2s" repeatCount="indefinite"/>
+  </path>
+  <!-- motion along a curve with rotate=auto -->
+  <path id="track" d="M20,170 C80,100 160,220 300,140" fill="none" stroke="#bbb" stroke-dasharray="4 3"/>
+  <polygon points="-8,-5 8,0 -8,5" fill="black">
+    <animateMotion dur="3s" rotate="auto" repeatCount="indefinite"><mpath xlink:href="#track"/></animateMotion>
+  </polygon>
+  <!-- additive rotation + accumulate -->
+  <g transform="translate(260,60)">
+    <rect x="-15" y="-15" width="30" height="30" fill="teal">
+      <animateTransform attributeName="transform" type="rotate" by="45" dur="0.5s" repeatCount="8" accumulate="sum" additive="sum" fill="freeze"/>
+    </rect>
+  </g>
+  <!-- click-triggered set (use -click btn) -->
+  <circle id="btn" cx="260" cy="120" r="12" fill="gray">
+    <set attributeName="fill" to="lime" begin="click+1s"/>
+  </circle>
+</svg>

@@ -73,6 +73,8 @@ func (r *renderer) bboxContent(cx *ctx, n *dom.Node, cs *css.ComputedStyle, mode
 		return r.bboxChild(&sub, target, cs, mode)
 	case "svg":
 		return r.viewportBBox(cx, nil, n, cs, mode)
+	case "foreignObject":
+		return r.foreignBox(cx, cs)
 	case "g", "a", "switch", "symbol", "clipPath", "mask", "marker", "pattern", "defs":
 		var out geom.Rect
 		has := false
@@ -107,7 +109,7 @@ func (r *renderer) bboxContent(cx *ctx, n *dom.Node, cs *css.ComputedStyle, mode
 // ps) in the parent's user space.
 func (r *renderer) bboxChild(cx *ctx, c *dom.Node, ps *css.ComputedStyle, mode bboxMode) (geom.Rect, bool) {
 	switch c.LocalName {
-	case "g", "a", "switch", "svg", "use", "rect", "circle", "ellipse", "line", "polyline", "polygon", "path", "text", "image":
+	case "g", "a", "switch", "svg", "use", "rect", "circle", "ellipse", "line", "polyline", "polygon", "path", "text", "image", "foreignObject":
 	default:
 		return geom.Rect{}, false
 	}
@@ -123,8 +125,8 @@ func (r *renderer) bboxChild(cx *ctx, c *dom.Node, ps *css.ComputedStyle, mode b
 	bb := b
 	m := r.localTransform(c, ccs, lc, func() geom.Rect { return bb })
 	if c.LocalName == "use" {
-		x := attrLength(c, "x", Length{}).resolve(lc, axisX)
-		y := attrLength(c, "y", Length{}).resolve(lc, axisY)
+		x := attrLength(r.av(c), "x", Length{}).resolve(lc, axisX)
+		y := attrLength(r.av(c), "y", Length{}).resolve(lc, axisY)
 		m = m.Mul(geom.Translate(x, y))
 	}
 	return m.TransformRect(b), true
@@ -147,17 +149,17 @@ func (r *renderer) viewportBBox(cx *ctx, use, n *dom.Node, cs *css.ComputedStyle
 		}
 		vp = geom.RectXYWH(x, y, w, h)
 	} else {
-		w := attrLength(n, "width", Length{V: 100, U: uPct})
-		h := attrLength(n, "height", Length{V: 100, U: uPct})
-		vp = geom.RectXYWH(attrLength(n, "x", Length{}).resolve(lc, axisX), attrLength(n, "y", Length{}).resolve(lc, axisY), w.resolve(lc, axisX), h.resolve(lc, axisY))
+		w := attrLength(r.av(n), "width", Length{V: 100, U: uPct})
+		h := attrLength(r.av(n), "height", Length{V: 100, U: uPct})
+		vp = geom.RectXYWH(attrLength(r.av(n), "x", Length{}).resolve(lc, axisX), attrLength(r.av(n), "y", Length{}).resolve(lc, axisY), w.resolve(lc, axisX), h.resolve(lc, axisY))
 	}
 	if use != nil {
-		if s, ok := use.GetAttribute("width"); ok {
+		if s, ok := r.getAttr(use, "width"); ok {
 			if l, ok := parseLength(s); ok {
 				vp.Max.X = vp.Min.X + l.resolve(lc, axisX)
 			}
 		}
-		if s, ok := use.GetAttribute("height"); ok {
+		if s, ok := r.getAttr(use, "height"); ok {
 			if l, ok := parseLength(s); ok {
 				vp.Max.Y = vp.Min.Y + l.resolve(lc, axisY)
 			}
@@ -165,12 +167,12 @@ func (r *renderer) viewportBBox(cx *ctx, use, n *dom.Node, cs *css.ComputedStyle
 	}
 	inner := geom.Translate(vp.Min.X, vp.Min.Y)
 	sub := *cx
-	vb, st := parseViewBox(n.GetAttr("viewBox"))
+	vb, st := parseViewBox(r.getAttrS(n, "viewBox"))
 	if st == vbDisabled {
 		return geom.Rect{}, false
 	}
 	if st == vbValid {
-		inner = ViewBoxTransform(vb, ParseAspect(n.GetAttr("preserveAspectRatio")), vp)
+		inner = ViewBoxTransform(vb, ParseAspect(r.getAttrS(n, "preserveAspectRatio")), vp)
 		sub.vpW, sub.vpH = vb.W(), vb.H()
 	} else {
 		sub.vpW, sub.vpH = vp.W(), vp.H()

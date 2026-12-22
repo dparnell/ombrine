@@ -44,6 +44,8 @@ var presentationProps = []string{
 	"text-overflow", "text-rendering", "transform-origin", "unicode-bidi",
 	"vector-effect", "visibility", "white-space", "word-spacing", "writing-mode",
 	"mix-blend-mode", "isolation",
+	// SVG 1.1 presentation attribute; maps to the CSS mask shorthand.
+	"mask",
 }
 
 var presentationSet = func() map[string]bool {
@@ -87,6 +89,10 @@ var shorthandParts = map[string][]string{
 	"white-space":     {"white-space-collapse", "text-wrap-mode"},
 	"marker":          {"marker-start", "marker-mid", "marker-end"},
 	"font-synthesis":  {"font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps"},
+	"mask": {"mask-image", "mask-position-x", "mask-position-y", "mask-size", "mask-repeat",
+		"mask-origin", "mask-clip", "mask-composite", "mask-mode", "mask-position"},
+	"-webkit-mask": {"mask-image", "mask-position-x", "mask-position-y", "mask-size", "mask-repeat",
+		"mask-origin", "mask-clip", "mask-composite", "mask-mode", "mask-position"},
 }
 
 // affectedAttrs returns the presentation attribute names that an author
@@ -249,6 +255,7 @@ type styler struct {
 	cache map[styleKey]*css.ComputedStyle
 	decls map[string][]css.Declaration // "prop\x00value" -> parsed
 	dom   map[*dom.Node]*css.ComputedStyle
+	rd    *renderer // animated values (may be nil)
 }
 
 type styleKey struct {
@@ -363,6 +370,27 @@ func (st *styler) compute(n *dom.Node, parent *css.ComputedStyle) *css.ComputedS
 			decls = append(decls, st.styleAttr(s)...)
 		}
 		cs = st.r.Engine.Compute(el, decls, parent, css.PseudoNone)
+		// CSS animations/transitions (style.Resolver.Override).
+		if st.r.Override != nil {
+			if o := st.r.Override(n, cs); o != nil {
+				cs = o
+			}
+		}
+		// SMIL animated properties and presentation attributes override
+		// everything at author level.
+		if st.rd != nil && st.rd.anim != nil {
+			if ad := st.animatedDecls(n, cs); len(ad) > 0 {
+				all := make([]css.Declaration, 0, len(decls)+len(ad))
+				all = append(all, decls...)
+				all = append(all, ad...)
+				cs = st.r.Engine.Compute(el, all, parent, css.PseudoNone)
+				if st.r.Override != nil {
+					if o := st.r.Override(n, cs); o != nil {
+						cs = o
+					}
+				}
+			}
+		}
 	}
 	if len(st.cache) > 1<<20 {
 		st.cache = map[styleKey]*css.ComputedStyle{}

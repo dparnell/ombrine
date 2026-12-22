@@ -26,7 +26,7 @@ func (r *renderer) clipChildren(cx *ctx, el *dom.Node, bbox func() geom.Rect) ([
 	ccs := r.st.styleOf(el)
 	lc := r.lenCtx(cx, ccs)
 	m := cx.ctm.Mul(r.localTransform(el, ccs, lc, nil))
-	if u, _ := el.GetAttribute("clipPathUnits"); strings.TrimSpace(u) == "objectBoundingBox" {
+	if u, _ := r.getAttr(el, "clipPathUnits"); strings.TrimSpace(u) == "objectBoundingBox" {
 		b := bbox()
 		if b.W() <= 0 || b.H() <= 0 {
 			return nil, m, false
@@ -52,8 +52,8 @@ func (r *renderer) clipChildren(cx *ctx, el *dom.Node, bbox func() geom.Rect) ([
 				continue
 			}
 			ulc := r.lenCtx(&sub, ccss)
-			x := attrLength(c, "x", Length{}).resolve(ulc, axisX)
-			y := attrLength(c, "y", Length{}).resolve(ulc, axisY)
+			x := attrLength(r.av(c), "x", Length{}).resolve(ulc, axisX)
+			y := attrLength(r.av(c), "y", Length{}).resolve(ulc, axisY)
 			extra = r.localTransform(c, ccss, ulc, nil).Mul(geom.Translate(x, y))
 			node = t
 			ccss = r.st.compute(t, ccss)
@@ -305,18 +305,23 @@ func basicShapePath(s *css.BasicShape, b geom.Rect, lc *lenCtx) (*gfx.Path, bool
 // renderMask renders mask element el for an element and returns the
 // resulting device-space coverage mask (nil: nothing visible).
 func (r *renderer) renderMask(cx *ctx, el *dom.Node, bbox func() geom.Rect) *image.Alpha {
+	return r.renderMaskIn(cx, el, bbox, deviceBounds(cx.c))
+}
+
+// renderMaskIn renders mask el restricted to the device rectangle limit.
+func (r *renderer) renderMaskIn(cx *ctx, el *dom.Node, bbox func() geom.Rect, limit image.Rectangle) *image.Alpha {
 	if !r.enter(el) {
 		return nil
 	}
 	defer r.leave(el)
 	mcs := r.st.styleOf(el)
 	lc := r.lenCtx(cx, mcs)
-	units, _ := el.GetAttribute("maskUnits")
+	units, _ := r.getAttr(el, "maskUnits")
 	obb := strings.TrimSpace(units) != "userSpaceOnUse"
-	cunits, _ := el.GetAttribute("maskContentUnits")
+	cunits, _ := r.getAttr(el, "maskContentUnits")
 	cobb := strings.TrimSpace(cunits) == "objectBoundingBox"
 	get := func(name string, def Length, ax axis) float64 {
-		l := attrLength(el, name, def)
+		l := attrLength(r.av(el), name, def)
 		if obb {
 			return l.fraction(lc)
 		}
@@ -341,7 +346,7 @@ func (r *renderer) renderMask(cx *ctx, el *dom.Node, bbox func() geom.Rect) *ima
 	}
 	region := geom.RectXYWH(x, y, w, h)
 	dr := cx.ctm.TransformRect(region)
-	rc := image.Rect(int(floorF(dr.Min.X)), int(floorF(dr.Min.Y)), int(ceilF(dr.Max.X)), int(ceilF(dr.Max.Y))).Intersect(deviceBounds(cx.c))
+	rc := image.Rect(int(floorF(dr.Min.X)), int(floorF(dr.Min.Y)), int(ceilF(dr.Max.X)), int(ceilF(dr.Max.Y))).Intersect(limit)
 	if rc.Empty() || !r.chargePixels(rc) {
 		return nil
 	}
@@ -365,7 +370,7 @@ func (r *renderer) renderMask(cx *ctx, el *dom.Node, bbox func() geom.Rect) *ima
 	// A mask on the mask element itself (SVG 2) multiplies in.
 	if mu := maskURL(el, mcs); mu != "" {
 		if ne := r.refElement(mu); isSVG(ne, "mask") {
-			na := r.renderMask(cx, ne, bbox)
+			na := r.renderMaskIn(cx, ne, bbox, limit)
 			if na == nil {
 				return nil
 			}

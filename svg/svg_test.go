@@ -565,6 +565,11 @@ func TestTestdataRenders(t *testing.T) {
 		if img.Bounds().Empty() {
 			t.Errorf("%s: empty image", f)
 		}
+		if HasAnimations(doc) {
+			for _, at := range []float64{0.5, 2.25, 100} {
+				RenderDocumentAt(doc, 0, 0, nil, at)
+			}
+		}
 		if d := time.Since(start); d > 5*time.Second {
 			t.Errorf("%s: took %v", f, d)
 		}

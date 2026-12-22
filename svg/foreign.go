@@ -1,0 +1,125 @@
+package svg
+
+import (
+	"browser/css"
+	"browser/dom"
+	"browser/gfx"
+	"browser/internal/geom"
+	"browser/resource"
+	"browser/style"
+)
+
+// <foreignObject> (SVG 2 §15.2): its children are HTML laid out by package
+// layout, which imports svg; the engine therefore wires these hooks to
+// layout functions.
+
+// RenderForeignObject, if set, lays out the children of fo as a block
+// formatting context of size box.W()×box.H() and paints them with their
+// top-left corner at box.Min. The canvas transform is the foreignObject's
+// user space (its transform and ancestors' already applied) and the clip
+// for overflow is already set. r is the document's resolver (HTML children
+// get their styles from it), res the document's resources.
+var RenderForeignObject func(c *gfx.Canvas, fo *dom.Node, r *style.Resolver, res resource.Provider, box geom.Rect)
+
+// HitTestForeignObject, if set, returns the deepest HTML node under p
+// (in the foreignObject's user space, same space as box), or nil. When it
+// is unset, hits inside box return the foreignObject itself.
+var HitTestForeignObject func(fo *dom.Node, r *style.Resolver, res resource.Provider, box geom.Rect, p geom.Point) *dom.Node
+
+// foreignBox returns the foreignObject rectangle in its user space.
+func (r *renderer) foreignBox(cx *ctx, cs *css.ComputedStyle) (geom.Rect, bool) {
+	lc := r.lenCtx(cx, cs)
+	if cs.Width.IsAuto() || cs.Height.IsAuto() {
+		return geom.Rect{}, false
+	}
+	x := resolveCSS(cs.X, lc, axisX)
+	y := resolveCSS(cs.Y, lc, axisY)
+	w := resolveCSS(cs.Width, lc, axisX)
+	h := resolveCSS(cs.Height, lc, axisY)
+	if !(w > 0 && h > 0) || !finite(w+h+x+y) {
+		return geom.Rect{}, false
+	}
+	return geom.RectXYWH(x, y, w, h), true
+}
+
+func clipsOverflow(cs *css.ComputedStyle) bool {
+	return cs.OverflowX != css.OverflowVisible && cs.OverflowX != css.OverflowAuto
+}
+
+// renderForeignObject renders a <foreignObject> through the layout hook.
+func (r *renderer) renderForeignObject(cx *ctx, n *dom.Node, cs *css.ComputedStyle) {
+	box, ok := r.foreignBox(cx, cs)
+	if !ok {
+		return
+	}
+	lc := r.lenCtx(cx, cs)
+	bb := func() geom.Rect { return box }
+	local := r.localTransform(n, cs, lc, bb)
+	hook := RenderForeignObject
+	r.paintElement(cx, n, cs, local, bb, func(cc *ctx) {
+		if hook == nil || cs.Visibility == css.VisibilityCollapse {
+			return
+		}
+		c := cc.c
+		c.Save()
+		defer c.Restore()
+		c.SetTransform(cc.ctm)
+		if clipsOverflow(cs) {
+			c.ClipRect(box)
+		}
+		if !r.charge(100) {
+			return
+		}
+		func() {
+			defer func() {
+				// A failure inside layout must not take the SVG down.
+				_ = recover()
+			}()
+			hook(c, n, r.rs, r.res, box)
+		}()
+		c.SetTransform(cc.ctm)
+	})
+}
+
+// hitForeignObject hit-tests a <foreignObject> (m: user space → device).
+func (r *renderer) hitForeignObject(cx *ctx, n *dom.Node, cs *css.ComputedStyle, p geom.Point) *dom.Node {
+	box, ok := r.foreignBox(cx, cs)
+	if !ok {
+		return nil
+	}
+	lc := r.lenCtx(cx, cs)
+	bb := func() geom.Rect { return box }
+	m := cx.ctm.Mul(r.localTransform(n, cs, lc, bb))
+	inv, ok := m.Invert()
+	if !ok || !r.hitClip(cx, n, cs, m, bb, p) {
+		return nil
+	}
+	if cs.PointerEvents == css.PointerEventsNone {
+		return nil
+	}
+	up := inv.Apply(p)
+	if clipsOverflow(cs) && !box.Contains(up) {
+		return nil
+	}
+	if HitTestForeignObject != nil {
+		var h *dom.Node
+		func() {
+			defer func() { _ = recover() }()
+			h = HitTestForeignObject(n, r.rs, r.res, box, up)
+		}()
+		if h != nil {
+			if cx.useHost != nil {
+				return cx.useHost
+			}
+			return h
+		}
+		return nil
+	}
+	if box.Contains(up) && cs.Visibility == css.VisibilityVisible {
+		if cx.useHost != nil {
+			return cx.useHost
+		}
+		return n
+	}
+	return nil
+}

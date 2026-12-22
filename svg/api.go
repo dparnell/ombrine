@@ -68,6 +68,21 @@ type RenderOptions struct {
 	Background css.Color
 	// Scale multiplies the output size (device pixel ratio).
 	Scale float64
+	// Time, when HasTime is set, renders the document's SMIL animations
+	// at that document time (seconds).
+	Time    float64
+	HasTime bool
+	// Timeline, if set, supplies the animated values instead (the caller
+	// has called Timeline.Update for this document).
+	Timeline *Timeline
+}
+
+// RenderDocumentAt renders a standalone SVG document like RenderDocument
+// with its SMIL animations sampled at document time t seconds (used for
+// <img src=anim.svg> frames). Repeated calls for the same document reuse
+// its timeline state, so increasing t is cheap.
+func RenderDocumentAt(doc *dom.Document, w, h int, res resource.Provider, t float64) *image.RGBA {
+	return RenderDocumentWith(doc, w, h, res, RenderOptions{Time: t, HasTime: true})
 }
 
 // RenderDocument renders a standalone SVG document into a new w×h image.
@@ -117,6 +132,23 @@ func RenderDocumentWith(doc *dom.Document, w, h int, res resource.Provider, opt 
 	}
 	rs.SetMedia(css.MediaEnv{Width: fw, Height: fh, DPR: scale})
 	rd := newRenderer(root, rs, res)
+	switch {
+	case opt.Timeline != nil:
+		rd.anim = opt.Timeline.snapshot()
+		if rd.anim != nil {
+			rd.animTime, rd.hasTime = rd.anim.time, true
+		}
+	case opt.HasTime:
+		rd.anim = imageSnapshot(doc, opt.Time)
+		rd.animTime, rd.hasTime = opt.Time, true
+	default:
+		if dc, ok := rd.res.(DocumentClock); ok {
+			if t, ok := dc.SVGDocumentTime(doc); ok {
+				rd.anim = imageSnapshot(doc, t)
+				rd.animTime, rd.hasTime = t, true
+			}
+		}
+	}
 	rd.standalone = true
 	rd.activeDocs[doc] = true
 	rd.renderRoot(c, root, geom.Scale(scale, scale), geom.RectXYWH(0, 0, fw, fh))
@@ -248,13 +280,13 @@ func (r *renderer) renderRoot(c *gfx.Canvas, root *dom.Node, base geom.Matrix, v
 	if displayNone(cs) || vp.W() <= 0 || vp.H() <= 0 {
 		return
 	}
-	vb, st := parseViewBox(root.GetAttr("viewBox"))
+	vb, st := parseViewBox(r.getAttrS(root, "viewBox"))
 	if st == vbDisabled {
 		return
 	}
 	inner := geom.Translate(vp.Min.X, vp.Min.Y)
 	if st == vbValid {
-		a := ParseAspect(root.GetAttr("preserveAspectRatio"))
+		a := ParseAspect(r.getAttrS(root, "preserveAspectRatio"))
 		if r.aspect != nil {
 			a = *r.aspect
 		}
@@ -278,7 +310,7 @@ func (r *renderer) renderRoot(c *gfx.Canvas, root *dom.Node, base geom.Matrix, v
 	if r.standalone {
 		bb := r.lazyBBox(cx, root, cs)
 		local := geom.Identity
-		if s, ok := root.GetAttribute("transform"); ok {
+		if s, ok := r.getAttr(root, "transform"); ok {
 			if m, ok := parseTransform(s); ok {
 				local = m
 			}
@@ -312,7 +344,7 @@ func HitTestWith(root *dom.Node, r *style.Resolver, res resource.Provider, viewp
 	if displayNone(cs) {
 		return nil
 	}
-	vb, st := parseViewBox(root.GetAttr("viewBox"))
+	vb, st := parseViewBox(rd.getAttrS(root, "viewBox"))
 	if st == vbDisabled {
 		return nil
 	}
@@ -322,7 +354,7 @@ func HitTestWith(root *dom.Node, r *style.Resolver, res resource.Provider, viewp
 	}
 	cx.ctm = geom.Translate(viewport.Min.X, viewport.Min.Y)
 	if st == vbValid {
-		cx.ctm = ViewBoxTransform(vb, ParseAspect(root.GetAttr("preserveAspectRatio")), viewport)
+		cx.ctm = ViewBoxTransform(vb, ParseAspect(rd.getAttrS(root, "preserveAspectRatio")), viewport)
 		cx.vpW, cx.vpH = vb.W(), vb.H()
 	}
 	return rd.hitChildren(cx, root, cs, p)
@@ -403,9 +435,9 @@ func (r *renderer) walkCTM(n *dom.Node, viewport geom.Rect) (cx *ctx, nearest, s
 				m = r.localTransform(x, cs, lc, nil)
 			}
 			if isViewport {
-				vb, st := parseViewBox(x.GetAttr("viewBox"))
+				vb, st := parseViewBox(r.getAttrS(x, "viewBox"))
 				if st == vbValid {
-					m = m.Mul(ViewBoxTransform(vb, ParseAspect(x.GetAttr("preserveAspectRatio")), vp))
+					m = m.Mul(ViewBoxTransform(vb, ParseAspect(r.getAttrS(x, "preserveAspectRatio")), vp))
 					cx.vpW, cx.vpH = vb.W(), vb.H()
 				} else {
 					m = m.Mul(geom.Translate(vp.Min.X, vp.Min.Y))
@@ -474,7 +506,7 @@ func BBoxWith(n *dom.Node, r *style.Resolver, res resource.Provider, viewport ge
 	b, _ := rd.bboxContent(cx, n, cs, bboxFill)
 	if n.LocalName == "use" {
 		lc := rd.lenCtx(cx, cs)
-		b = b.Translate(attrLength(n, "x", Length{}).resolve(lc, axisX), attrLength(n, "y", Length{}).resolve(lc, axisY))
+		b = b.Translate(attrLength(rd.av(n), "x", Length{}).resolve(lc, axisX), attrLength(rd.av(n), "y", Length{}).resolve(lc, axisY))
 	}
 	return b
 }

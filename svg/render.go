@@ -65,6 +65,13 @@ type renderer struct {
 	activeDocs map[*dom.Document]bool
 	standalone bool    // apply root group effects (standalone documents)
 	aspect     *Aspect // preserveAspectRatio override for the root (SVG images)
+	anim       *animSnap
+	animCache  map[animKey]string
+	animTime   float64 // document time of anim (nested SVG images use it)
+	hasTime    bool
+	// filterBackdrop samples the canvas backdrop for BackgroundImage
+	// while a filtered element renders.
+	filterBackdrop func(image.Rectangle) *image.RGBA
 }
 
 // ctx is the per-element rendering context.
@@ -90,6 +97,11 @@ func newRenderer(root *dom.Node, rs *style.Resolver, res resource.Provider) *ren
 	if res == nil {
 		res = defaultProvider()
 	}
+	if rs == nil && root != nil && root.OwnerDocument != nil {
+		// Presentation attributes need a cascade; without a resolver from
+		// the caller use one for the document (UA + document sheets).
+		rs = style.NewResolver(root.OwnerDocument)
+	}
 	r := &renderer{
 		res:        res,
 		rs:         rs,
@@ -104,7 +116,12 @@ func newRenderer(root *dom.Node, rs *style.Resolver, res resource.Provider) *ren
 	if root != nil {
 		r.doc = root.OwnerDocument
 	}
+	r.anim = snapshotFor(rs, res)
+	if r.anim != nil {
+		r.animTime, r.hasTime = r.anim.time, true
+	}
 	r.st = newStyler(rs)
+	r.st.rd = r
 	r.fonts = res.Fonts()
 	if r.fonts == nil {
 		r.fonts = defaultFonts()
@@ -129,7 +146,7 @@ func (r *renderer) lookup(id string) *dom.Node {
 		r.ids = map[string]*dom.Node{}
 		top.Walk(func(x *dom.Node) bool {
 			if x.Type == dom.ElementNode {
-				if v, ok := x.GetAttribute("id"); ok && v != "" {
+				if v, ok := r.getAttr(x, "id"); ok && v != "" {
 					if _, dup := r.ids[v]; !dup {
 						r.ids[v] = x
 					}
@@ -227,7 +244,7 @@ func href(n *dom.Node) (string, bool) {
 
 // hrefElement resolves an element's href to a same-document SVG element.
 func (r *renderer) hrefElement(n *dom.Node) *dom.Node {
-	h, ok := href(n)
+	h, ok := r.href(n)
 	if !ok {
 		return nil
 	}
@@ -330,9 +347,11 @@ func conditionsOK(n *dom.Node) bool {
 	return true
 }
 
-// supportedExtension: we render no foreign content, so no extension URIs
-// are claimed (fallback content in <switch> is chosen instead).
-func supportedExtension(string) bool { return false }
+// supportedExtension reports support for requiredExtensions URIs: the
+// XHTML namespace once the engine has wired foreignObject rendering.
+func supportedExtension(s string) bool {
+	return RenderForeignObject != nil && (s == dom.NamespaceHTML || s == "http://www.w3.org/1999/xhtml")
+}
 
 // renderChildren renders the element children of n.
 func (r *renderer) renderChildren(cx *ctx, n *dom.Node, cs *css.ComputedStyle) {
@@ -352,7 +371,7 @@ func (r *renderer) renderNode(cx *ctx, n *dom.Node, ps *css.ComputedStyle) {
 		return
 	}
 	switch n.LocalName {
-	case "g", "a", "svg", "switch", "use", "rect", "circle", "ellipse", "line", "polyline", "polygon", "path", "text", "image":
+	case "g", "a", "svg", "switch", "use", "rect", "circle", "ellipse", "line", "polyline", "polygon", "path", "text", "image", "foreignObject":
 	default:
 		return
 	}
@@ -379,6 +398,8 @@ func (r *renderer) renderNode(cx *ctx, n *dom.Node, ps *css.ComputedStyle) {
 		r.renderText(&sub, n, cs)
 	case "image":
 		r.renderImage(&sub, n, cs)
+	case "foreignObject":
+		r.renderForeignObject(&sub, n, cs)
 	default:
 		r.renderShape(&sub, n, cs)
 	}
@@ -430,7 +451,16 @@ func (r *renderer) lazyBBox(cx *ctx, n *dom.Node, cs *css.ComputedStyle) func() 
 // property when set by author CSS, otherwise the transform attribute, with
 // transform-origin applied in either case.
 func (r *renderer) localTransform(n *dom.Node, cs *css.ComputedStyle, lc *lenCtx, bbox func() geom.Rect) geom.Matrix {
-	return r.transformFrom(n, cs, lc, bbox, "transform")
+	m := r.transformFrom(n, cs, lc, bbox, "transform")
+	// animateMotion's supplemental transform applies on top of the
+	// transform attribute (in the parent's user space).
+	if mm, ok := r.motion(n); ok {
+		m = mm.Mul(m)
+		if !matrixFinite(m) {
+			return geom.Identity
+		}
+	}
+	return m
 }
 
 func (r *renderer) transformFrom(n *dom.Node, cs *css.ComputedStyle, lc *lenCtx, bbox func() geom.Rect, attr string) geom.Matrix {
@@ -458,7 +488,7 @@ func (r *renderer) transformFrom(n *dom.Node, cs *css.ComputedStyle, lc *lenCtx,
 		}
 	}
 	if !set {
-		s, ok := n.GetAttribute(attr)
+		s, ok := r.getAttr(n, attr)
 		if !ok {
 			return geom.Identity
 		}
@@ -527,20 +557,13 @@ func (r *renderer) effectsOf(n *dom.Node, cs *css.ComputedStyle) effects {
 	return e
 }
 
-// maskURL returns the element's mask reference: mask-image: url(...) from
-// CSS, else the mask presentation attribute (css has no `mask` shorthand).
+// maskURL returns the element's mask reference: the first url() layer of
+// mask-image (set by the mask/mask-image properties or the mask
+// presentation attribute, which the styler maps to the mask shorthand).
 func maskURL(n *dom.Node, cs *css.ComputedStyle) string {
 	for _, im := range cs.MaskImage {
 		if u, ok := im.(*css.URLImage); ok {
 			return u.URL
-		}
-	}
-	if v, ok := n.GetAttribute("mask"); ok {
-		v = strings.TrimSpace(v)
-		if strings.HasPrefix(v, "url(") && strings.HasSuffix(v, ")") {
-			v = strings.TrimSpace(v[4 : len(v)-1])
-			v = strings.Trim(v, "\"'")
-			return v
 		}
 	}
 	return ""
@@ -678,7 +701,7 @@ func (r *renderer) renderViewport(cx *ctx, n *dom.Node, cs *css.ComputedStyle, v
 	if vp.W() <= 0 || vp.H() <= 0 {
 		return
 	}
-	vbs, _ := n.GetAttribute("viewBox")
+	vbs, _ := r.getAttr(n, "viewBox")
 	vb, vbState := parseViewBox(vbs)
 	if vbState == vbDisabled {
 		return
@@ -692,7 +715,7 @@ func (r *renderer) renderViewport(cx *ctx, n *dom.Node, cs *css.ComputedStyle, v
 	inner := geom.Translate(vp.Min.X, vp.Min.Y)
 	vpW, vpH := vp.W(), vp.H()
 	if vbState == vbValid {
-		par, _ := n.GetAttribute("preserveAspectRatio")
+		par, _ := r.getAttr(n, "preserveAspectRatio")
 		inner = ViewBoxTransform(vb, ParseAspect(par), vp)
 		vpW, vpH = vb.W(), vb.H()
 	}
@@ -724,8 +747,8 @@ func (r *renderer) renderUse(cx *ctx, n *dom.Node, cs *css.ComputedStyle) {
 	}
 	r.uses++
 	lc := r.lenCtx(cx, cs)
-	x := attrLength(n, "x", Length{}).resolve(lc, axisX)
-	y := attrLength(n, "y", Length{}).resolve(lc, axisY)
+	x := attrLength(r.av(n), "x", Length{}).resolve(lc, axisX)
+	y := attrLength(r.av(n), "y", Length{}).resolve(lc, axisY)
 	bb := r.lazyBBox(cx, n, cs)
 	local := r.localTransform(n, cs, lc, bb).Mul(geom.Translate(x, y))
 	// The target is marked active only while its instance renders: the
@@ -768,15 +791,15 @@ func (r *renderer) renderInstance(cx *ctx, use, target *dom.Node, useCS *css.Com
 				h = Length{V: resolveCSS(tcs.Height, lc, axisY)}
 			}
 		} else {
-			w = attrLength(target, "width", w)
-			h = attrLength(target, "height", h)
+			w = attrLength(r.av(target), "width", w)
+			h = attrLength(r.av(target), "height", h)
 		}
-		if s, ok := use.GetAttribute("width"); ok {
+		if s, ok := r.getAttr(use, "width"); ok {
 			if l, ok := parseLength(s); ok {
 				w = l
 			}
 		}
-		if s, ok := use.GetAttribute("height"); ok {
+		if s, ok := r.getAttr(use, "height"); ok {
 			if l, ok := parseLength(s); ok {
 				h = l
 			}
@@ -786,8 +809,8 @@ func (r *renderer) renderInstance(cx *ctx, use, target *dom.Node, useCS *css.Com
 			vx = resolveCSS(tcs.X, lc, axisX)
 			vy = resolveCSS(tcs.Y, lc, axisY)
 		} else {
-			vx = attrLength(target, "x", Length{}).resolve(lc, axisX)
-			vy = attrLength(target, "y", Length{}).resolve(lc, axisY)
+			vx = attrLength(r.av(target), "x", Length{}).resolve(lc, axisX)
+			vy = attrLength(r.av(target), "y", Length{}).resolve(lc, axisY)
 		}
 		vp := geom.RectXYWH(vx, vy, w.resolve(lc, axisX), h.resolve(lc, axisY))
 		r.renderViewport(cx, target, tcs, vp, nil)

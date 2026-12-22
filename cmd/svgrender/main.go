@@ -1,6 +1,8 @@
 // Command svgrender renders an SVG file to PNG:
 //
 //	go run ./cmd/svgrender -w 512 -o out.png file.svg
+//	go run ./cmd/svgrender -t 1.5 -o frame.png anim.svg   # SMIL frame at 1.5s
+//	go run ./cmd/svgrender -frames 0:2:0.5 -o f.png anim.svg  # f-000.png ...
 //
 // Raster and SVG images referenced by the document are loaded from data:
 // URLs and from local files next to the SVG (no network access).
@@ -127,7 +129,10 @@ func main() {
 	out := flag.String("o", "out.png", "output PNG file")
 	scale := flag.Float64("scale", 1, "device pixel ratio")
 	bg := flag.String("bg", "", "background color (CSS color), default transparent")
-	timing := flag.Bool("t", false, "print timing")
+	timing := flag.Bool("timing", false, "print timing")
+	at := flag.Float64("t", -1, "render SMIL animations at this document time in seconds (default: static, no animation)")
+	frames := flag.String("frames", "", "render a frame sequence start:end:step (seconds); output names get -NNN before the extension")
+	clicks := flag.String("click", "", "comma-separated element ids receiving a click at time 0 (with -t/-frames)")
 	root := flag.String("root", "", "directory that referenced local files may come from (default: the SVG's directory)")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "usage: svgrender [-w N] [-h N] [-scale S] [-bg color] -o out.png file.svg\n")
@@ -168,9 +173,57 @@ func main() {
 		}
 		opt.Background = c
 	}
-	img := svg.RenderDocumentWith(doc, *w, *h, res, opt)
+	var times []float64
+	if *frames != "" {
+		var a, b, st float64
+		if _, err := fmt.Sscanf(strings.ReplaceAll(*frames, ":", " "), "%g %g %g", &a, &b, &st); err != nil || st <= 0 || b < a || (b-a)/st > 10000 {
+			fmt.Fprintln(os.Stderr, "bad -frames (want start:end:step)")
+			os.Exit(2)
+		}
+		for t := a; t <= b+1e-9; t += st {
+			times = append(times, t)
+		}
+	} else if *at >= 0 {
+		times = []float64{*at}
+	}
+	var img *image.RGBA
+	if len(times) == 0 {
+		img = svg.RenderDocumentWith(doc, *w, *h, res, opt)
+		writePNG(*out, img)
+	} else {
+		tl := svg.NewTimeline()
+		tl.Update(doc, 0)
+		for _, id := range strings.Split(*clicks, ",") {
+			if id = strings.TrimSpace(id); id != "" {
+				if n := doc.GetElementByID(id); n != nil {
+					tl.Trigger(n, "click", 0)
+				}
+			}
+		}
+		for i, t := range times {
+			tl.Update(doc, t)
+			o := opt
+			o.Timeline = tl
+			img = svg.RenderDocumentWith(doc, *w, *h, res, o)
+			name := *out
+			if *frames != "" {
+				ext := filepath.Ext(name)
+				name = fmt.Sprintf("%s-%03d%s", strings.TrimSuffix(name, ext), i, ext)
+			}
+			writePNG(name, img)
+		}
+	}
 	t2 := time.Now()
-	f, err := os.Create(*out)
+	if *timing {
+		fmt.Fprintf(os.Stderr, "parse %v, render %v, %dx%d\n", t1.Sub(t0), t2.Sub(t1), img.Bounds().Dx(), img.Bounds().Dy())
+	}
+	if perr != nil {
+		os.Exit(3)
+	}
+}
+
+func writePNG(name string, img *image.RGBA) {
+	f, err := os.Create(name)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -180,10 +233,4 @@ func main() {
 		os.Exit(1)
 	}
 	f.Close()
-	if *timing {
-		fmt.Fprintf(os.Stderr, "parse %v, render %v, %dx%d\n", t1.Sub(t0), t2.Sub(t1), img.Bounds().Dx(), img.Bounds().Dy())
-	}
-	if perr != nil {
-		os.Exit(3)
-	}
 }

@@ -114,3 +114,46 @@ content is now blocked/upgraded by default (see 4).
      profile: keep `netload.NewLoader()` or use `profile.OpenInMemory()`.
 6. `netload.Response.Proto` ("HTTP/2.0" / "HTTP/1.1") is available for a
    status line or devtools.
+
+## Requests from svg
+
+SMIL animation and foreignObject (contract: svg/README.md).
+
+1. **Per-document SMIL timeline.** In `docState`, next to the CSS `anim`
+   timeline: `ds.smil = svg.NewTimeline()` and
+   `svg.AttachTimeline(ds.res, ds.smil)` once the resolver exists (re-attach
+   if the resolver is replaced). In the rendering step (`updateAnimations`),
+   call `changed := ds.smil.Update(ds.doc, time.Since(ds.start).Seconds())`;
+   if `changed`, repaint (inline `<svg>` boxes or the viewport) and, when
+   `ds.smil.AffectsLayout()`, relayout. Keep requesting frames while
+   `ds.smil.NextUpdate(now)` returns `ok` (at the returned clock time;
+   `now` itself while animations are active). Cheap when the document has
+   no animation elements.
+2. **SMIL events.** After each Update, for every
+   `ev := range ds.smil.TakeEvents()` dispatch a non-bubbling,
+   non-cancelable trusted event `ev.Type` (`beginEvent`/`endEvent`/
+   `repeatEvent`, interface `TimeEvent`, `detail = ev.Detail`) at
+   `ev.Target`, the same way `queueAnimationEvent` does.
+3. **Event-based begin/end.** For every DOM event dispatched in the
+   document (trusted UI events at least: click, dblclick, mouse*, pointer*,
+   key*, focus/blur/focusin/focusout, plus script-dispatched events if a
+   dispatch hook exists), call `ds.smil.Trigger(target, ev.Type, now)` once
+   with the event target (svg walks ancestors for bubbling types). For key
+   presses also `ds.smil.TriggerAccessKey(key, now)`.
+4. **Animated SVG images.** `<img src=anim.svg>` and CSS images of SVG
+   documents: implement on the `provider` passed to layout the optional
+   interface `svg.DocumentClock`:
+   `SVGDocumentTime(doc *dom.Document) (float64, bool)` returning seconds
+   since that image document finished loading (or since first paint), and
+   repaint at display rate while `svg.HasAnimations(doc)` (cache per
+   document). `engine/images.go imageFor` caches one raster per SVG for
+   canvas `drawImage`; for animated SVGs use
+   `svg.RenderDocumentAt(doc, w, h, res, t)` with the current image time.
+5. **foreignObject.** In `engine/svgwire.go` wire
+   `svg.RenderForeignObject = layout.PaintForeignObject` and
+   `svg.HitTestForeignObject = layout.HitTestForeignObject` once layout
+   provides them (layout/TODO.md "Requests from svg").
+6. **webapi access.** Implement the optional webapi host extension
+   `SVGTimeline() (tl *svg.Timeline, now float64)` (webapi/TODO.md
+   "Requests from svg"), returning `ds.smil` and the clock value used for
+   Update (`time.Since(ds.start).Seconds()`).

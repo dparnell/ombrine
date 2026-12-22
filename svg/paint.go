@@ -109,11 +109,11 @@ func (r *renderer) obbEmpty(el *dom.Node, bbox func() geom.Rect) bool {
 	chain := r.hrefChain(el)
 	var obb bool
 	if el.LocalName == "pattern" {
-		u, _ := chainAttr(chain, "patternUnits", "pattern")
-		cu, _ := chainAttr(chain, "patternContentUnits", "pattern")
+		u, _ := r.chainAttr(chain, "patternUnits", "pattern")
+		cu, _ := r.chainAttr(chain, "patternContentUnits", "pattern")
 		obb = strings.TrimSpace(u) != "userSpaceOnUse" || strings.TrimSpace(cu) == "objectBoundingBox"
 	} else {
-		u, _ := chainAttr(chain, "gradientUnits", "linearGradient", "radialGradient")
+		u, _ := r.chainAttr(chain, "gradientUnits", "linearGradient", "radialGradient")
 		obb = strings.TrimSpace(u) != "userSpaceOnUse"
 	}
 	if !obb {
@@ -183,7 +183,7 @@ func (r *renderer) hrefChain(el *dom.Node) []*dom.Node {
 
 // chainAttr finds the first attribute value in an href chain. If kinds is
 // non-empty, only elements with those local names are consulted.
-func chainAttr(chain []*dom.Node, name string, kinds ...string) (string, bool) {
+func (r *renderer) chainAttr(chain []*dom.Node, name string, kinds ...string) (string, bool) {
 	for _, e := range chain {
 		if len(kinds) > 0 {
 			ok := false
@@ -196,7 +196,7 @@ func chainAttr(chain []*dom.Node, name string, kinds ...string) (string, bool) {
 				continue
 			}
 		}
-		if v, ok := e.GetAttribute(name); ok {
+		if v, ok := r.getAttr(e, name); ok {
 			return v, true
 		}
 	}
@@ -224,7 +224,7 @@ func (r *renderer) gradientStops(chain []*dom.Node, opacity float64) []stop {
 			}
 			has = true
 			off := 0.0
-			if s, ok := c.GetAttribute("offset"); ok {
+			if s, ok := r.getAttr(c, "offset"); ok {
 				s = strings.TrimSpace(s)
 				if strings.HasSuffix(s, "%") {
 					if v, ok := parseNumber(s[:len(s)-1]); ok {
@@ -254,8 +254,8 @@ func (r *renderer) gradientStops(chain []*dom.Node, opacity float64) []stop {
 	return nil
 }
 
-func spreadOf(chain []*dom.Node) gfx.Spread {
-	v, _ := chainAttr(chain, "spreadMethod", "linearGradient", "radialGradient")
+func (r *renderer) spreadOf(chain []*dom.Node) gfx.Spread {
+	v, _ := r.chainAttr(chain, "spreadMethod", "linearGradient", "radialGradient")
 	switch strings.TrimSpace(v) {
 	case "reflect":
 		return gfx.SpreadReflect
@@ -280,7 +280,7 @@ func (r *renderer) gradientPaint(cx *ctx, el *dom.Node, bbox func() geom.Rect, o
 	if len(stops) == 1 {
 		return stops[0].c, true
 	}
-	units, _ := chainAttr(chain, "gradientUnits", "linearGradient", "radialGradient")
+	units, _ := r.chainAttr(chain, "gradientUnits", "linearGradient", "radialGradient")
 	obb := strings.TrimSpace(units) != "userSpaceOnUse"
 	cs := r.st.styleOf(el)
 	lc := r.lenCtx(cx, cs)
@@ -293,7 +293,7 @@ func (r *renderer) gradientPaint(cx *ctx, el *dom.Node, bbox func() geom.Rect, o
 		unitM = bboxMatrix(b)
 	}
 	gt := geom.Identity
-	if s, ok := chainAttr(chain, "gradientTransform", "linearGradient", "radialGradient"); ok {
+	if s, ok := r.chainAttr(chain, "gradientTransform", "linearGradient", "radialGradient"); ok {
 		if m, ok := parseTransform(s); ok {
 			gt = m
 		}
@@ -305,7 +305,7 @@ func (r *renderer) gradientPaint(cx *ctx, el *dom.Node, bbox func() geom.Rect, o
 	}
 	get := func(name string, def Length, ax axis) float64 {
 		l := def
-		if s, ok := chainAttr(chain, name, el.LocalName); ok {
+		if s, ok := r.chainAttr(chain, name, el.LocalName); ok {
 			if v, ok := parseLength(s); ok {
 				l = v
 			}
@@ -332,10 +332,10 @@ func (r *renderer) gradientPaint(cx *ctx, el *dom.Node, bbox func() geom.Rect, o
 		cyv := get("cy", Length{V: 50, U: uPct}, axisY)
 		rv := get("r", Length{V: 50, U: uPct}, axisOther)
 		fx, fy := cxv, cyv
-		if _, ok := chainAttr(chain, "fx", "radialGradient"); ok {
+		if _, ok := r.chainAttr(chain, "fx", "radialGradient"); ok {
 			fx = get("fx", Length{}, axisX)
 		}
-		if _, ok := chainAttr(chain, "fy", "radialGradient"); ok {
+		if _, ok := r.chainAttr(chain, "fy", "radialGradient"); ok {
 			fy = get("fy", Length{}, axisY)
 		}
 		fr := get("fr", Length{V: 0, U: uPct}, axisOther)
@@ -362,7 +362,7 @@ func (r *renderer) gradientPaint(cx *ctx, el *dom.Node, bbox func() geom.Rect, o
 	for _, s := range stops {
 		g.AddColorStop(s.offset, s.c)
 	}
-	g.Spread = spreadOf(chain)
+	g.Spread = r.spreadOf(chain)
 	g.Transform = m
 	g.InterpolateUnpremultiplied = true
 	return paint, true
@@ -375,15 +375,15 @@ func (r *renderer) patternPaint(cx *ctx, el *dom.Node, bbox func() geom.Rect, op
 	}
 	defer r.leave(el)
 	chain := r.hrefChain(el)
-	units, _ := chainAttr(chain, "patternUnits", "pattern")
+	units, _ := r.chainAttr(chain, "patternUnits", "pattern")
 	obb := strings.TrimSpace(units) != "userSpaceOnUse"
-	cunits, _ := chainAttr(chain, "patternContentUnits", "pattern")
+	cunits, _ := r.chainAttr(chain, "patternContentUnits", "pattern")
 	cobb := strings.TrimSpace(cunits) == "objectBoundingBox"
 	cs := r.st.styleOf(el)
 	lc := r.lenCtx(cx, cs)
 	get := func(name string, ax axis) float64 {
 		l := Length{}
-		if s, ok := chainAttr(chain, name, "pattern"); ok {
+		if s, ok := r.chainAttr(chain, name, "pattern"); ok {
 			if v, ok := parseLength(s); ok {
 				l = v
 			}
@@ -408,7 +408,7 @@ func (r *renderer) patternPaint(cx *ctx, el *dom.Node, bbox func() geom.Rect, op
 		return nil, false
 	}
 	pt := geom.Identity
-	if s, ok := chainAttr(chain, "patternTransform", "pattern"); ok {
+	if s, ok := r.chainAttr(chain, "patternTransform", "pattern"); ok {
 		if m, ok := parseTransform(s); ok {
 			pt = m
 		}
@@ -429,13 +429,13 @@ func (r *renderer) patternPaint(cx *ctx, el *dom.Node, bbox func() geom.Rect, op
 	}
 	// Content transform in tile space (origin at the tile's top-left).
 	var ct geom.Matrix
-	vbs, hasVB := chainAttr(chain, "viewBox", "pattern")
+	vbs, hasVB := r.chainAttr(chain, "viewBox", "pattern")
 	vb, vbState := parseViewBox(vbs)
 	if hasVB && vbState == vbDisabled {
 		return nil, false
 	}
 	if vbState == vbValid {
-		par, _ := chainAttr(chain, "preserveAspectRatio", "pattern")
+		par, _ := r.chainAttr(chain, "preserveAspectRatio", "pattern")
 		ct = ViewBoxTransform(vb, ParseAspect(par), geom.RectXYWH(0, 0, w, h))
 	} else if cobb {
 		// Pattern content coordinates have their origin at the tile's

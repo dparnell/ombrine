@@ -157,12 +157,12 @@ func (r *renderer) drawMarker(cx *ctx, el *dom.Node, v markerVertex, strokeWidth
 	defer r.leave(el)
 	mcs := r.st.styleOf(el)
 	lc := r.lenCtx(cx, mcs)
-	mw := attrLength(el, "markerWidth", Length{V: 3}).resolve(lc, axisX)
-	mh := attrLength(el, "markerHeight", Length{V: 3}).resolve(lc, axisY)
+	mw := attrLength(r.av(el), "markerWidth", Length{V: 3}).resolve(lc, axisX)
+	mh := attrLength(r.av(el), "markerHeight", Length{V: 3}).resolve(lc, axisY)
 	if !(mw > 0 && mh > 0) {
 		return
 	}
-	vbs, _ := el.GetAttribute("viewBox")
+	vbs, _ := r.getAttr(el, "viewBox")
 	vb, vbState := parseViewBox(vbs)
 	if vbState == vbDisabled {
 		return
@@ -170,18 +170,18 @@ func (r *renderer) drawMarker(cx *ctx, el *dom.Node, v markerVertex, strokeWidth
 	vbM := geom.Identity
 	vpW, vpH := mw, mh
 	if vbState == vbValid {
-		par, _ := el.GetAttribute("preserveAspectRatio")
+		par, _ := r.getAttr(el, "preserveAspectRatio")
 		vbM = ViewBoxTransform(vb, ParseAspect(par), geom.RectXYWH(0, 0, mw, mh))
 		vpW, vpH = vb.W(), vb.H()
 	}
 	// refX/refY in viewBox coordinates (SVG 2 also allows keywords).
 	refLC := &lenCtx{vpW: vpW, vpH: vpH, fontSize: lc.fontSize, rootFontSize: lc.rootFontSize, screenW: lc.screenW, screenH: lc.screenH}
-	refX := markerRef(el, "refX", refLC, axisX, vb, vbState == vbValid, mw)
-	refY := markerRef(el, "refY", refLC, axisY, vb, vbState == vbValid, mh)
+	refX := markerRef(r.av(el), "refX", refLC, axisX, vb, vbState == vbValid, mw)
+	refY := markerRef(r.av(el), "refY", refLC, axisY, vb, vbState == vbValid, mh)
 	ref := vbM.Apply(geom.Pt(refX, refY))
 
 	angle := 0.0
-	orient, _ := el.GetAttribute("orient")
+	orient, _ := r.getAttr(el, "orient")
 	switch o := strings.TrimSpace(orient); o {
 	case "auto":
 		angle = bisectAngle(v.in, v.out)
@@ -196,7 +196,7 @@ func (r *renderer) drawMarker(cx *ctx, el *dom.Node, v markerVertex, strokeWidth
 		}
 	}
 	scale := 1.0
-	if u, _ := el.GetAttribute("markerUnits"); strings.TrimSpace(u) != "userSpaceOnUse" {
+	if u, _ := r.getAttr(el, "markerUnits"); strings.TrimSpace(u) != "userSpaceOnUse" {
 		scale = strokeWidth
 	}
 	if !(scale > 0) {
@@ -224,7 +224,7 @@ func (r *renderer) drawMarker(cx *ctx, el *dom.Node, v markerVertex, strokeWidth
 	r.renderChildren(&sub, el, mcs)
 }
 
-func markerRef(el *dom.Node, name string, lc *lenCtx, ax axis, vb geom.Rect, hasVB bool, size float64) float64 {
+func markerRef(el attrGetter, name string, lc *lenCtx, ax axis, vb geom.Rect, hasVB bool, size float64) float64 {
 	s, ok := el.GetAttribute(name)
 	if !ok {
 		return 0
