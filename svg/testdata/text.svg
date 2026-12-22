@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="480" height="400" font-family="sans-serif">
+  <defs>
+    <path id="curve" d="M20,330 C100,250 200,410 300,330 S420,280 460,330"/>
+    <linearGradient id="g"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+  </defs>
+  <line x1="0" y1="40" x2="480" y2="40" stroke="#ccc"/>
+  <text x="10" y="40" font-size="24">Hello, SVG text!</text>
+  <text x="240" y="40" font-size="24" font-weight="bold" font-style="italic" fill="url(#g)">Bold Italic</text>
+  <line x1="240" y1="50" x2="240" y2="140" stroke="#ccc"/>
+  <text x="240" y="70" text-anchor="start" font-size="16">start</text>
+  <text x="240" y="95" text-anchor="middle" font-size="16">middle</text>
+  <text x="240" y="120" text-anchor="end" font-size="16">end</text>
+  <text x="10" y="80" font-size="18">A<tspan fill="red" font-weight="bold">red</tspan>B<tspan dy="-8" font-size="12">sup</tspan><tspan dy="8">C</tspan></text>
+  <text x="10 30 50 70 90" y="120" font-size="18" fill="green">ABCDEFG</text>
+  <text x="10" y="150" rotate="0 15 30 45 60 75 90" font-size="20">rotated</text>
+  <text x="140" y="150" dx="0 5 10 15" font-size="16" letter-spacing="2">spaced out</text>
+  <text x="300" y="150" font-size="16" word-spacing="10">word spacing test</text>
+  <text x="10" y="190" font-size="20" stroke="blue" stroke-width="1" fill="yellow">Stroked</text>
+  <text x="120" y="190" font-size="20" text-decoration="underline">under</text>
+  <text x="200" y="190" font-size="20" text-decoration="line-through" fill="purple">through</text>
+  <text x="300" y="190" font-size="20" text-decoration="overline">over</text>
+  <line x1="0" y1="230" x2="480" y2="230" stroke="#ccc"/>
+  <text y="230" font-size="16"><tspan x="10" dominant-baseline="auto">auto</tspan><tspan x="60" dominant-baseline="middle">middle</tspan><tspan x="130" dominant-baseline="central">central</tspan><tspan x="200" dominant-baseline="hanging">hanging</tspan><tspan x="280" dominant-baseline="text-top">top</tspan><tspan x="320" dominant-baseline="text-bottom">bottom</tspan></text>
+  <text x="10" y="270" font-size="16">  collapsed     white
+    space  </text>
+  <text x="250" y="270" font-size="16" xml:space="preserve">  preserved     space</text>
+  <text font-size="18" fill="darkred"><textPath href="#curve">Text along a curved path, following the curve smoothly</textPath></text>
+  <use href="#curve" fill="none" stroke="#ddd"/>
+  <text font-size="14" fill="navy"><textPath xlink:href="#curve" startOffset="50%" text-anchor="middle" dy="20">centered on path</textPath></text>
+  <text x="10" y="390" font-size="14" font-family="monospace">monospace <tspan font-family="serif">serif</tspan> <tspan baseline-shift="super" font-size="10">super</tspan><tspan baseline-shift="sub" font-size="10">sub</tspan></text>
+  <text x="300" y="390" font-size="20" fill="none" stroke="green" paint-order="stroke" stroke-width="4"><tspan fill="white">outline</tspan></text>
+</svg>

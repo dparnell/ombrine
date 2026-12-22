@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="300">
+  <defs>
+    <symbol id="star" viewBox="0 0 100 100">
+      <path d="M50 5 L61 39 L97 39 L68 61 L79 95 L50 74 L21 95 L32 61 L3 39 L39 39 Z"/>
+    </symbol>
+    <rect id="r" width="40" height="20"/>
+    <g id="pair"><use xlink:href="#r" fill="inherit"/><use href="#r" x="50" fill="steelblue"/></g>
+    <g id="loop"><use href="#loop2"/></g>
+    <g id="loop2"><use href="#loop"/><rect width="10" height="10" fill="red"/></g>
+  </defs>
+  <use href="#star" x="10" y="10" width="80" height="80" fill="gold" stroke="black"/>
+  <use href="#star" x="100" y="10" width="40" height="40" fill="orange"/>
+  <use href="#star" x="150" y="10" width="120" height="40" fill="tomato"/>
+  <use href="#r" x="10" y="110" fill="green"/>
+  <use href="#pair" x="10" y="150" fill="purple"/>
+  <use href="#pair" transform="translate(150 150) rotate(20)" fill="crimson"/>
+  <!-- cycle: renders nothing of the cycle (only the rect inside) -->
+  <use href="#loop" x="300" y="10"/>
+  <!-- missing reference -->
+  <use href="#nope" x="300" y="100"/>
+  <!-- use referencing an svg element -->
+  <defs><svg id="inner" x="0" y="0" width="50" height="50" viewBox="0 0 10 10"><circle cx="5" cy="5" r="5" fill="teal"/></svg></defs>
+  <use href="#inner" x="250" y="200" width="80" height="80"/>
+  <!-- style inheritance into use instances -->
+  <g fill="blue" stroke="black" stroke-width="3">
+    <use href="#r" x="10" y="250"/>
+  </g>
+</svg>

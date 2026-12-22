@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="300">
+  <defs>
+    <image id="img" xlink:href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAIAAAA8r+mnAAAAcUlEQVR4nABkAJv/Av//ACAAyP//AGAAyP//AKAAyP//AOAAyAAAQMj//wBAQMj//wCAQMj//wDAQMj//wAA//8AIIDI//8AYIDI//8AoIDI//8A4IDIAADAyP//AEDAyP//AIDAyP//AMDAyP//AAMAs/I5Y8g7tv4AAAAASUVORK5CYII=" width="80" height="80"/>
+  </defs>
+  <g fill="none" stroke="red" stroke-dasharray="2 2">
+    <rect x="10" y="10" width="80" height="80"/><rect x="100" y="10" width="80" height="80"/><rect x="190" y="10" width="80" height="80"/>
+    <rect x="280" y="10" width="80" height="80"/><rect x="10" y="110" width="80" height="80"/><rect x="100" y="110" width="80" height="80"/>
+  </g>
+  <use href="#img" x="10" y="10"/>
+  <image href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAIAAAA8r+mnAAAAcUlEQVR4nABkAJv/Av//ACAAyP//AGAAyP//AKAAyP//AOAAyAAAQMj//wBAQMj//wCAQMj//wDAQMj//wAA//8AIIDI//8AYIDI//8AoIDI//8A4IDIAADAyP//AEDAyP//AIDAyP//AMDAyP//AAMAs/I5Y8g7tv4AAAAASUVORK5CYII=" x="100" y="10" width="80" height="80" preserveAspectRatio="xMinYMin meet"/>
+  <image href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAIAAAA8r+mnAAAAcUlEQVR4nABkAJv/Av//ACAAyP//AGAAyP//AKAAyP//AOAAyAAAQMj//wBAQMj//wCAQMj//wDAQMj//wAA//8AIIDI//8AYIDI//8AoIDI//8A4IDIAADAyP//AEDAyP//AIDAyP//AMDAyP//AAMAs/I5Y8g7tv4AAAAASUVORK5CYII=" x="190" y="10" width="80" height="80" preserveAspectRatio="xMaxYMax meet"/>
+  <image href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAIAAAA8r+mnAAAAcUlEQVR4nABkAJv/Av//ACAAyP//AGAAyP//AKAAyP//AOAAyAAAQMj//wBAQMj//wCAQMj//wDAQMj//wAA//8AIIDI//8AYIDI//8AoIDI//8A4IDIAADAyP//AEDAyP//AIDAyP//AMDAyP//AAMAs/I5Y8g7tv4AAAAASUVORK5CYII=" x="280" y="10" width="80" height="80" preserveAspectRatio="xMidYMid slice"/>
+  <image href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAIAAAA8r+mnAAAAcUlEQVR4nABkAJv/Av//ACAAyP//AGAAyP//AKAAyP//AOAAyAAAQMj//wBAQMj//wCAQMj//wDAQMj//wAA//8AIIDI//8AYIDI//8AoIDI//8A4IDIAADAyP//AEDAyP//AIDAyP//AMDAyP//AAMAs/I5Y8g7tv4AAAAASUVORK5CYII=" x="10" y="110" width="80" height="80" preserveAspectRatio="none"/>
+  <image href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAIAAAA8r+mnAAAAcUlEQVR4nABkAJv/Av//ACAAyP//AGAAyP//AKAAyP//AOAAyAAAQMj//wBAQMj//wCAQMj//wDAQMj//wAA//8AIIDI//8AYIDI//8AoIDI//8A4IDIAADAyP//AEDAyP//AIDAyP//AMDAyP//AAMAs/I5Y8g7tv4AAAAASUVORK5CYII=" x="100" y="110" width="80" height="80" style="image-rendering: pixelated" preserveAspectRatio="none"/>
+  <!-- auto size: intrinsic 8x4 -->
+  <image href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAIAAAA8r+mnAAAAcUlEQVR4nABkAJv/Av//ACAAyP//AGAAyP//AKAAyP//AOAAyAAAQMj//wBAQMj//wCAQMj//wDAQMj//wAA//8AIIDI//8AYIDI//8AoIDI//8A4IDIAADAyP//AEDAyP//AIDAyP//AMDAyP//AAMAs/I5Y8g7tv4AAAAASUVORK5CYII=" x="190" y="110"/>
+  <image href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAIAAAA8r+mnAAAAcUlEQVR4nABkAJv/Av//ACAAyP//AGAAyP//AKAAyP//AOAAyAAAQMj//wBAQMj//wCAQMj//wDAQMj//wAA//8AIIDI//8AYIDI//8AoIDI//8A4IDIAADAyP//AEDAyP//AIDAyP//AMDAyP//AAMAs/I5Y8g7tv4AAAAASUVORK5CYII=" x="220" y="110" width="40"/>
+  <image href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAIAAAA8r+mnAAAAcUlEQVR4nABkAJv/Av//ACAAyP//AGAAyP//AKAAyP//AOAAyAAAQMj//wBAQMj//wCAQMj//wDAQMj//wAA//8AIIDI//8AYIDI//8AoIDI//8A4IDIAADAyP//AEDAyP//AIDAyP//AMDAyP//AAMAs/I5Y8g7tv4AAAAASUVORK5CYII=" x="280" y="110" width="80" height="40" opacity="0.5" transform="rotate(10 320 130)"/>
+  <!-- SVG image (data URL) -->
+  <image href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Ccircle cx='5' cy='5' r='5' fill='green'/%3E%3C/svg%3E" x="10" y="210" width="120" height="80"/>
+  <image href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Ccircle cx='5' cy='5' r='5' fill='blue'/%3E%3C/svg%3E" x="140" y="210" width="120" height="80" preserveAspectRatio="none"/>
+  <!-- self reference: must not recurse forever -->
+  <image href="image.svg" x="280" y="210" width="100" height="80"/>
+</svg>

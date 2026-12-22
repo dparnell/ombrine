@@ -1,0 +1,423 @@
+package svg
+
+import (
+	"strings"
+
+	"browser/css"
+	"browser/dom"
+	"browser/style"
+)
+
+// Presentation attributes.
+//
+// Neither css nor style maps SVG presentation attributes (fill="red") into
+// the cascade, so the svg package computes SVG element styles itself:
+//
+//	decls := presentation declarations for properties that no matching author
+//	         rule declares, followed by the style="" declarations
+//	cs    := resolver.Engine.Compute(el, decls, parentStyle, PseudoNone)
+//
+// Compute treats the passed declarations as inline (highest author
+// priority). Presentation attributes must instead behave as author-level
+// declarations with specificity 0 that precede every author style sheet, so
+// they lose to any matching author rule. We emulate that exactly by
+// dropping a presentation declaration whenever some matching author rule
+// declares the same property (or a shorthand/longhand overlapping it); the
+// rest can safely be passed as "inline" because nothing else at author level
+// competes with them. Explicitly passing the parent style also lets <use>
+// instances inherit from the <use> element instead of the DOM parent.
+
+// presentationProps lists the SVG 2 presentation attributes that map to CSS
+// properties of the same name (transform is handled separately because its
+// attribute grammar differs from CSS).
+var presentationProps = []string{
+	"alignment-baseline", "baseline-shift", "clip-path", "clip-rule", "color",
+	"color-interpolation", "color-interpolation-filters", "cursor", "direction",
+	"display", "dominant-baseline", "fill", "fill-opacity", "fill-rule", "filter",
+	"flood-color", "flood-opacity", "font-family", "font-size", "font-size-adjust",
+	"font-stretch", "font-style", "font-variant", "font-weight", "image-rendering",
+	"letter-spacing", "lighting-color", "marker-end", "marker-mid", "marker-start",
+	"mask-type", "opacity", "overflow", "paint-order", "pointer-events",
+	"shape-rendering", "stop-color", "stop-opacity", "stroke", "stroke-dasharray",
+	"stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit",
+	"stroke-opacity", "stroke-width", "text-anchor", "text-decoration",
+	"text-overflow", "text-rendering", "transform-origin", "unicode-bidi",
+	"vector-effect", "visibility", "white-space", "word-spacing", "writing-mode",
+	"mix-blend-mode", "isolation",
+}
+
+var presentationSet = func() map[string]bool {
+	m := map[string]bool{}
+	for _, p := range presentationProps {
+		m[p] = true
+	}
+	return m
+}()
+
+// geometryProps lists, per element, the geometry properties (SVG 2 §10)
+// whose attributes are presentation attributes.
+var geometryProps = map[string][]string{
+	"rect":          {"x", "y", "width", "height", "rx", "ry"},
+	"circle":        {"cx", "cy", "r"},
+	"ellipse":       {"cx", "cy", "rx", "ry"},
+	"image":         {"x", "y", "width", "height"},
+	"foreignObject": {"x", "y", "width", "height"},
+	"svg":           {"x", "y", "width", "height"},
+}
+
+// lengthProps get a "px" unit appended to bare numbers (SVG allows unitless
+// lengths in presentation attributes, CSS does not).
+var lengthProps = map[string]bool{
+	"font-size": true, "letter-spacing": true, "word-spacing": true, "baseline-shift": true,
+	"stroke-width": true, "stroke-dashoffset": true, "stroke-dasharray": true,
+	"x": true, "y": true, "cx": true, "cy": true, "r": true, "rx": true, "ry": true,
+	"width": true, "height": true, "transform-origin": true,
+}
+
+// shorthandParts lists the longhands of shorthands that overlap
+// presentation attributes.
+var shorthandParts = map[string][]string{
+	"font": {"font-style", "font-variant", "font-variant-caps", "font-weight", "font-stretch",
+		"font-size", "line-height", "font-family", "font-size-adjust", "font-kerning",
+		"font-variant-numeric", "font-variant-ligatures", "font-variant-east-asian", "font-variant-position"},
+	"font-variant": {"font-variant-caps", "font-variant-numeric", "font-variant-ligatures",
+		"font-variant-east-asian", "font-variant-position"},
+	"text-decoration": {"text-decoration-line", "text-decoration-style", "text-decoration-color", "text-decoration-thickness"},
+	"overflow":        {"overflow-x", "overflow-y"},
+	"white-space":     {"white-space-collapse", "text-wrap-mode"},
+	"marker":          {"marker-start", "marker-mid", "marker-end"},
+	"font-synthesis":  {"font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps"},
+}
+
+// affectedAttrs returns the presentation attribute names that an author
+// declaration named d competes with.
+func affectedAttrs(d string) []string {
+	if v, ok := affectedCache[d]; ok {
+		return v
+	}
+	return nil
+}
+
+var affectedCache = func() map[string][]string {
+	all := append([]string{}, presentationProps...)
+	all = append(all, "x", "y", "width", "height", "cx", "cy", "r", "rx", "ry")
+	parts := func(n string) []string {
+		if p, ok := shorthandParts[n]; ok {
+			return p
+		}
+		return []string{n}
+	}
+	overlap := func(a, b string) bool {
+		if a == b {
+			return true
+		}
+		pa, pb := parts(a), parts(b)
+		for _, x := range pa {
+			if x == b {
+				return true
+			}
+			for _, y := range pb {
+				if x == y {
+					return true
+				}
+			}
+		}
+		for _, y := range pb {
+			if y == a {
+				return true
+			}
+		}
+		return false
+	}
+	names := map[string]bool{}
+	for _, a := range all {
+		names[a] = true
+		for _, p := range parts(a) {
+			names[p] = true
+		}
+	}
+	for s, ps := range shorthandParts {
+		names[s] = true
+		for _, p := range ps {
+			names[p] = true
+		}
+	}
+	m := map[string][]string{}
+	for n := range names {
+		for _, a := range all {
+			if overlap(n, a) {
+				m[n] = append(m[n], a)
+			}
+		}
+	}
+	m["all"] = all
+	return m
+}()
+
+// authorIndex maps presentation attribute names to the selectors of author
+// rules (currently applicable) that declare a competing property.
+type authorIndex struct {
+	byAttr map[string][]css.SelectorList
+	env    css.MediaEnv
+}
+
+func buildAuthorIndex(sheets []*css.Stylesheet, env css.MediaEnv) *authorIndex {
+	ix := &authorIndex{byAttr: map[string][]css.SelectorList{}, env: env}
+	for _, s := range sheets {
+		ix.addSheet(s, 0)
+	}
+	return ix
+}
+
+func (ix *authorIndex) addSheet(s *css.Stylesheet, depth int) {
+	if s == nil || s.Disabled || depth > 16 {
+		return
+	}
+	if len(s.Media) > 0 && !s.Media.Matches(&ix.env) {
+		return
+	}
+	ix.addRules(s.Rules, depth)
+}
+
+func (ix *authorIndex) addDecls(sel css.SelectorList, decls []css.Declaration) {
+	for i := range decls {
+		for _, a := range affectedAttrs(decls[i].Name) {
+			l := ix.byAttr[a]
+			if n := len(l); n > 0 && sameSelectorList(l[n-1], sel) {
+				continue
+			}
+			ix.byAttr[a] = append(l, sel)
+		}
+	}
+}
+
+func sameSelectorList(a, b css.SelectorList) bool {
+	return len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0])
+}
+
+func (ix *authorIndex) addRules(rules []css.Rule, depth int) {
+	if depth > 32 {
+		return
+	}
+	for _, r := range rules {
+		switch r := r.(type) {
+		case *css.StyleRule:
+			ix.addDecls(r.Selectors, r.Decls)
+			ix.addRules(r.Rules, depth+1)
+		case *css.NestedDeclarationsRule:
+			if r.Parent != nil {
+				ix.addDecls(r.Parent.Selectors, r.Decls)
+			}
+		case *css.MediaRule:
+			if r.Media.Matches(&ix.env) {
+				ix.addRules(r.Rules, depth+1)
+			}
+		case *css.SupportsRule:
+			if r.Condition == nil || r.Condition.Eval() {
+				ix.addRules(r.Rules, depth+1)
+			}
+		case *css.LayerBlockRule:
+			ix.addRules(r.Rules, depth+1)
+		case *css.ContainerRule:
+			ix.addRules(r.Rules, depth+1) // conservative: may apply
+		case *css.ScopeRule:
+			ix.addRules(r.Rules, depth+1)
+		case *css.ImportRule:
+			if r.Sheet != nil && (len(r.Media) == 0 || r.Media.Matches(&ix.env)) {
+				ix.addSheet(r.Sheet, depth+1)
+			}
+		}
+	}
+}
+
+// authorSets reports whether a matching author rule declares a property
+// competing with presentation attribute attr on e.
+func (ix *authorIndex) authorSets(e css.Element, attr string) bool {
+	for _, sel := range ix.byAttr[attr] {
+		if sel.Matches(e) {
+			return true
+		}
+	}
+	return false
+}
+
+// styler computes SVG element styles (with presentation attributes) on top
+// of a style.Resolver, caching per (element, parent style).
+type styler struct {
+	r     *style.Resolver
+	ix    *authorIndex
+	cache map[styleKey]*css.ComputedStyle
+	decls map[string][]css.Declaration // "prop\x00value" -> parsed
+	dom   map[*dom.Node]*css.ComputedStyle
+}
+
+type styleKey struct {
+	n      *dom.Node
+	parent *css.ComputedStyle
+}
+
+func newStyler(r *style.Resolver) *styler {
+	st := &styler{r: r, cache: map[styleKey]*css.ComputedStyle{}, decls: map[string][]css.Declaration{}, dom: map[*dom.Node]*css.ComputedStyle{}}
+	if r != nil {
+		sheets := r.Sheets() // also syncs the resolver with the document
+		st.ix = buildAuthorIndex(sheets, r.Engine.Media())
+	} else {
+		st.ix = &authorIndex{byAttr: map[string][]css.SelectorList{}}
+	}
+	return st
+}
+
+// presDecl parses one presentation attribute into declarations (cached).
+func (st *styler) presDecl(prop, value string) []css.Declaration {
+	key := prop + "\x00" + value
+	if d, ok := st.decls[key]; ok {
+		return d
+	}
+	v := strings.TrimSpace(value)
+	var out []css.Declaration
+	if v != "" && !strings.ContainsAny(v, "!;{}") {
+		if lengthProps[prop] {
+			v = addPxUnits(v)
+		}
+		ds := css.ParseDeclarations(prop + ":" + v)
+		if len(ds) == 1 && ds[0].Name == prop && !ds[0].Important {
+			out = ds
+		}
+	}
+	if len(st.decls) > 1<<14 {
+		st.decls = map[string][]css.Declaration{}
+	}
+	st.decls[key] = out
+	return out
+}
+
+// addPxUnits appends "px" to bare numbers in a space/comma separated list.
+func addPxUnits(v string) string {
+	if strings.ContainsAny(v, "()") {
+		return v
+	}
+	var b strings.Builder
+	i := 0
+	for i < len(v) {
+		c := v[i]
+		if isWsp(c) || c == ',' {
+			b.WriteByte(c)
+			i++
+			continue
+		}
+		j := i
+		for j < len(v) && !isWsp(v[j]) && v[j] != ',' {
+			j++
+		}
+		tok := v[i:j]
+		if n := numberLen(tok, 0); n == len(tok) && n > 0 {
+			b.WriteString(tok)
+			b.WriteString("px")
+		} else {
+			b.WriteString(tok)
+		}
+		i = j
+	}
+	return b.String()
+}
+
+// compute returns the style of SVG element n given its parent's style.
+func (st *styler) compute(n *dom.Node, parent *css.ComputedStyle) *css.ComputedStyle {
+	k := styleKey{n, parent}
+	if cs, ok := st.cache[k]; ok {
+		return cs
+	}
+	var cs *css.ComputedStyle
+	if st.r == nil {
+		cs = css.InitialStyle()
+	} else {
+		el := style.Element(n)
+		var decls []css.Declaration
+		geo := geometryProps[n.LocalName]
+		for _, a := range n.Attrs {
+			if a.Namespace != "" {
+				continue
+			}
+			if !presentationSet[a.Name] {
+				isGeo := false
+				for _, g := range geo {
+					if g == a.Name {
+						isGeo = true
+						break
+					}
+				}
+				if !isGeo {
+					continue
+				}
+			}
+			d := st.presDecl(a.Name, a.Value)
+			if len(d) == 0 {
+				continue
+			}
+			if st.ix.authorSets(el, a.Name) {
+				continue
+			}
+			decls = append(decls, d...)
+		}
+		if s, ok := n.GetAttribute("style"); ok && s != "" {
+			decls = append(decls, st.styleAttr(s)...)
+		}
+		cs = st.r.Engine.Compute(el, decls, parent, css.PseudoNone)
+	}
+	if len(st.cache) > 1<<20 {
+		st.cache = map[styleKey]*css.ComputedStyle{}
+	}
+	st.cache[k] = cs
+	return cs
+}
+
+func (st *styler) styleAttr(s string) []css.Declaration {
+	key := "\x01" + s
+	if d, ok := st.decls[key]; ok {
+		return d
+	}
+	d := css.ParseDeclarations(s)
+	st.decls[key] = d
+	return d
+}
+
+// styleOf returns the style of n in its DOM position (inheriting from its
+// DOM ancestors). Non-SVG elements use the resolver directly.
+func (st *styler) styleOf(n *dom.Node) *css.ComputedStyle {
+	if n == nil {
+		return nil
+	}
+	if n.Type != dom.ElementNode {
+		return st.styleOf(n.ParentElement())
+	}
+	if cs, ok := st.dom[n]; ok {
+		return cs
+	}
+	// Collect the SVG ancestor chain iteratively (no deep recursion).
+	var chain []*dom.Node
+	var base *css.ComputedStyle
+	for a := n; a != nil; a = a.ParentElement() {
+		if cs, ok := st.dom[a]; ok {
+			base = cs
+			break
+		}
+		if a.Namespace != dom.NamespaceSVG {
+			if st.r != nil {
+				base = st.r.Style(a)
+			}
+			break
+		}
+		chain = append(chain, a)
+		if len(chain) > 100000 {
+			break
+		}
+	}
+	for i := len(chain) - 1; i >= 0; i-- {
+		base = st.compute(chain[i], base)
+		st.dom[chain[i]] = base
+	}
+	if base == nil {
+		base = css.InitialStyle()
+	}
+	return base
+}

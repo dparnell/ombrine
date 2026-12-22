@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="400">
+  <defs>
+    <linearGradient id="lg1">
+      <stop offset="0" stop-color="red"/>
+      <stop offset="0.5" stop-color="yellow"/>
+      <stop offset="1" stop-color="blue"/>
+    </linearGradient>
+    <linearGradient id="lg2" x1="0" y1="0" x2="0" y2="1" xlink:href="#lg1"/>
+    <linearGradient id="lg3" x1="20%" x2="40%" spreadMethod="reflect" href="#lg1"/>
+    <linearGradient id="lg4" x1="20%" x2="40%" spreadMethod="repeat" href="#lg1"/>
+    <linearGradient id="lg5" gradientUnits="userSpaceOnUse" x1="10" y1="0" x2="390" y2="0" href="#lg1"/>
+    <linearGradient id="lg6" gradientTransform="rotate(45 .5 .5)" href="#lg1"/>
+    <linearGradient id="lg7">
+      <stop offset="0" stop-color="green" stop-opacity="0"/>
+      <stop offset="1" stop-color="green"/>
+    </linearGradient>
+    <linearGradient id="lg8"><stop offset="0.5" stop-color="purple"/></linearGradient>
+    <linearGradient id="lg9"/>
+    <radialGradient id="rg1">
+      <stop offset="0" stop-color="white"/>
+      <stop offset="1" stop-color="darkblue"/>
+    </radialGradient>
+    <radialGradient id="rg2" fx="0.25" fy="0.25" href="#rg1"/>
+    <radialGradient id="rg3" r="0.25" spreadMethod="reflect" href="#rg1"/>
+    <radialGradient id="rg4" fr="0.2" href="#rg1"/>
+    <radialGradient id="rg5" cx="0.5" cy="0.5" r="0.3" fx="0.9" fy="0.5" href="#rg1"/>
+    <radialGradient id="rg6" gradientUnits="userSpaceOnUse" cx="300" cy="330" r="50" href="#rg1"/>
+    <linearGradient id="hard">
+      <stop offset="0.5" stop-color="black"/>
+      <stop offset="0.5" stop-color="white"/>
+      <stop offset="0.3" stop-color="red"/>
+    </linearGradient>
+  </defs>
+  <rect x="10" y="10" width="180" height="50" fill="url(#lg1)"/>
+  <rect x="210" y="10" width="180" height="50" fill="url(#lg2)"/>
+  <rect x="10" y="70" width="180" height="50" fill="url(#lg3)"/>
+  <rect x="210" y="70" width="180" height="50" fill="url(#lg4)"/>
+  <rect x="10" y="130" width="380" height="20" fill="url(#lg5)"/>
+  <rect x="10" y="160" width="80" height="80" fill="url(#lg6)"/>
+  <rect x="100" y="160" width="80" height="80" fill="url(#lg7)" stroke="url(#lg1)" stroke-width="6"/>
+  <rect x="190" y="160" width="40" height="80" fill="url(#lg8)"/>
+  <rect x="240" y="160" width="40" height="80" fill="url(#lg9) red" stroke="black"/>
+  <rect x="290" y="160" width="100" height="80" fill="url(#hard)"/>
+  <circle cx="50" cy="290" r="40" fill="url(#rg1)"/>
+  <circle cx="140" cy="290" r="40" fill="url(#rg2)"/>
+  <circle cx="230" cy="290" r="40" fill="url(#rg3)"/>
+  <circle cx="320" cy="290" r="40" fill="url(#rg4)"/>
+  <rect x="10" y="340" width="120" height="50" fill="url(#rg5)"/>
+  <rect x="140" y="340" width="100" height="50" fill="url(#missing) lime"/>
+  <rect x="250" y="340" width="140" height="50" fill="url(#rg6)"/>
+  <!-- zero-height bbox: objectBoundingBox gradient not rendered -->
+  <line x1="10" y1="395" x2="390" y2="395" stroke="url(#lg1)" stroke-width="4"/>
+  <!-- ... but with a fallback color, the fallback is used -->
+  <line x1="10" y1="388" x2="390" y2="388" stroke="url(#lg1) green" stroke-width="4"/>
+</svg>

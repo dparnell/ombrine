@@ -2,3 +2,8 @@
 *.out.png
 /out/
 *.test
+/svgrender
+/render
+/canvasdemo
+/jsrun
+/gfxdemo

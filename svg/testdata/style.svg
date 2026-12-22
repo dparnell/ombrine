@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200">
+  <style><![CDATA[
+    .a { fill: green; }
+    #b { fill: blue; stroke: black; stroke-width: 4px; }
+    rect.c { fill: orange !important; }
+    * { stroke-linejoin: round; }
+    g.inh > * { fill: inherit; }
+    circle:nth-child(2) { fill: purple; }
+    @media (max-width: 100px) { .m { fill: red; } }
+    .cc { color: teal; }
+    .t { transform: rotate(15deg); transform-origin: center; transform-box: fill-box; }
+    .hide { visibility: hidden; }
+    .none { display: none; }
+  ]]></style>
+  <!-- presentation attribute loses to class rule -->
+  <rect x="10" y="10" width="60" height="40" class="a" fill="red"/>
+  <rect id="b" x="80" y="10" width="60" height="40" fill="red"/>
+  <!-- !important beats style attribute -->
+  <rect x="150" y="10" width="60" height="40" class="c" style="fill: red"/>
+  <!-- style attribute beats presentation attribute -->
+  <rect x="220" y="10" width="60" height="40" fill="red" style="fill: gold"/>
+  <!-- invalid presentation attribute value is ignored (inherits black) -->
+  <rect x="290" y="10" width="60" height="40" fill="notacolor"/>
+  <g class="inh" fill="crimson"><rect x="10" y="70" width="60" height="40" fill="red"/></g>
+  <g><circle cx="110" cy="90" r="20" fill="red"/><circle cx="160" cy="90" r="20" fill="red"/></g>
+  <rect x="190" y="70" width="60" height="40" class="m" fill="lime"/>
+  <g class="cc"><rect x="260" y="70" width="60" height="40" fill="currentColor" stroke="currentColor"/></g>
+  <rect x="330" y="70" width="60" height="40" fill="none" stroke="black" stroke-width="10" stroke-linejoin="miter"/>
+  <rect x="10" y="130" width="60" height="40" class="t" fill="slateblue"/>
+  <g class="hide"><rect x="80" y="130" width="60" height="40" fill="red"/><rect x="150" y="130" width="60" height="40" fill="green" visibility="visible"/></g>
+  <g class="none"><rect x="220" y="130" width="60" height="40" fill="red" display="inline"/></g>
+  <!-- geometry properties from CSS -->
+  <rect x="290" y="130" width="10" height="10" fill="olive" style="width: 60px; height: 40px"/>
+  <circle cx="0" cy="0" r="5" fill="maroon" style="cx: 370px; cy: 150px; r: 20px"/>
+</svg>

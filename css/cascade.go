@@ -11,6 +11,12 @@ import (
 // the UA sheet, user and author sheets, the media environment and a rule
 // index. An Engine is not safe for concurrent use.
 type Engine struct {
+	// PresentationalHints, when set, returns declarations derived from
+	// presentational attributes of el (SVG presentation attributes, HTML
+	// bgcolor/width/align/...). They cascade at author level with
+	// specificity zero, below all other author rules.
+	PresentationalHints func(el Element) []Declaration
+
 	ua     *Stylesheet
 	user   []*Stylesheet
 	author []*Stylesheet
@@ -683,6 +689,11 @@ type winner struct {
 
 const inlineLayerRank = math.MaxInt32
 
+// hintLayerRank orders presentational hints below every author layer and
+// all unlayered author rules (CSS Cascade 5 §6.4.4; HTML "presentational
+// hints": author level, specificity zero, before all other author styles).
+const hintLayerRank = math.MinInt32 + 1
+
 // Compute returns the computed style of el. inline holds the element's
 // style attribute declarations (may be nil). parent is the parent element's
 // computed style (nil for the root). For pseudo != PseudoNone the style of
@@ -734,8 +745,11 @@ func (e *Engine) Compute(el Element, inline []Declaration, parent *ComputedStyle
 			anyRevert = true
 		}
 	}
+	var hints []Declaration
 	if pseudo != PseudoNone {
 		inline = nil
+	} else if e.PresentationalHints != nil {
+		hints = e.PresentationalHints(el)
 	}
 	forEach := func(f func(c candidate)) {
 		for _, ent := range ents {
@@ -748,6 +762,17 @@ func (e *Engine) Compute(el Element, inline []Declaration, parent *ComputedStyle
 				}
 				f(candidate{key: cascadeKey{level: levelOf(ent.origin, d.important), layer: lk, spec: ent.sel.Specificity, order: ent.order, sub: i},
 					decl: d, origin: ent.origin, layer: lr})
+			}
+		}
+		for i := range hints {
+			hints[i].compile()
+			for j := range hints[i].compiled {
+				d := &hints[i].compiled[j]
+				if d.important {
+					continue // presentational hints are never !important
+				}
+				f(candidate{key: cascadeKey{level: levelOf(OriginAuthor, false), layer: hintLayerRank, order: -1, sub: i<<16 | j},
+					decl: d, origin: OriginAuthor, layer: hintLayerRank})
 			}
 		}
 		for i := range inline {

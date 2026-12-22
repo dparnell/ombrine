@@ -117,6 +117,10 @@ func NewResolver(doc *dom.Document) *Resolver {
 		styleCache: map[*dom.Node]styleSheetEntry{},
 		inline:     map[string][]css.Declaration{},
 	}
+	hc := &hintCache{m: map[string][]css.Declaration{}}
+	eng.PresentationalHints = func(e css.Element) []css.Declaration {
+		return hc.parse(Hints(Node(e)))
+	}
 	r.Invalidate()
 	return r
 }
