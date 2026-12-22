@@ -108,3 +108,64 @@ Set `BROWSER_X11_QUIET=1` / `BROWSER_WAYLAND_QUIET=1` to silence logging,
 - Present treats image coordinates as window coordinates and ignores alpha.
 - ExposeEvent: the backend keeps no copy of the window contents; repaint
   (or re-Present the back buffer) for the given rect.
+
+## Windows backend (platform/windows)
+Pure Go over `syscall` (user32/gdi32/imm32/kernel32/shcore); no
+golang.org/x/sys. Implementation files are `//go:build windows`; the
+portable parts (key tables, event queue, icon/scale helpers) are unit-tested
+on every OS.
+
+Design: one locked OS thread per window runs the message loop; the window
+procedure never blocks (events go into a coalescing queue, bounded at 16384,
+drained into Events by a goroutine); calls that need the window thread are
+queued and woken with PostMessage(WM_APP+1). Present converts the dirty
+rect to BGRA in a persistent DIB section, then InvalidateRect+UpdateWindow
+repaints it via BitBlt in WM_PAINT (synchronous, returns after the paint).
+Expose repaints come from the DIB; ExposeEvent is only sent for areas never
+presented (e.g. after enlarging). Panics in the window procedure or queued
+calls are recovered (counted) and the loop continues.
+
+Optional interfaces: Clipboard (CF_UNICODETEXT, CRLF<->LF, process-wide
+mutex), Scaler (GetDpiForWindow/96, WM_DPICHANGED → ScaleEvent + suggested
+rect; $BROWSER_SCALE overrides), Fullscreener (borderless monitor-sized
+window, placement restored), Iconer (CreateIconIndirect; default generated
+globe icon), TextInput (IMM32; see ptypes/ime.go for the CompositionEvent
+protocol).
+
+Running the integration tests under wine (private Xvfb, never :0):
+
+    Xvfb :87 -screen 0 1280x800x24 -nolisten tcp &
+    GOOS=windows go test -c -o win.test.exe ./platform/windows
+    DISPLAY=:87 WINEPREFIX=/path/to/prefix wine win.test.exe -test.v
+
+On real Windows run win.test.exe from an interactive session (SendInput
+tests skip when the window cannot be brought to the foreground).
+
+### Known gaps (windows)
+- No TSF (Text Services Framework) integration: IMEs are used through IMM32
+  (TSF's IMM32 compatibility layer on modern Windows); no reconversion
+  (WM_IME_REQUEST/IMR_RECONVERTSTRING), no IME_COMPOSITIONSTRING clause /
+  attribute info (CompositionEvent has no clause styling), and no
+  SelLen/target-clause reporting.
+- Dead keys rely on TranslateMessage; a dead key followed by a
+  non-combining key yields Key "´x" (both characters) on that key-down.
+- Key values for Ctrl+Shift+digit/punctuation shortcuts come from
+  MapVirtualKey (unshifted character), e.g. Ctrl+Shift+1 → Key "1".
+- No WM_POINTER (pen/touch) or precision-touchpad gestures beyond what
+  Windows synthesizes as mouse/wheel messages; no drag and drop (OLE).
+- No PRIMARY selection (does not exist on Windows); no programmatic
+  move/resize API; no min-size (WM_GETMINMAXINFO) policy.
+- Cursors are stock IDC_* cursors (CursorGrab uses IDC_HAND).
+- No DPI-aware non-client metrics for the initial window before it is
+  created on its final monitor (the frame is re-adjusted right after
+  creation using the window's actual DPI).
+- No application manifest/resources (.syso): DPI awareness is set at
+  runtime with SetProcessDpiAwarenessContext; the executable has no embedded
+  icon (the window icon is set at runtime) and no version info.
+- IME verification: the IMM32 path (WM_IME_* handling, result/preedit
+  strings, KeyEvent commit) was verified on Windows 11 and wine by driving
+  the input context with ImmSetCompositionStringW. Typing through the
+  Microsoft Japanese IME end to end is NOT yet verified: in the test VM
+  the IME (installed without its language features, no network) did not
+  compose in a stock EDIT control either. The window thread initializes a
+  COM STA (CoInitializeEx), which TSF-based IMEs need for IMM32 apps.
