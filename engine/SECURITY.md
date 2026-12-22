@@ -190,3 +190,70 @@ initiator URL; fetch/XHR/modules serve them directly); the CSP `sandbox`
 directive, `allow-popups`/`allow-forms` sandbox tokens and
 `window.open` are not implemented; `Timing-Allow-Origin` is not needed
 (no resource timing details are exposed).
+
+## Fix status for the 2026-12-22 external audit (F1–F5)
+
+Fixed in commit ef1fb59.
+
+Status on 2026-12-22: all five findings are fixed in the working tree, committed in ef1fb59. The six audit probes, copied unchanged except for formatting into `engine/security_audit_test.go`, pass. The originals in `audit/2026-12-22/` are untouched and also pass with the audit overlay command. The design is documented in `engine/SECURITY.md`, section "Origins, navigation authority and resource provenance".
+
+Shared foundation:
+
+- `internal/origin` (new) holds a typed origin: either a tuple, or an opaque origin with a unique identity. Serialization is separate from comparison, and the package provides `SameOrigin`, `SameOriginDomain` and `Key`.
+- `engine/doc.go` `Page.newDocIn` assigns each document's effective origin once, at creation:
+  - inherited (same identity) for `about:blank` and `about:srcdoc`;
+  - fresh opaque for `data:`, for sandboxed documents without `allow-same-origin` (sandbox flags are now inherited by nested frames), for failed loads and for internal pages;
+  - the URL's origin otherwise.
+- The engine passes the origin to webapi through `Window.SetEffectiveOrigin` (`engine/webapi_glue.go`). webapi's checks use it instead of the document URL.
+- `internal/secfetch` (new) is the single policy fetch path. It handles:
+  - request modes, per-hop credentials modes and response tainting;
+  - CORS checks on every hop, and redirect origin tainting;
+  - preflight with a bounded cache;
+  - strict JavaScript MIME checks.
+
+| Finding | Fix | Commit | Covering tests |
+|---|---|---|---|
+| F1: cross-origin `javascript:` navigation | Every page-initiated navigation carries its source document and is routed to its target browsing context (`engine/navsec.go`: `navigateNamed`, `navigateFrom`, `allowedToNavigate`, `jsURLAllowed`; `engine/host.go`, `engine/forms.go`, `engine/frames.go`, `engine/nav.go`). A `javascript:` URL runs only if the source is same-origin-domain with the target's active document; webapi also refuses cross-origin `javascript:` up front (`webapi/frames.go` `Window.navigateFrom`). A frame's own location/link/form/meta-refresh/reload/pushState navigates the frame, not the top-level page. | uncommitted | `TestAuditCrossOriginJavascriptNavigation`; `engine/security_test.go`: `TestJavascriptNavigationEntryPoints` (assign, replace, location setter, top.location.href, link `_top`/`_parent`/named frame, form `_top`, sibling frame location), `TestJavascriptNavigationSameOrigin`, `TestFrameNavigationRouting`, `TestSandboxTopNavigation`, `TestPushStateOrigin` |
+| F2: opaque documents equal as `"null"` | Opaque origins compare by identity, never by serialization: WindowProxy and membrane keys use `Origin.Key`, and so do `postMessage` matching, storage keys and the blob URL store (`webapi/frames.go`, `engine/frames.go`, `engine/host.go`, `webapi/network_blob.go`) | uncommitted | `TestAuditOpaqueDataFrames`; `internal/origin` tests; `TestInheritedAndOpaqueOrigins`, `TestPostMessageOpaqueTargets`, `TestBlobURLOrigin` |
+| F3: sandboxed documents keep URL-origin authority | The effective origin drives the following (`webapi/network_fetch.go`, `network_xhr.go`, `document.go`, `misc.go`, `engine/host.go`):<br>• fetch/XHR/sendBeacon: an opaque origin sends `Origin: null`, gets no same-origin shortcut and no same-origin credentials, and counts as a cross-site null site for SameSite;<br>• `document.cookie`: `SecurityError`, and the site for cookies is cross-site in cross-site frames;<br>• Web Storage: `SecurityError`;<br>• blob URLs. | uncommitted | `TestAuditSandboxFetchOrigin`, `TestAuditSandboxStorageAndCookies`; `internal/secfetch` `TestOpaqueOriginIsCrossOriginWithItsURL`; `TestInheritedAndOpaqueOrigins`, `TestDocumentCookieCrossSiteFrame`, `TestFetchCredentialsAndInheritedOrigin` |
+| F4: mutable `crossorigin` launders canvas pixels | When an image load starts, its `crossorigin` state selects the request mode. CORS loads have their own cache entry and fail when the CORS check fails. Each entry records provenance (`clean`). Canvas taint reads only that record (`engine/images.go`, `engine/resfetch.go`, `ImageProvenancer` in `webapi/canvas_image.go`). Changing the attribute starts a new load, and the old image stays current until the new one completes. This covers `drawImage`, `createPattern`, `createImageBitmap` and canvas-to-canvas. Style sheets get the same treatment for `cssRules` (`SheetProvenancer`). | uncommitted | `TestAuditCanvasCrossOriginAttribute`; `TestCanvasImageProvenance` (redirect taint, CORS pass and fail, use-credentials with `*`, pattern, bitmap, canvas-to-canvas), `TestCanvasCrossOriginAttributeToggle`, `TestStyleSheetProvenance`; `webapi` `TestCanvasImageElement` |
+| F5: module graph bypasses CORS | All module fetches go through `secfetch` in CORS mode with a strict JS MIME check: the initial external module (`engine/scripts.go`), static imports, dynamic `import()` and import-map targets (`webapi/security.go` `loadModuleSource`, `fetchScript`). Classic scripts stay no-cors unless `crossorigin` is set. Errors from cross-origin classic scripts loaded without CORS are muted to `"Script error."`. The preload scanner no longer feeds no-cors preloads to module or crossorigin elements. | uncommitted | `TestAuditModuleCORS`; `TestModuleScriptCORS` (external module, static import with ACAO, dynamic import, import map, MIME), `TestMutedScriptErrors`; `internal/secfetch` `TestScriptMIME` |
+
+Sibling issues fixed in the same change:
+
+- Navigation:
+  - frame navigations (location, links, forms, meta refresh, reload) navigated the top-level page;
+  - `javascript:` links inside a frame ran in the top document;
+  - named frame targets were not supported;
+  - sandboxed frames could navigate the top-level page without `allow-top-navigation`;
+  - sandbox flags were not inherited by nested frames.
+- `history.pushState`:
+  - in a frame, it changed the top-level URL and history;
+  - opaque and `data:` documents could rewrite their URL to any path (now governed by HTML "can have its URL rewritten").
+- Origin keys:
+  - an inherited opaque `about:blank`/srcdoc got a different key from its creator;
+  - `localStorage` was keyed by the URL origin;
+  - `document.domain` returned a host for opaque documents (it remains unsupported: the setter throws).
+- Cookies: `document.cookie` used the document URL as the site for cookies, which leaked SameSite cookies into cross-site frames.
+- Blob URLs: revoke and fetch compared serialized `"null"` across opaque documents.
+- `postMessage` with `"/"` from opaque documents matched other origins.
+- Fetch and redirects:
+  - no-cors fetch silently changed the redirect mode;
+  - redirects had no per-hop CORS check and no origin tainting;
+  - credentials were not decided per hop;
+  - preflights were not cached and used the wrong site;
+  - `sendBeacon` bypassed CORS.
+- `cssRules` origin-cleanliness trusted the `crossorigin` attribute.
+- XFO and CSP `'self'` compared origins as strings.
+- `createImageBitmap(blob)` decoded with the stdlib/x/image decoders. It now uses `imagecodec` with the same limits as `<img>`, covered by `webapi` `TestCreateImageBitmapHostileBlob`.
+
+Still open:
+
+- `window.open` and `allow-popups` are not implemented, and `allow-forms` is not enforced.
+- There are no Workers or BroadcastChannel to give origins to.
+- Module imports always use `same-origin` credentials instead of inheriting the root's `use-credentials`.
+- Module loading is synchronous.
+- Opaque-origin blob URLs cannot be used as `<img>`/`<script>` sources.
+- `file:` documents share one origin.
+- No-cors subresource redirects are still followed inside `netload`; provenance comes from the response URL list.
+- A `javascript:` form action with a target runs in the submitting document after the same-origin check.
