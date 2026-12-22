@@ -12,6 +12,7 @@ package x11
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -32,8 +33,16 @@ const (
 	maxSetupBytes = 8 << 20   // setup reply size cap
 	maxReplyBytes = 128 << 20 // single reply cap (GetImage of a huge window)
 	maxQueuedEvts = 50000     // event queue cap (oldest dropped beyond)
-	replyTimeout  = 20 * time.Second
-	writeTimeout  = 30 * time.Second
+	replyChunk    = 1 << 20   // replies larger than this are buffered as they arrive
+)
+
+// Timeouts (variables so that tests can shorten them).
+var (
+	replyTimeout = 20 * time.Second
+	writeTimeout = 30 * time.Second
+	// closeFlushTimeout bounds how long Window.Close waits for the server
+	// to acknowledge DestroyWindow before dropping the connection.
+	closeFlushTimeout = 2 * time.Second
 )
 
 // keyRepeatMark is stored in the (unused) last byte of a KeyPress event
@@ -708,11 +717,9 @@ func (c *conn) readLoop() {
 				}
 				continue
 			}
-			var data []byte
 			if ck != nil && !ck.discard {
-				data = make([]byte, 32+extra)
-				copy(data, hdr[:])
-				if _, err := io.ReadFull(br, data[32:]); err != nil {
+				data, err := readReply(br, hdr[:], extra)
+				if err != nil {
 					c.shutdown(fmt.Errorf("x11: read: %w", err))
 					return
 				}
@@ -759,6 +766,29 @@ func (c *conn) readLoop() {
 			c.pushEvent(hdr)
 		}
 	}
+}
+
+// readReply reads the extra bytes of a reply after its 32-byte header.
+// The length comes from the server: small replies are allocated at once,
+// larger ones grow with the bytes that actually arrive, so a header alone
+// cannot make the client reserve up to maxReplyBytes.
+func readReply(r io.Reader, hdr []byte, extra uint64) ([]byte, error) {
+	if extra <= replyChunk {
+		data := make([]byte, 32+extra)
+		copy(data, hdr)
+		_, err := io.ReadFull(r, data[32:])
+		return data, err
+	}
+	var buf bytes.Buffer
+	buf.Grow(32 + replyChunk)
+	buf.Write(hdr)
+	if _, err := io.CopyN(&buf, r, int64(extra)); err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 // takeForReply pops the pending cookie matching a reply's sequence.

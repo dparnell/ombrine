@@ -350,11 +350,23 @@ func (j *CookieJar) enforceLimits(reg string, now time.Time) {
 	}
 }
 
+// evictLRU removes the least recently used cookie of a domain bucket.
+// Non-Secure cookies go first (RFC 6265bis section 5.7, eviction
+// priority): otherwise an insecure origin of the domain (or a network
+// attacker speaking plain http for it) could flood the bucket to push out
+// the site's Secure cookies and then plant its own cookie of that name.
 func (j *CookieJar) evictLRU(bucket map[string]*Cookie) {
 	var oldest *Cookie
 	for _, c := range bucket {
-		if oldest == nil || c.LastAccess.Before(oldest.LastAccess) ||
-			(c.LastAccess.Equal(oldest.LastAccess) && c.seq < oldest.seq) {
+		switch {
+		case oldest == nil:
+			oldest = c
+		case c.Secure != oldest.Secure:
+			if !c.Secure {
+				oldest = c
+			}
+		case c.LastAccess.Before(oldest.LastAccess) ||
+			(c.LastAccess.Equal(oldest.LastAccess) && c.seq < oldest.seq):
 			oldest = c
 		}
 	}

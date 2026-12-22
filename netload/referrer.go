@@ -44,6 +44,9 @@ func ReferrerFor(policy string, referrer, target *url.URL) string {
 	if referrer == nil || target == nil {
 		return ""
 	}
+	// Accept raw attribute/header values (any case, surrounding space,
+	// comma-separated lists); unknown values mean the default policy.
+	policy = ParseReferrerPolicy(policy)
 	switch strings.ToLower(referrer.Scheme) {
 	case "http", "https":
 	default:

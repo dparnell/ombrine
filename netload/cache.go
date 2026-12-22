@@ -33,7 +33,8 @@ type Cache struct {
 }
 
 type cacheEntry struct {
-	key      string
+	key      string // partition + "\n" + url
+	url      string // cacheKey of the resource URL (for Invalidate)
 	status   int
 	header   http.Header
 	body     []byte
@@ -60,6 +61,10 @@ func (c *Cache) clock() time.Time {
 }
 
 func cacheKey(u *url.URL) string { return StripFragment(u).String() }
+
+// partitionedKey is the entries key for a URL within a cache partition
+// (see cachePartition). Serialized URLs never contain a newline.
+func partitionedKey(partition string, u *url.URL) string { return partition + "\n" + cacheKey(u) }
 
 // cacheControl parses a Cache-Control header into directive → value.
 func cacheControl(h http.Header) map[string]string {
@@ -198,11 +203,17 @@ func varyFields(h http.Header) ([]string, bool) {
 	return out, true
 }
 
-// lookup returns a copy of a stored entry matching the request.
+// lookup returns a copy of a stored entry matching the request (in the
+// default partition).
 func (c *Cache) lookup(u *url.URL, reqHeader http.Header) *cacheEntry {
+	return c.lookupIn("", u, reqHeader)
+}
+
+// lookupIn is lookup within a cache partition.
+func (c *Cache) lookupIn(partition string, u *url.URL, reqHeader http.Header) *cacheEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	e := c.entries[cacheKey(u)]
+	e := c.entries[partitionedKey(partition, u)]
 	if e == nil || !e.varyMatches(reqHeader) {
 		return nil
 	}
@@ -241,8 +252,13 @@ func storable(method string, status int, reqHeader, respHeader http.Header, size
 	return noCache || respHeader.Get("ETag") != "" || respHeader.Get("Last-Modified") != ""
 }
 
-// store saves a response.
+// store saves a response (in the default partition).
 func (c *Cache) store(u *url.URL, reqHeader http.Header, status int, respHeader http.Header, body []byte, reqTime, respTime time.Time) {
+	c.storeIn("", u, reqHeader, status, respHeader, body, reqTime, respTime)
+}
+
+// storeIn saves a response within a cache partition.
+func (c *Cache) storeIn(partition string, u *url.URL, reqHeader http.Header, status int, respHeader http.Header, body []byte, reqTime, respTime time.Time) {
 	maxEntry := c.MaxEntryBytes
 	if maxEntry <= 0 {
 		maxEntry = DefaultCacheEntryBytes
@@ -255,7 +271,7 @@ func (c *Cache) store(u *url.URL, reqHeader http.Header, status int, respHeader 
 	for _, f := range fields {
 		vary[f] = strings.Join(reqHeader.Values(f), ",")
 	}
-	e := &cacheEntry{key: cacheKey(u), status: status, header: respHeader.Clone(), body: append([]byte(nil), body...),
+	e := &cacheEntry{key: partitionedKey(partition, u), url: cacheKey(u), status: status, header: respHeader.Clone(), body: append([]byte(nil), body...),
 		reqTime: reqTime, respTime: respTime, vary: vary}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -295,20 +311,23 @@ func (c *Cache) removeLocked(key string) {
 	}
 }
 
-// Invalidate removes the entry for u.
+// Invalidate removes the entries for u (in every partition).
 func (c *Cache) Invalidate(u *url.URL) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.entries != nil {
-		c.removeLocked(cacheKey(u))
+	target := cacheKey(u)
+	for key, e := range c.entries {
+		if e.url == target {
+			c.removeLocked(key)
+		}
 	}
 }
 
 // freshen updates a stored entry after a 304 Not Modified.
-func (c *Cache) freshen(u *url.URL, h304 http.Header, reqTime, respTime time.Time) *cacheEntry {
+func (c *Cache) freshen(partition string, u *url.URL, h304 http.Header, reqTime, respTime time.Time) *cacheEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	e := c.entries[cacheKey(u)]
+	e := c.entries[partitionedKey(partition, u)]
 	if e == nil {
 		return nil
 	}

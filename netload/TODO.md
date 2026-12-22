@@ -22,6 +22,16 @@
   SetDocumentCookie implement document.cookie semantics for webapi.
 - Sniffing bounded: MIME sniffing reads 1445 bytes, meta prescan 1024
   bytes, UTF-8 autodetection 64 KiB.
+- HTTP cache is partitioned by (top-level site, frame site), so a
+  credentialed first-party response is never served to a cross-site
+  context. `Cache.Invalidate(u)` clears every partition.
+- SameSite: a request is same-site only if the target, the initiating
+  document and the top-level document are all same-site (a cross-site or
+  data: frame inside a page is a cross-site context). Callers must pass the
+  *document* URL as `Request.Initiator` (the creator's URL for
+  about:blank/srcdoc documents, or leave it about:).
+- Forbidden methods (CONNECT/TRACE/TRACK) are refused; a Referrer-Policy
+  response header on a redirect applies to the following hops.
 
 ## Known gaps
 - No brotli or zstd decoding (not advertised in Accept-Encoding; a server

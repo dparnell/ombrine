@@ -67,7 +67,10 @@ func trimHTTPWhitespace(s string) string {
 // false on failure.
 func ParseMIMEType(s string) (m MIMEType, ok bool) {
 	if len(s) > maxMIMELen {
-		return m, false
+		// Parse the bounded prefix rather than failing: the essence comes
+		// first, and treating an over-long value as "no type" would make
+		// the body eligible for content sniffing (e.g. as text/html).
+		s = s[:maxMIMELen]
 	}
 	s = trimHTTPWhitespace(s)
 	slash := strings.IndexByte(s, '/')
@@ -271,7 +274,7 @@ func ExtractMIMEType(values []string) (MIMEType, bool) {
 	}
 	for _, v := range values {
 		if len(v) > maxMIMELen {
-			continue
+			v = v[:maxMIMELen] // see ParseMIMEType
 		}
 		for _, part := range splitHeaderValues(v) {
 			t, ok := ParseMIMEType(part)

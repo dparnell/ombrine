@@ -361,6 +361,12 @@ func (l *Loader) Fetch(ctx context.Context, req Request) (*Response, error) {
 		return nil, ErrBadMethod
 	}
 	req.Method = normalizeMethod(req.Method)
+	switch strings.ToUpper(req.Method) {
+	case "CONNECT", "TRACE", "TRACK":
+		// Fetch "forbidden methods": CONNECT would turn the response into
+		// a raw tunnel, TRACE/TRACK reflect credentials.
+		return nil, ErrBadMethod
+	}
 	timeout := l.Timeout
 	if timeout <= 0 {
 		timeout = DefaultTimeout

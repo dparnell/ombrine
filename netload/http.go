@@ -67,14 +67,92 @@ type hop struct {
 	fromCache  bool
 }
 
+// nullSite is a "site for cookies" that is cross-site with every URL
+// (an opaque origin).
+var nullSite = &url.URL{Scheme: "data"}
+
+// siteURL returns the URL whose site u belongs to (the inner URL for
+// blob: URLs, which have their creator's origin).
+func siteURL(u *url.URL) *url.URL {
+	if u != nil && strings.EqualFold(u.Scheme, "blob") && u.Opaque != "" {
+		if inner, err := url.Parse(u.Opaque); err == nil {
+			return inner
+		}
+	}
+	return u
+}
+
+// initiatorInTopLevelSite reports whether the initiating document of a
+// subresource/frame request belongs to the site of the top-level
+// document. about: documents (about:blank, about:srcdoc) inherit their
+// origin from their creator, so the engine-supplied TopLevel is trusted
+// for them.
+func initiatorInTopLevelSite(req *Request) bool {
+	ini := siteURL(req.Initiator)
+	if ini == nil || req.TopLevel == nil || strings.EqualFold(ini.Scheme, "about") {
+		return true
+	}
+	return SameSite(ini, siteURL(req.TopLevel))
+}
+
 func (l *Loader) cookieContext(req *Request, target *url.URL, method string) CookieContext {
-	// SameSite is decided against the initiating document's site; for
-	// subresources the top-level site (when known) is authoritative.
-	site := req.Initiator
+	// SameSite is decided against the initiating document's site. For
+	// subresources and frames the "site for cookies" is the top-level
+	// site, but only when the initiating document itself belongs to that
+	// site: a cross-site frame embedded in a page (or a document with an
+	// opaque origin) is a cross-site context for every request it makes,
+	// including requests back to the top-level site (RFC 6265bis
+	// section 5.2.1).
+	site := siteURL(req.Initiator)
 	if req.Dest != DestDocument && req.TopLevel != nil {
-		site = req.TopLevel
+		site = siteURL(req.TopLevel)
+		if !initiatorInTopLevelSite(req) {
+			site = nullSite
+		}
 	}
 	return CookieContext{SiteForCookies: site, TopLevelNav: req.Dest == DestDocument, Method: method}
+}
+
+// partitionSite serializes the schemeful site of u for cache partitioning.
+func partitionSite(u *url.URL) string {
+	u = siteURL(u)
+	switch s := strings.ToLower(u.Scheme); s {
+	case "http", "ws":
+		return "http://" + registrableDomain(canonicalHost(u))
+	case "https", "wss":
+		return "https://" + registrableDomain(canonicalHost(u))
+	default:
+		return s + ":" // file:, data:, about: ...: opaque
+	}
+}
+
+// cachePartition returns the HTTP cache partition of a request to target:
+// the top-level site plus the site of the document the response is for.
+// Without it, a response fetched with the user's cookies in a first-party
+// context would be served from the cache to cross-site contexts whose own
+// request would not have carried those cookies (SameSite), and cache hits
+// would reveal the user's history across sites.
+func cachePartition(req *Request, target *url.URL) string {
+	self := partitionSite(target)
+	if req.Dest == DestDocument {
+		return self + " " + self
+	}
+	top := req.TopLevel
+	if top == nil {
+		top = req.Initiator
+	}
+	if top == nil {
+		return self + " " + self // browser-initiated load
+	}
+	frame := req.Initiator
+	if frame == nil || strings.EqualFold(frame.Scheme, "about") {
+		frame = top
+	}
+	frameSite := partitionSite(frame)
+	if req.Dest == DestIframe {
+		frameSite = self // the response becomes a document of the target's site
+	}
+	return partitionSite(top) + " " + frameSite
 }
 
 func (l *Loader) credentialsAllowed(req *Request, target *url.URL) bool {
@@ -133,6 +211,11 @@ func (l *Loader) fetchHTTP(ctx context.Context, req *Request, limit int64) (*Res
 			}
 			if next.User != nil && !req.Dest.isNavigation() {
 				return nil, ErrCredentialsInURL
+			}
+			// A Referrer-Policy delivered with the redirect governs the
+			// following hops.
+			if p := ParseReferrerPolicy(strings.Join(h.header.Values("Referrer-Policy"), ",")); p != "" {
+				req.ReferrerPolicy = p
 			}
 			if next.Fragment != "" || next.RawFragment != "" {
 				fragment, rawFragment = next.Fragment, next.RawFragment
@@ -227,8 +310,9 @@ func (l *Loader) httpHop(ctx context.Context, req *Request, u *url.URL, method s
 		}
 	}
 	var cached *cacheEntry
+	partition := cachePartition(req, u)
 	if cache != nil && method == "GET" && mode != CacheNoStore && mode != CacheReload {
-		cached = cache.lookup(u, hreq.Header)
+		cached = cache.lookupIn(partition, u, hreq.Header)
 	}
 	now := time.Now
 	if cache != nil {
@@ -275,7 +359,7 @@ func (l *Loader) httpHop(ctx context.Context, req *Request, u *url.URL, method s
 	}
 
 	if hresp.StatusCode == http.StatusNotModified && cached != nil {
-		if e := cache.freshen(u, hresp.Header, reqTime, respTime); e != nil {
+		if e := cache.freshen(partition, u, hresp.Header, reqTime, respTime); e != nil {
 			return e.toHop(), nil
 		}
 		return cached.toHop(), nil
@@ -308,7 +392,7 @@ func (l *Loader) httpHop(ctx context.Context, req *Request, u *url.URL, method s
 	if cache != nil {
 		switch {
 		case method == "GET" && mode != CacheNoStore:
-			cache.store(u, hreq.Header, h.status, h.header, h.body, reqTime, respTime)
+			cache.storeIn(partition, u, hreq.Header, h.status, h.header, h.body, reqTime, respTime)
 		case method != "GET" && method != "HEAD" && h.status < 400:
 			cache.Invalidate(u)
 		}

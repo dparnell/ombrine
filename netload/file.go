@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 )
 
 var (
@@ -63,7 +64,9 @@ func (l *Loader) fetchFile(req *Request, limit int64) (*Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.Open(p)
+	// O_NONBLOCK: opening a FIFO without a writer (or some devices) would
+	// otherwise block forever; non-regular files are rejected below.
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("netload: %w", err)
 	}

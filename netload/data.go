@@ -139,6 +139,10 @@ func decodeDataURL(u *url.URL, maxSize int64) (*DataURL, error) {
 	if maxSize <= 0 {
 		maxSize = DefaultMaxBodySize
 	}
+	// Check before serializing: the URL may not have come through Resolve.
+	if len(u.Opaque) > maxDataURLLen || len(u.Path) > maxDataURLLen || len(u.RawQuery) > maxDataURLLen {
+		return nil, ErrTooLarge
+	}
 	input := dataURLBody(u)
 	if int64(len(input)) > maxDataURLLen {
 		return nil, ErrTooLarge

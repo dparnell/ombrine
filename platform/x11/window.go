@@ -7,6 +7,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
 	"browser/platform/internal/ptypes"
@@ -296,8 +297,22 @@ func (w *Window) Close() error {
 	w.mu.Unlock()
 	close(w.closing)
 	if !w.c.isClosed() {
-		w.c.sendVoid(newReq(opDestroyWindow, 0, 4).u32(w.id))
-		w.c.sync()
+		// Best effort and bounded: with a stalled server (or another
+		// goroutine stuck in a write) this would otherwise hold Close up
+		// for the full write and reply timeouts. Closing the connection
+		// below releases the goroutine in every case.
+		flushed := make(chan struct{})
+		go func() {
+			defer close(flushed)
+			w.c.sendVoid(newReq(opDestroyWindow, 0, 4).u32(w.id))
+			w.c.sync()
+		}()
+		t := time.NewTimer(closeFlushTimeout)
+		select {
+		case <-flushed:
+		case <-t.C:
+		}
+		t.Stop()
 	}
 	w.c.close()
 	<-w.done
@@ -318,7 +333,9 @@ func (w *Window) Present(img *image.RGBA, dirty image.Rectangle) error {
 	w.presentMu.Lock()
 	defer w.presentMu.Unlock()
 	c := w.c
-	maxData := c.maxRequestBytes() - 28 // PutImage header (+4 for big request)
+	// PutImage header (+4 for big request), and up to 3 bytes of request
+	// padding when rows are not multiples of 4 bytes (scanline pad 8/16).
+	maxData := c.maxRequestBytes() - 28 - 4
 	if maxData > 16<<20 {
 		maxData = 16 << 20 // keep individual writes reasonable
 	}
@@ -342,6 +359,10 @@ func (w *Window) Present(img *image.RGBA, dirty image.Rectangle) error {
 			y1 := min(y0+rows, r.Max.Y)
 			tile := image.Rect(x0, y0, x1, y1)
 			w.buf = w.pf.encode(w.buf, img, tile)
+			// Requests are multiples of 4 bytes whatever the scanline pad.
+			for len(w.buf)%4 != 0 {
+				w.buf = append(w.buf, 0)
+			}
 			hdr := newReq(opPutImage, 2 /* ZPixmap */, 20).
 				u32(w.id).u32(w.gc).u16(uint16(tile.Dx())).u16(uint16(tile.Dy())).
 				i16(int16(x0)).i16(int16(y0)).u8(0).u8(w.depth).zero(2)

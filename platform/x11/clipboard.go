@@ -111,12 +111,19 @@ drain:
 		}
 	}
 	prop := le.Uint32(ev[20:])
-	if prop == atomNone {
+	if prop != w.atoms.clipProp {
+		// None (refused), or a property we did not ask for: the event is
+		// written by the selection owner (another client), which must not
+		// be able to make us read and delete arbitrary properties of our
+		// window.
 		return "", ErrClipboardEmpty
 	}
 	typ, format, value, _, err := c.getProperty(w.id, prop, true, 0, 0, maxClipboardBytes/4)
 	if err != nil {
 		return "", err
+	}
+	if len(value) > maxClipboardBytes {
+		value = value[:maxClipboardBytes] // more than we asked for
 	}
 	if typ == w.atoms.incr {
 		return "", errors.New("x11: INCR clipboard transfers are not supported")

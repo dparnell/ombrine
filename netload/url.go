@@ -250,6 +250,14 @@ func normalizeURL(u *url.URL) error {
 	} else if strings.EqualFold(host, "localhost") {
 		host = ""
 	}
+	// Forbidden host code points that the checks above do not cover: C0
+	// controls, space and DEL (e.g. smuggled in as "%250d" or in an IPv6
+	// zone). Such a host must never become an origin or cookie host.
+	for i := 0; i < len(host); i++ {
+		if host[i] <= 0x20 || host[i] == 0x7f {
+			return ErrInvalidURL
+		}
+	}
 	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
 		host = "[" + host + "]"
 	}

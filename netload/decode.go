@@ -15,6 +15,7 @@ const (
 	maxContentEncodings = 2        // nested Content-Encoding layers
 	bombRatio           = 100      // max output/input ratio ...
 	bombMinBytes        = 10 << 20 // ... once output exceeds this
+	maxPrealloc         = 1 << 20  // buffer reserved up front from a declared length
 )
 
 var (
@@ -27,8 +28,12 @@ var (
 // readLimited reads r fully, failing with ErrTooLarge beyond limit bytes.
 func readLimited(r io.Reader, limit int64, sizeHint int64) ([]byte, error) {
 	var buf bytes.Buffer
-	if sizeHint > 0 && sizeHint <= limit && sizeHint < 64<<20 {
-		buf.Grow(int(sizeHint))
+	// sizeHint comes from a Content-Length header, i.e. from the peer: use
+	// it only for a modest initial reservation, so that a header alone
+	// cannot make us allocate up to the full limit per request. The
+	// buffer grows with the bytes that actually arrive.
+	if sizeHint > 0 && sizeHint <= limit {
+		buf.Grow(int(min(sizeHint, maxPrealloc)))
 	}
 	n, err := buf.ReadFrom(io.LimitReader(r, limit+1))
 	if err != nil {
