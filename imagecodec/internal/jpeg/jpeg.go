@@ -35,6 +35,18 @@ const (
 	// many cheap scans. Real files need about 2 passes (libjpeg's default
 	// progressive script) and at most a handful.
 	visitFactor = 16
+	// seqVisitFactor is the budget for sequential (non-progressive) files,
+	// in which every component is coded by exactly one scan: a single pass
+	// is all a legitimate file needs, and a sequential block is the most
+	// expensive kind (up to 63 Huffman symbols plus an IDCT), so repeated
+	// scans over the same components are not given 16 passes.
+	seqVisitFactor = 2
+	// minBlockVisits is the least a block decode is charged: entering a
+	// block costs about as much as visiting this many coefficients, however
+	// narrow the scan's spectral band is. Without it, DC scans and
+	// one-coefficient AC scans made of EOB runs were charged 1/64 of a block
+	// and ~1000 of them (maxScans) could each walk the whole image.
+	minBlockVisits = 8
 )
 
 type colorSpace int
@@ -392,7 +404,11 @@ func (d *decoder) allocate() error {
 			}
 		}
 	}
-	d.visitBudget = visitFactor*total + 1<<20
+	factor := int64(visitFactor)
+	if !d.progressive {
+		factor = seqVisitFactor
+	}
+	d.visitBudget = factor*total + 1<<20
 	d.allocated = true
 	return nil
 }
@@ -509,34 +525,57 @@ func (d *decoder) scan(seg []byte, pos int) (int, error) {
 		mcusX, mcusY = d.mcux, d.mcuy
 	}
 	expectRST := 0
-	mcu := 0
-	for my := 0; my < mcusY; my++ {
-		for mx := 0; mx < mcusX; mx++ {
-			if d.ri > 0 && mcu > 0 && mcu%d.ri == 0 {
-				if err := d.restart(&expectRST, comps); err != nil {
-					return br.resumePos(), err
-				}
+	total := mcusX * mcusY
+	for mcu := 0; mcu < total; mcu++ {
+		if d.ri > 0 && mcu > 0 && mcu%d.ri == 0 {
+			st, err := d.restart(&expectRST, comps)
+			if err != nil {
+				return br.resumePos(), err
 			}
-			mcu++
-			if ns == 1 {
-				if err := d.block(comps[0], mx, my, ss, se, ah, al); err != nil {
-					return br.resumePos(), err
-				}
-			} else {
-				for _, c := range comps {
-					for by := 0; by < c.v; by++ {
-						for bx := 0; bx < c.h; bx++ {
-							if err := d.block(c, mx*c.h+bx, my*c.v+by, ss, se, ah, al); err != nil {
-								return br.resumePos(), err
-							}
+			if st == rstEndOfScan {
+				break
+			}
+			if st == rstNoData {
+				// The restart marker for this interval is missing: leave
+				// its MCUs untouched (as libjpeg does) and resynchronize at
+				// the next interval.
+				mcu += d.ri - 1
+				continue
+			}
+		}
+		mx, my := mcu%mcusX, mcu/mcusX
+		if ns == 1 {
+			if err := d.block(comps[0], mx, my, ss, se, ah, al); err != nil {
+				return br.resumePos(), err
+			}
+		} else {
+			for _, c := range comps {
+				for by := 0; by < c.v; by++ {
+					for bx := 0; bx < c.h; bx++ {
+						if err := d.block(c, mx*c.h+bx, my*c.v+by, ss, se, ah, al); err != nil {
+							return br.resumePos(), err
 						}
 					}
 				}
 			}
-			if br.eof && br.overrun {
-				return br.resumePos(), d.errTrunc("entropy-coded data ends early")
-			}
 		}
+		if !br.overrun {
+			continue
+		}
+		if br.eof {
+			return br.resumePos(), d.errTrunc("entropy-coded data ends early")
+		}
+		// The entropy-coded data ended at a marker before the scan was
+		// complete, and this MCU was (partly) decoded from zero padding.
+		// Nothing but padding can follow until a restart marker is
+		// consumed, so do not "decode" the remaining MCUs from it: that
+		// would let a few bytes of input (an SOS header directly followed
+		// by another marker) buy a walk over the whole image. Like libjpeg
+		// (insufficient_data), leave them untouched.
+		if d.ri == 0 {
+			break
+		}
+		mcu += d.ri - 1 - mcu%d.ri // resume at the next restart boundary
 	}
 	return br.resumePos(), nil
 }
@@ -549,18 +588,26 @@ func (br *bitReader) resumePos() int {
 	return br.pos
 }
 
+// Outcome of a restart interval boundary.
+const (
+	rstOK        = iota // restart marker consumed; entropy-coded data follows
+	rstNoData           // a later restart marker is pending: this interval has no data
+	rstEndOfScan        // a non-restart marker is pending: the scan has no more data
+)
+
 // restart handles a restart interval boundary with libjpeg's resync
 // strategy.
-func (d *decoder) restart(expect *int, comps []*component) error {
+func (d *decoder) restart(expect *int, comps []*component) (int, error) {
 	br := &d.br
 	br.acc, br.n, br.pad, br.overrun = 0, 0, 0, false
 	pos := br.pos
+	state := rstOK
 	for {
 		m, at, ok := nextMarker(br.data, pos)
 		if !ok {
 			br.eof = true
 			br.pos = len(br.data)
-			return d.errTrunc("missing restart marker")
+			return rstOK, d.errTrunc("missing restart marker")
 		}
 		action := 1
 		switch {
@@ -581,8 +628,17 @@ func (d *decoder) restart(expect *int, comps []*component) error {
 			br.pos = at + 2
 			br.marker = false
 		} else {
+			// Leave the marker unread. Until it is consumed the bit reader
+			// can only supply padding, so the caller skips the MCUs
+			// instead of decoding them: one interval for a restart marker
+			// that is ahead of the expected one, the rest of the scan for
+			// any other marker (no restart marker can precede it).
 			br.pos = at
 			br.marker = true
+			state = rstNoData
+			if m < 0xD0 || m > 0xD7 {
+				state = rstEndOfScan
+			}
 		}
 		br.eof = false
 		break
@@ -592,7 +648,7 @@ func (d *decoder) restart(expect *int, comps []*component) error {
 		c.dcPred = 0
 	}
 	d.eobrun = 0
-	return nil
+	return state, nil
 }
 
 // block decodes one 8x8 block of component c at block coordinates (bx,
@@ -602,7 +658,11 @@ func (d *decoder) block(c *component, bx, by, ss, se int, ah, al uint) error {
 		// Outside the plane: cannot happen with consistent geometry.
 		return common.Errorf(common.ErrFormat, "jpeg: block out of range")
 	}
-	d.visits += int64(se - ss + 1)
+	if n := se - ss + 1; n > minBlockVisits {
+		d.visits += int64(n)
+	} else {
+		d.visits += minBlockVisits
+	}
 	if d.visits > d.visitBudget {
 		return common.Errorf(common.ErrLimit, "jpeg: decode work budget exceeded")
 	}

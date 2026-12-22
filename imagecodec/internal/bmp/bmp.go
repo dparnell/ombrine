@@ -484,7 +484,9 @@ func (d *dib) decodeRLE(data []byte) (image.Image, error) {
 				}
 				pad = 0
 				for i := 0; i < cnt; i++ {
-					idx := src[p+i]
+					// For RLE4 i counts pixels, two per byte: only
+					// src[p+i/2] is in range (cnt = 2*nbytes).
+					var idx byte
 					if rle4 {
 						idx = src[p+i/2]
 						if i&1 == 0 {
@@ -492,6 +494,8 @@ func (d *dib) decodeRLE(data []byte) (image.Image, error) {
 						} else {
 							idx &= 0x0f
 						}
+					} else {
+						idx = src[p+i]
 					}
 					put(x, row, idx)
 					x++

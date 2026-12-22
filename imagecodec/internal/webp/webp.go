@@ -525,9 +525,14 @@ func decodeAnimation(c *container, in info, o common.Options, firstOnly bool) (*
 			}
 			return false
 		}
-		if err := budget.Take(in.width, in.height); err != nil {
-			stop = err
-			return false
+		// The frame budget (MaxFrames, MaxTotalFramePixels) applies to
+		// DecodeAll. Decoding only the first frame is bounded by the canvas
+		// check alone, as for the other animated formats.
+		if !firstOnly {
+			if err := budget.Take(in.width, in.height); err != nil {
+				stop = err
+				return false
+			}
 		}
 		m, ferr := decodeImage(fp, o)
 		if m == nil {

@@ -335,6 +335,45 @@ func ToRGBA(m image.Image) *image.RGBA {
 			}
 		}
 		return dst
+	case *image.Gray16:
+		// The 16-bit types (PNG) take the high byte of each sample, exactly
+		// like the generic path below but without an interface call and a
+		// color allocation per pixel.
+		for y := 0; y < b.Dy(); y++ {
+			si := s.PixOffset(b.Min.X, b.Min.Y+y)
+			row := s.Pix[si : si+2*b.Dx()]
+			d := dst.Pix[y*dst.Stride : y*dst.Stride+4*b.Dx()]
+			for x := 0; x < b.Dx(); x++ {
+				v := row[2*x]
+				d[4*x], d[4*x+1], d[4*x+2], d[4*x+3] = v, v, v, 255
+			}
+		}
+		return dst
+	case *image.RGBA64:
+		for y := 0; y < b.Dy(); y++ {
+			si := s.PixOffset(b.Min.X, b.Min.Y+y)
+			row := s.Pix[si : si+8*b.Dx()]
+			d := dst.Pix[y*dst.Stride : y*dst.Stride+4*b.Dx()]
+			for x := 0; x < b.Dx(); x++ {
+				d[4*x], d[4*x+1], d[4*x+2], d[4*x+3] = row[8*x], row[8*x+2], row[8*x+4], row[8*x+6]
+			}
+		}
+		return dst
+	case *image.NRGBA64:
+		for y := 0; y < b.Dy(); y++ {
+			si := s.PixOffset(b.Min.X, b.Min.Y+y)
+			row := s.Pix[si : si+8*b.Dx()]
+			d := dst.Pix[y*dst.Stride : y*dst.Stride+4*b.Dx()]
+			for x := 0; x < b.Dx(); x++ {
+				p := row[8*x : 8*x+8 : 8*x+8]
+				a := uint32(p[6])<<8 | uint32(p[7])
+				d[4*x] = uint8((uint32(p[0])<<8 | uint32(p[1])) * a / 0xffff >> 8)
+				d[4*x+1] = uint8((uint32(p[2])<<8 | uint32(p[3])) * a / 0xffff >> 8)
+				d[4*x+2] = uint8((uint32(p[4])<<8 | uint32(p[5])) * a / 0xffff >> 8)
+				d[4*x+3] = p[6]
+			}
+		}
+		return dst
 	}
 	for y := 0; y < b.Dy(); y++ {
 		for x := 0; x < b.Dx(); x++ {

@@ -38,8 +38,13 @@ x/image/webp, x/image/bmp). Stdlib encoders/decoders appear only in
 
 - Sequential JPEGs with one component per scan (non-interleaved color) are
   covered only through shared code paths; no dedicated vector.
-- Decoding work is capped at 16 full-image passes (pathological progressive
-  files with many tiny scans stop with ErrLimit and a partial image).
+- Decoding work is capped at 16 full-image passes for progressive files and
+  2 for sequential ones (each block is charged at least 8 coefficient
+  visits); files that exceed it stop with ErrLimit and a partial image.
+- A scan whose entropy-coded data ends at a marker before all MCUs are
+  decoded is ended there (with restart intervals: skipped up to the next
+  restart marker actually present), as libjpeg does; the missing blocks stay
+  untouched (gray for sequential files). No error is reported for this.
 
 ## GIF
 - Frames without any color table are a format error (some browsers paint
@@ -71,8 +76,19 @@ x/image/webp, x/image/bmp). Stdlib encoders/decoders appear only in
   directory's 8-bit size fields can lie; we fall back to other entries if
   decoding the preferred one fails.
 - CUR hotspots are not exposed.
+- Fallback attempts stop once the entries tried so far add up to
+  `Limits.MaxPixels` decoded pixels (entries may alias one payload).
 
 ## General
+- `Limits.MaxTotalFramePixels` is enforced by `DecodeAll` for still images
+  too (a one-frame result larger than the limit is ErrLimit); `Decode` of
+  an animated file is not subject to it.
+- Security review notes (review_test.go files): the default limits allow a
+  sub-kilobyte file to allocate a full 64M-pixel canvas (up to ~1 GiB
+  transiently for 16-bit PNG, progressive JPEG or VP8L); callers decoding
+  many images concurrently may want lower limits. Inflate of streams made
+  of empty dynamic blocks runs at ~2.5 MB/s of input (linear; see
+  BenchmarkEmptyDynamicBlocks).
 - `DecodeConfig` reads incrementally (4 KiB doubling) and re-parses each
   time; total work is O(n) but a format that needs data far into the file
   (JPEG after a large APP segment, ICO entry at the end) reads that far.

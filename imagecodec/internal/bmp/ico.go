@@ -138,8 +138,14 @@ func DecodeICO(data []byte, o common.Options) (image.Image, error) {
 	var partial image.Image
 	var partialErr error
 	var last error
+	// Entries may alias the same payload, and every failed attempt can
+	// allocate and fill a whole canvas before reporting an error (e.g. a
+	// truncated bitmap). Bound the pixels spent on fallbacks by MaxPixels
+	// in total, so that a directory of N entries is not an N-fold
+	// multiplier on the per-image limit.
+	spent := int64(0)
 	for i, e := range es {
-		if i >= maxICOAttempts {
+		if i >= maxICOAttempts || spent >= o.Limits.MaxPixels {
 			break
 		}
 		var m image.Image
@@ -159,8 +165,12 @@ func DecodeICO(data []byte, o common.Options) (image.Image, error) {
 		if err == nil {
 			return m, nil
 		}
-		if m != nil && partial == nil {
-			partial, partialErr = m, err
+		if m != nil {
+			b := m.Bounds()
+			spent += int64(b.Dx()) * int64(b.Dy())
+			if partial == nil {
+				partial, partialErr = m, err
+			}
 		}
 		last = err
 	}

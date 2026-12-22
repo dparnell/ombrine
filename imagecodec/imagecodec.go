@@ -296,6 +296,15 @@ func DecodeAllBytes(data []byte, o Options) (a *Animation, format string, err er
 		return nil, "", unknownFormat(data)
 	}
 	a, err = codecs[format].all(data, o)
+	if a != nil {
+		// The animated decoders charge every composed frame against
+		// MaxTotalFramePixels as they go; still images are wrapped into a
+		// single frame without consulting it. Enforce it for every result
+		// so that the limit means the same for all formats.
+		if px := int64(len(a.Frames)) * int64(a.Width) * int64(a.Height); px > o.Limits.MaxTotalFramePixels {
+			return nil, format, common.Errorf(ErrLimit, "total frame pixels exceed %d", o.Limits.MaxTotalFramePixels)
+		}
+	}
 	return a, format, err
 }
 
