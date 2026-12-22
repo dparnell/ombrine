@@ -1,0 +1,25 @@
+<!doctype html>
+<html><head><style>
+body { font-family: sans-serif; margin: 20px; font-size: 12px; }
+.g { display: grid; grid-template-columns: repeat(4, 150px); gap: 14px; }
+.g div { height: 90px; border-radius: 4px; color: white; padding: 4px; text-shadow: 0 1px 2px black; }
+</style></head><body>
+<div class="g">
+<div style="background: linear-gradient(red, blue)">to bottom</div>
+<div style="background: linear-gradient(to right, #ff7e5f, #feb47b)">to right</div>
+<div style="background: linear-gradient(45deg, red, yellow, green)">45deg 3 stops</div>
+<div style="background: linear-gradient(to bottom right, #00c6ff, #0072ff)">to corner</div>
+<div style="background: linear-gradient(red 0 30%, blue 30% 60%, green 60%)">hard stops</div>
+<div style="background: repeating-linear-gradient(45deg, #606dbc 0 10px, #465298 10px 20px)">repeating</div>
+<div style="background: radial-gradient(circle, yellow, red)">radial circle</div>
+<div style="background: radial-gradient(ellipse at top left, #fff, #333)">radial ellipse at</div>
+<div style="background: radial-gradient(closest-side, #3f87a6, #ebf8e1, #f69d3c)">closest-side</div>
+<div style="background: conic-gradient(red, yellow, lime, aqua, blue, magenta, red)">conic</div>
+<div style="background: conic-gradient(from 90deg at 30% 40%, #f06, #48f, #f06)">conic from/at</div>
+<div style="background: linear-gradient(rgba(255,255,255,.5), transparent), url(missing.png), #8e44ad">layers</div>
+<div style="background: linear-gradient(90deg, red, 20%, blue)">hint</div>
+<div style="background: #eee linear-gradient(45deg, #ccc 25%, transparent 25%, transparent 75%, #ccc 75%) 0 0 / 20px 20px; color: #333; text-shadow:none">tiled 20px</div>
+<div style="background: radial-gradient(circle at center, red 0 10px, transparent 11px) 0 0 / 30px 30px, #222">dots</div>
+<div style="background: linear-gradient(to right, transparent, black), linear-gradient(to bottom, red, yellow)">stacked</div>
+</div>
+</body></html>

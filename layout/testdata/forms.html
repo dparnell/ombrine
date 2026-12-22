@@ -1,0 +1,24 @@
+<!doctype html>
+<html><head><style>
+body { font-family: sans-serif; margin: 20px; font-size: 14px; }
+label { display: block; margin: 8px 0; }
+img.broken { width: 120px; height: 60px; }
+</style></head><body>
+<form>
+<label>Name: <input type="text" value="Alice"></label>
+<label>Password: <input type="password" value="secret"></label>
+<label>Placeholder: <input type="text" placeholder="Type here"></label>
+<label><input type="checkbox" checked> Checked box <input type="checkbox"> unchecked</label>
+<label><input type="radio" name="r" checked> Radio A <input type="radio" name="r"> Radio B</label>
+<label>Range: <input type="range" value="30"></label>
+<label>Select: <select><option>First option</option><option selected>Second option</option></select></label>
+<label>Textarea:<br><textarea rows="3" cols="30">Some text inside
+a textarea</textarea></label>
+<input type="submit"> <input type="button" value="Click me"> <button>Button <b>element</b></button>
+<label>Color: <input type="color" value="#ff6600"> Progress: <progress value="0.6"></progress> Meter: <meter value="0.3"></meter></label>
+</form>
+<p>Broken image with alt: <img class="broken" src="nope.png" alt="Alt text here"> and an hr:</p>
+<hr>
+<p>Canvas placeholder: <canvas width="100" height="40" style="border:1px solid #999"></canvas> video: <video width="120" height="60"></video></p>
+<p>Inline SVG: <svg width="80" height="40"><rect x="5" y="5" width="70" height="30" rx="6" fill="#2ecc71" stroke="#145a32" stroke-width="2"/><circle cx="40" cy="20" r="8" fill="white"/></svg></p>
+</body></html>

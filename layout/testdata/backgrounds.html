@@ -1,0 +1,23 @@
+<!doctype html>
+<html><head><style>
+body { font-family: sans-serif; margin: 20px; font-size: 13px; }
+.g { display: grid; grid-template-columns: repeat(3, 220px); gap: 16px; }
+.g > div { height: 120px; border: 6px dashed rgba(0,0,0,.3); padding: 10px; }
+ul.img { list-style-image: url(photo.png); }
+.icon::before { content: url(photo.png); }
+</style></head><body>
+<div class="g">
+<div style="background: url(photo.png)">repeat</div>
+<div style="background: url(photo.png) no-repeat center / 60px auto, #ffe">no-repeat center 60px</div>
+<div style="background: url(photo.png) repeat-x 0 100% / 40px 20px">repeat-x bottom</div>
+<div style="background: url(photo.png) no-repeat; background-size: cover">cover</div>
+<div style="background: url(photo.png) no-repeat #def; background-size: contain; background-position: right">contain right</div>
+<div style="background: url(photo.png) 0 0 / 50px round">round</div>
+<div style="background: url(photo.png) 0 0 / 50px space">space</div>
+<div style="background: url(photo.png) no-repeat; background-origin: content-box; background-clip: content-box; background-color: #fdd">content-box</div>
+<div style="background: url(photo.png) 10px 10px / 30px; border-radius: 30px; background-clip: padding-box">rounded clip</div>
+</div>
+<ul class="img"><li>list-style-image</li><li>second</li></ul>
+<p class="icon"> generated image before text</p>
+<p>iframe: <iframe width="120" height="50"></iframe> object fit none: <img src="photo.png" style="width:50px;height:50px;object-fit:none;border:1px solid"></p>
+</body></html>

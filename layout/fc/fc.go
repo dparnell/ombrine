@@ -1,0 +1,285 @@
+// Package fc defines the contract between the core layout engine (package
+// layout) and the formatting-context algorithms that live in their own
+// packages (layout/flex, layout/grid, layout/table).
+//
+// The algorithms never see layout's box tree. They operate on Items: opaque
+// children that can report intrinsic sizes, be laid out at a given size and
+// be positioned. All lengths are CSS px. Positions are relative to the
+// container's border-box origin (top-left corner of its border box).
+//
+// Conventions:
+//   - A negative size (use Indefinite) means "indefinite / auto".
+//   - Item sizes passed to Layout and returned from it are border-box sizes.
+//   - Baselines are measured from the item's border-box top; NaN = none.
+//   - Algorithms must never panic and must tolerate NaN/Inf/huge values in
+//     styles (clamp with Clamp).
+package fc
+
+import (
+	"math"
+
+	"browser/css"
+)
+
+// Indefinite marks an unknown (auto) size.
+const Indefinite = -1.0
+
+// MaxSize bounds every computed length (px).
+const MaxSize = 1e7
+
+// Edges holds per-side values (margins, borders, paddings).
+type Edges struct{ Top, Right, Bottom, Left float64 }
+
+// H returns Left+Right; V returns Top+Bottom.
+func (e Edges) H() float64 { return e.Left + e.Right }
+func (e Edges) V() float64 { return e.Top + e.Bottom }
+
+// Add returns the per-side sum.
+func (e Edges) Add(o Edges) Edges {
+	return Edges{e.Top + o.Top, e.Right + o.Right, e.Bottom + o.Bottom, e.Left + o.Left}
+}
+
+// Result is what laying out an item produces.
+type Result struct {
+	Height       float64 // border-box height actually used
+	Baseline     float64 // first baseline from the border-box top (NaN if none)
+	LastBaseline float64 // last baseline from the border-box top (NaN if none)
+}
+
+// Item is one child box participating in a flex, grid or table formatting
+// context. It is implemented by package layout. Items may be laid out any
+// number of times (for measuring); the last Layout call and the last
+// SetPosition call define the final geometry.
+type Item interface {
+	// Style is the computed style of the item (never nil). For anonymous
+	// items (e.g. a run of text wrapped in an anonymous flex item) it is an
+	// anonymous style inheriting from the container.
+	Style() *css.ComputedStyle
+
+	// ContentWidths returns the min-content and max-content widths of the
+	// item's border box: content-based sizes plus padding and border, but
+	// IGNORING the item's own width / min-width / max-width properties (the
+	// algorithm applies those itself). Replaced items return their natural
+	// width (plus padding/border) for both. cbW is the containing block
+	// width used to resolve percentage padding (Indefinite resolves them
+	// to 0).
+	ContentWidths(cbW float64) (minContent, maxContent float64)
+
+	// Layout lays out the item's contents with the given border-box width w.
+	// If h >= 0 the border-box height is forced to h (stretched / flexed /
+	// grid-area size); otherwise the height is auto (content-based, still
+	// honoring the item's height / min-height / max-height properties,
+	// resolved against cbH). cbW/cbH are the containing block size for
+	// percentage resolution inside the item (cbH < 0 = indefinite).
+	Layout(w, h, cbW, cbH float64) Result
+
+	// SetPosition places the item's border box relative to the container's
+	// border-box origin.
+	SetPosition(x, y float64)
+
+	// AspectRatio is the preferred aspect ratio (width/height) from the
+	// aspect-ratio property or a replaced element's natural ratio; 0 = none.
+	AspectRatio() float64
+
+	// IsReplaced reports replaced elements (img, canvas, video, ...), whose
+	// automatic minimum size and stretch behaviour differ.
+	IsReplaced() bool
+}
+
+// Container describes a flex or grid container being laid out.
+type Container struct {
+	Style *css.ComputedStyle
+
+	// ContentW is the definite content-box width (the layout core resolves
+	// shrink-to-fit widths before calling Layout).
+	ContentW float64
+	// ContentH is the definite content-box height, or Indefinite.
+	ContentH float64
+	// MinH / MaxH bound the content-box height (MaxH = +Inf when none).
+	// They apply when ContentH is indefinite.
+	MinH, MaxH float64
+
+	// OffsetX/OffsetY: content-box origin relative to the border-box origin
+	// (border-left+padding-left, border-top+padding-top). Item positions
+	// passed to SetPosition must include them.
+	OffsetX, OffsetY float64
+}
+
+// ContainerResult is returned by the flex and grid algorithms.
+type ContainerResult struct {
+	ContentH float64 // used content-box height
+	// Baseline / LastBaseline of the container measured from the top of its
+	// content box (NaN if none). Used when the container participates in
+	// baseline alignment (inline-flex in a line, nested flex/grid).
+	Baseline, LastBaseline float64
+}
+
+// ---------------------------------------------------------------------------
+// helpers shared by the algorithms
+
+// Clamp makes v finite and within ±MaxSize (NaN → 0).
+func Clamp(v float64) float64 {
+	if v != v {
+		return 0
+	}
+	if v > MaxSize {
+		return MaxSize
+	}
+	if v < -MaxSize {
+		return -MaxSize
+	}
+	return v
+}
+
+// Length resolves a computed length against a percentage base. ok is false
+// for keywords (auto, none, min-content, ...), for fr, and for percentages
+// (or calc with percentages) when base < 0.
+func Length(l css.Length, base float64) (v float64, ok bool) {
+	switch l.Unit {
+	case css.UnitPx:
+		return Clamp(l.Value), true
+	case css.UnitPercent:
+		if base < 0 {
+			return 0, false
+		}
+		return Clamp(l.Value * base / 100), true
+	case css.UnitCalc:
+		if base < 0 && l.HasPercent() {
+			return 0, false
+		}
+		return Clamp(l.ResolvePx(math.Max(base, 0))), true
+	case css.UnitNumber:
+		return Clamp(l.Value), true
+	}
+	if l.IsKeyword() || l.Unit == css.UnitFr {
+		return 0, false
+	}
+	return Clamp(l.ResolvePx(math.Max(base, 0))), true
+}
+
+// LengthOr resolves l, returning def when it is not resolvable.
+func LengthOr(l css.Length, base, def float64) float64 {
+	if v, ok := Length(l, base); ok {
+		return v
+	}
+	return def
+}
+
+// Margins resolves the margins (auto → 0) against cbW (percentages of the
+// containing block width, also for top/bottom). auto reports which sides
+// are auto.
+func Margins(cs *css.ComputedStyle, cbW float64) (m Edges, auto [4]bool) {
+	b := math.Max(cbW, 0)
+	m.Top = LengthOr(cs.MarginTop, b, 0)
+	m.Right = LengthOr(cs.MarginRight, b, 0)
+	m.Bottom = LengthOr(cs.MarginBottom, b, 0)
+	m.Left = LengthOr(cs.MarginLeft, b, 0)
+	auto = [4]bool{cs.MarginTop.IsAuto(), cs.MarginRight.IsAuto(), cs.MarginBottom.IsAuto(), cs.MarginLeft.IsAuto()}
+	return
+}
+
+// Border returns the used border widths.
+// A side whose style is none or hidden has zero width (css.InitialStyle()
+// keeps the initial 'medium' width with style none).
+func Border(cs *css.ComputedStyle) Edges {
+	w := func(v float64, s css.BorderStyle) float64 {
+		if s == css.BorderStyleNone || s == css.BorderStyleHidden || !(v > 0) {
+			return 0
+		}
+		return Clamp(v)
+	}
+	return Edges{w(cs.BorderTopWidth, cs.BorderTopStyle), w(cs.BorderRightWidth, cs.BorderRightStyle),
+		w(cs.BorderBottomWidth, cs.BorderBottomStyle), w(cs.BorderLeftWidth, cs.BorderLeftStyle)}
+}
+
+// Padding resolves paddings against cbW (Indefinite → percentages are 0).
+func Padding(cs *css.ComputedStyle, cbW float64) Edges {
+	b := math.Max(cbW, 0)
+	return Edges{
+		math.Max(0, LengthOr(cs.PaddingTop, b, 0)),
+		math.Max(0, LengthOr(cs.PaddingRight, b, 0)),
+		math.Max(0, LengthOr(cs.PaddingBottom, b, 0)),
+		math.Max(0, LengthOr(cs.PaddingLeft, b, 0)),
+	}
+}
+
+// BorderPadding returns border+padding.
+func BorderPadding(cs *css.ComputedStyle, cbW float64) Edges {
+	return Border(cs).Add(Padding(cs, cbW))
+}
+
+// toBorderBox converts a specified size to a border-box size honoring
+// box-sizing. bp is the border+padding sum along that axis.
+func toBorderBox(cs *css.ComputedStyle, v, bp float64) float64 {
+	if cs.BoxSizing == css.BoxSizingBorderBox {
+		return math.Max(v, bp)
+	}
+	return v + bp
+}
+
+// specSize resolves a width/height-like property to a border-box size.
+func specSize(cs *css.ComputedStyle, l css.Length, base, bp float64) (float64, bool) {
+	v, ok := Length(l, base)
+	if !ok {
+		return 0, false
+	}
+	return toBorderBox(cs, math.Max(v, 0), bp), true
+}
+
+// Width resolves the width property to a border-box width; ok=false when
+// auto (or a keyword, or a percentage against an indefinite base).
+// bpH = horizontal border+padding.
+func Width(cs *css.ComputedStyle, cbW, bpH float64) (float64, bool) {
+	return specSize(cs, cs.Width, cbW, bpH)
+}
+
+// Height resolves the height property to a border-box height.
+func Height(cs *css.ComputedStyle, cbH, bpV float64) (float64, bool) {
+	return specSize(cs, cs.Height, cbH, bpV)
+}
+
+// MinMaxWidth returns the border-box min-width (0 when auto/unresolvable)
+// and max-width (+Inf when none/unresolvable).
+func MinMaxWidth(cs *css.ComputedStyle, cbW, bpH float64) (lo, hi float64) {
+	lo, ok := specSize(cs, cs.MinWidth, cbW, bpH)
+	if !ok {
+		lo = bpH
+	}
+	hi, ok = specSize(cs, cs.MaxWidth, cbW, bpH)
+	if !ok {
+		hi = math.Inf(1)
+	}
+	return lo, hi
+}
+
+// MinMaxHeight is MinMaxWidth for heights.
+func MinMaxHeight(cs *css.ComputedStyle, cbH, bpV float64) (lo, hi float64) {
+	lo, ok := specSize(cs, cs.MinHeight, cbH, bpV)
+	if !ok {
+		lo = bpV
+	}
+	hi, ok = specSize(cs, cs.MaxHeight, cbH, bpV)
+	if !ok {
+		hi = math.Inf(1)
+	}
+	return lo, hi
+}
+
+// ClampSize applies max then min (CSS: min-* wins over max-*).
+func ClampSize(v, lo, hi float64) float64 {
+	if v > hi {
+		v = hi
+	}
+	if v < lo {
+		v = lo
+	}
+	return v
+}
+
+// Gap resolves row-gap / column-gap ("normal" → 0) against base.
+func Gap(l css.Length, base float64) float64 {
+	if l.IsNormal() {
+		return 0
+	}
+	return math.Max(0, LengthOr(l, math.Max(base, 0), 0))
+}

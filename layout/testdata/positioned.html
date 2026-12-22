@@ -1,0 +1,26 @@
+<!doctype html>
+<html><head><style>
+body { font-family: sans-serif; margin: 20px; height: 1200px; }
+.rel { position: relative; width: 400px; height: 200px; background: #eef; border: 2px solid #88a; }
+.abs { position: absolute; background: #fc6; padding: 6px; border: 1px solid #c90; }
+.tl { top: 10px; left: 10px; } .br { bottom: 10px; right: 10px; }
+.stretch { top: 50px; left: 120px; right: 120px; bottom: 50px; background: rgba(255,0,0,.3); }
+.popup { position: absolute; top: 120px; left: 200px; width: 220px; background: white; border: 1px solid #ccc; box-shadow: 0 4px 12px rgba(0,0,0,.3); padding: 10px; z-index: 10; border-radius: 6px; }
+.fixed { position: fixed; bottom: 10px; right: 10px; background: #333; color: white; padding: 8px 12px; border-radius: 4px; }
+.z1 { position: absolute; width: 80px; height: 80px; top: 230px; left: 20px; background: rgba(0,128,0,.8); z-index: 2; }
+.z2 { position: absolute; width: 80px; height: 80px; top: 260px; left: 60px; background: rgba(0,0,255,.8); z-index: 1; }
+.neg { position: absolute; width: 80px; height: 80px; top: 240px; left: 140px; background: orange; z-index: -1; }
+.relshift { position: relative; left: 30px; top: 5px; background: #dfd; }
+.sticky { position: sticky; top: 0; background: #ffd; padding: 4px; }
+.tooltip { position: relative; display: inline-block; border-bottom: 1px dotted black; }
+.tooltip span { position: absolute; bottom: 125%; left: 0; background: black; color: #fff; padding: 4px 8px; border-radius: 4px; white-space: nowrap; font-size: 12px; }
+</style></head><body>
+<div class="sticky">Sticky header</div>
+<div class="rel">
+<div class="abs tl">top-left</div><div class="abs br">bottom-right</div><div class="abs stretch">stretched</div>
+</div>
+<div class="popup"><b>Popup</b><p style="margin:4px 0 0">Positioned over content with a shadow and z-index 10.</p></div>
+<div class="z1">z2</div><div class="z2">z1</div><div class="neg">z-1</div>
+<p style="margin-top:140px">Paragraph with <span class="relshift">relatively shifted span</span> inside. Hover <span class="tooltip">here<span>Tooltip text</span></span> for a tooltip.</p>
+<div class="fixed">Fixed badge</div>
+</body></html>

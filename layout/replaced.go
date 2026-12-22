@@ -1,0 +1,424 @@
+package layout
+
+import (
+	"image"
+	"math"
+	"strings"
+
+	"browser/css"
+	"browser/dom"
+	"browser/gfx"
+	"browser/internal/geom"
+	"browser/resource"
+	"browser/style"
+)
+
+// Hooks for inline SVG rendering, wired by the engine (or cmd/render) to
+// package svg. When nil, inline <svg> renders as an empty box.
+var (
+	// RenderSVG renders an inline <svg> root into viewport (CSS px, user
+	// space of the canvas' current transform).
+	RenderSVG func(c *gfx.Canvas, root *dom.Node, r *style.Resolver, res resource.Provider, viewport geom.Rect)
+	// SVGIntrinsicSize returns the natural size / ratio of an <svg> root.
+	SVGIntrinsicSize func(root *dom.Node, r *style.Resolver) (w, h, ratio float64, ok bool)
+	// SVGHitTest returns the SVG element hit at p (viewport coordinates).
+	SVGHitTest func(root *dom.Node, r *style.Resolver, viewport geom.Rect, p geom.Point) *dom.Node
+	// RenderSVGDocument rasterizes a standalone SVG document (<img src=x.svg>).
+	RenderSVGDocument func(doc *dom.Document, w, h int, res resource.Provider) *image.RGBA
+)
+
+type replKind uint8
+
+const (
+	replImage replKind = iota
+	replCanvas
+	replSVG
+	replVideo
+	replIframe
+	replEmbed
+	replAudio
+	replTextInput
+	replCheckbox
+	replRadio
+	replButton // input type=submit/button/reset
+	replRange
+	replColor
+	replFile
+	replSelect
+	replTextarea
+	replMeter
+	replProgress
+)
+
+type replaced struct {
+	kind   replKind
+	url    string
+	img    image.Image
+	svgDoc *dom.Document
+	broken bool
+	alt    string
+	// natural size (content box); ratio = w/h (0 none)
+	natW, natH float64
+	hasW, hasH bool
+	ratio      float64
+	sized      bool
+	label      string // text shown by buttons/inputs/selects
+	isPlace    bool   // label is a placeholder
+}
+
+// replacedKind classifies replaced elements.
+func (bd *builder) replacedKind(n *dom.Node, cs *css.ComputedStyle) (replKind, bool) {
+	if n.Namespace == dom.NamespaceSVG {
+		if n.LocalName == "svg" {
+			return replSVG, true
+		}
+		return 0, false
+	}
+	if !n.IsHTML() {
+		return 0, false
+	}
+	switch n.LocalName {
+	case "img":
+		return replImage, true
+	case "canvas":
+		return replCanvas, true
+	case "video":
+		return replVideo, true
+	case "iframe", "frame":
+		return replIframe, true
+	case "embed":
+		return replEmbed, true
+	case "audio":
+		return replAudio, true
+	case "textarea":
+		return replTextarea, true
+	case "select":
+		return replSelect, true
+	case "meter":
+		return replMeter, true
+	case "progress":
+		return replProgress, true
+	case "input":
+		if cs.Appearance == css.AppearanceNone {
+			switch n.InputType() {
+			case "checkbox", "radio", "range", "color":
+				// appearance:none checkboxes render as plain boxes
+				return replButton, true
+			}
+		}
+		switch n.InputType() {
+		case "hidden":
+			return 0, false
+		case "checkbox":
+			return replCheckbox, true
+		case "radio":
+			return replRadio, true
+		case "submit", "button", "reset":
+			return replButton, true
+		case "range":
+			return replRange, true
+		case "color":
+			return replColor, true
+		case "file":
+			return replFile, true
+		case "image":
+			return replImage, true
+		}
+		return replTextInput, true
+	}
+	return 0, false
+}
+
+func (bd *builder) initReplaced(b *Box, k replKind) {
+	n := b.Node
+	r := &replaced{kind: k}
+	b.repl = r
+	switch k {
+	case replImage:
+		src, _ := n.GetAttribute("src")
+		if n.IsHTMLElement("img") {
+			if ss, ok := n.GetAttribute("srcset"); ok && strings.TrimSpace(src) == "" {
+				src = firstSrcset(ss)
+			}
+		}
+		r.alt, _ = n.GetAttribute("alt")
+		if _, hasAlt := n.GetAttribute("alt"); !hasAlt {
+			r.alt = "\x00" // marker: no alt attribute
+		}
+		r.url = n.ResolveURLAttr("src")
+		if r.url == "" {
+			r.url = strings.TrimSpace(src)
+		}
+		bd.loadImage(b, n, r.url)
+	case replVideo:
+		if p, ok := n.GetAttribute("poster"); ok && p != "" {
+			u := n.ResolveURLAttr("poster")
+			if u == "" {
+				u = p
+			}
+			if img, ok := bd.t.res.Image(n, u); ok && img != nil {
+				r.img = img
+			}
+		}
+	case replButton:
+		v, ok := n.GetAttribute("value")
+		if !ok {
+			switch n.InputType() {
+			case "submit":
+				v = "Submit"
+			case "reset":
+				v = "Reset"
+			}
+		}
+		r.label = v
+	case replTextInput:
+		v := n.Value()
+		if v == "" {
+			if p, ok := n.GetAttribute("placeholder"); ok {
+				v = strings.ReplaceAll(p, "\n", "")
+				r.isPlace = true
+			}
+		} else if n.InputType() == "password" {
+			v = strings.Repeat("\u25cf", len([]rune(v)))
+		}
+		r.label = v
+	case replTextarea:
+		v := n.Value()
+		if v == "" {
+			if p, ok := n.GetAttribute("placeholder"); ok {
+				v = p
+				r.isPlace = true
+			}
+		}
+		r.label = v
+	case replSelect:
+		if opt := n.SelectedOption(); opt != nil {
+			r.label = opt.OptionText()
+		}
+	case replFile:
+		r.label = "No file chosen"
+	}
+}
+
+func firstSrcset(s string) string {
+	for _, part := range strings.Split(s, ",") {
+		f := strings.Fields(part)
+		if len(f) > 0 {
+			return f[0]
+		}
+	}
+	return ""
+}
+
+func (bd *builder) loadImage(b *Box, n *dom.Node, url string) {
+	r := b.repl
+	if url == "" {
+		r.broken = true
+		return
+	}
+	if strings.HasSuffix(strings.ToLower(strings.SplitN(url, "?", 2)[0]), ".svg") || strings.HasPrefix(url, "data:image/svg") {
+		if doc, ok := bd.t.res.SVGImage(url); ok && doc != nil {
+			r.svgDoc = doc
+			return
+		}
+	}
+	img, ok := bd.t.res.Image(n, url)
+	if !ok || img == nil {
+		if doc, ok := bd.t.res.SVGImage(url); ok && doc != nil {
+			r.svgDoc = doc
+			return
+		}
+		r.broken = true
+		return
+	}
+	r.img = img
+}
+
+// natural computes the natural size of a replaced box (content box).
+func (l *lctx) natural(b *Box) *replaced {
+	r := b.repl
+	if r.sized {
+		return r
+	}
+	r.sized = true
+	cs := b.Style
+	f := l.font(cs)
+	charW := f.zeroW
+	if charW <= 0 {
+		charW = f.size * 0.55
+	}
+	lineH := f.normalLineHeight()
+	set := func(w, h float64) {
+		r.natW, r.natH, r.hasW, r.hasH = w, h, true, true
+		if h > 0 {
+			r.ratio = w / h
+		}
+	}
+	n := b.Node
+	switch r.kind {
+	case replImage:
+		if r.img != nil {
+			bb := r.img.Bounds()
+			set(float64(bb.Dx()), float64(bb.Dy()))
+		} else if r.svgDoc != nil {
+			w, h, ratio, ok := 0.0, 0.0, 0.0, false
+			if SVGIntrinsicSize != nil {
+				if root := r.svgDoc.DocumentElement(); root != nil {
+					w, h, ratio, ok = SVGIntrinsicSize(root, nil)
+				}
+			}
+			if ok && w > 0 && h > 0 {
+				set(w, h)
+			} else {
+				r.ratio = ratio
+				if w > 0 {
+					r.natW, r.hasW = w, true
+				}
+				if h > 0 {
+					r.natH, r.hasH = h, true
+				}
+				if !r.hasW && !r.hasH && r.ratio == 0 {
+					set(300, 150)
+				}
+			}
+		} else {
+			// broken image: alt text box (or nothing)
+			if r.alt != "" && r.alt != "\x00" {
+				w := l.measure(cs, r.alt)
+				set(w+(16+4), math.Max(lineH, 16))
+			} else if r.alt == "\x00" {
+				set(16, 16)
+			} else {
+				set(0, 0)
+			}
+			r.ratio = 0
+		}
+	case replCanvas:
+		w := float64(attrInt(n, "width", 300, 0, 1<<20))
+		h := float64(attrInt(n, "height", 150, 0, 1<<20))
+		set(w, h)
+	case replSVG:
+		w, h, ratio, ok := 0.0, 0.0, 0.0, false
+		if SVGIntrinsicSize != nil {
+			w, h, ratio, ok = SVGIntrinsicSize(n, l.r)
+		} else {
+			w, h, ratio, ok = svgAttrSize(n)
+		}
+		r.ratio = ratio
+		if ok && w > 0 {
+			r.natW, r.hasW = w, true
+		}
+		if ok && h > 0 {
+			r.natH, r.hasH = h, true
+		}
+		if r.hasW && r.hasH && r.natH > 0 {
+			r.ratio = r.natW / r.natH
+		}
+		if !r.hasW && !r.hasH && r.ratio == 0 {
+			set(300, 150)
+			r.ratio = 0
+		}
+	case replVideo:
+		if r.img != nil {
+			bb := r.img.Bounds()
+			set(float64(bb.Dx()), float64(bb.Dy()))
+		} else {
+			set(300, 150)
+		}
+	case replIframe, replEmbed:
+		set(300, 150)
+	case replAudio:
+		set(300, 54)
+		r.ratio = 0
+	case replCheckbox, replRadio:
+		set(13, 13)
+	case replRange:
+		set(129, 16)
+		r.ratio = 0
+	case replColor:
+		set(44, 23)
+		r.ratio = 0
+	case replTextInput:
+		size := attrInt(n, "size", 20, 1, 1000)
+		set(math.Round(float64(size)*charW*0.98), lineH)
+		r.ratio = 0
+	case replButton:
+		w := l.measure(cs, r.label)
+		set(w, lineH)
+		r.ratio = 0
+	case replFile:
+		w := l.measure(cs, "Choose File") + 16 + 6 + l.measure(cs, r.label)
+		set(w, lineH+4)
+		r.ratio = 0
+	case replSelect:
+		w := 0.0
+		for _, o := range n.Options() {
+			w = math.Max(w, l.measure(cs, o.OptionText()))
+		}
+		rows := 1
+		if n.HasAttribute("multiple") {
+			rows = 4
+		}
+		if v := attrInt(n, "size", 0, 0, 1000); v > 1 {
+			rows = v
+		}
+		set(w+20, lineH*float64(rows)+2)
+		r.ratio = 0
+	case replTextarea:
+		cols := attrInt(n, "cols", 20, 1, 10000)
+		rows := attrInt(n, "rows", 2, 1, 10000)
+		set(math.Round(float64(cols)*charW)+15, lineH*float64(rows))
+		r.ratio = 0
+	case replMeter:
+		set(80, 16)
+		r.ratio = 0
+	case replProgress:
+		set(160, 16)
+		r.ratio = 0
+	}
+	return r
+}
+
+func svgAttrSize(n *dom.Node) (w, h, ratio float64, ok bool) {
+	parse := func(name string) float64 {
+		v, has := n.GetAttribute(name)
+		if !has {
+			return 0
+		}
+		l, ok := css.ParseLength(strings.TrimSpace(v))
+		if !ok {
+			if f, ok2 := css.ParseLength(strings.TrimSpace(v) + "px"); ok2 {
+				l = f
+			} else {
+				return 0
+			}
+		}
+		if l.Unit == css.UnitPercent {
+			return 0
+		}
+		return l.ResolvePx(0)
+	}
+	w, h = parse("width"), parse("height")
+	if vb, has := n.GetAttribute("viewBox"); has {
+		f := strings.FieldsFunc(vb, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == '\n' })
+		if len(f) == 4 {
+			var v [4]float64
+			good := true
+			for i := range f {
+				l, ok := css.ParseLength(f[i] + "px")
+				if !ok {
+					good = false
+					break
+				}
+				v[i] = l.Value
+			}
+			if good && v[2] > 0 && v[3] > 0 {
+				ratio = v[2] / v[3]
+			}
+		}
+	}
+	if w > 0 && h > 0 {
+		ratio = w / h
+	}
+	return w, h, ratio, w > 0 || h > 0 || ratio > 0
+}

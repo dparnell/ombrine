@@ -1,0 +1,681 @@
+package layout
+
+import (
+	"math"
+	"sort"
+
+	"browser/css"
+	"browser/gfx"
+	"browser/internal/geom"
+	"browser/layout/fc"
+)
+
+// spatial is a node of the spatial tree: transforms, scroll offsets, fixed
+// positioning and sticky offsets. Box rectangles are in absolute layout
+// coordinates; a node's world matrix maps them to document coordinates.
+type spatial struct {
+	parent *spatial
+	kind   spKind
+	m      geom.Matrix // spTransform: full matrix in parent space
+	box    *Box        // spScroll / spSticky
+	t      *Tree
+	gen    int
+	world  geom.Matrix
+}
+
+type spKind uint8
+
+const (
+	spRoot spKind = iota
+	spTransform
+	spScroll
+	spFixed
+	spSticky
+)
+
+func (s *spatial) worldMatrix(gen int) geom.Matrix {
+	if s == nil {
+		return geom.Identity
+	}
+	if s.gen == gen {
+		return s.world
+	}
+	var local geom.Matrix
+	switch s.kind {
+	case spRoot:
+		local = geom.Identity
+	case spTransform:
+		local = s.m
+	case spScroll:
+		local = geom.Translate(-s.box.scrollX, -s.box.scrollY)
+	case spFixed:
+		local = geom.Translate(s.t.scrollX, s.t.scrollY)
+	case spSticky:
+		dx, dy := s.t.stickyOffset(s.box)
+		local = geom.Translate(dx, dy)
+	}
+	w := local
+	if s.parent != nil {
+		w = s.parent.worldMatrix(gen).Mul(local)
+	}
+	s.world, s.gen = w, gen
+	return w
+}
+
+// clipNode is a clip rectangle (optionally rounded) in a spatial node's
+// space.
+type clipNode struct {
+	parent *clipNode
+	sp     *spatial
+	rect   geom.Rect
+	radii  gfx.CornerRadii
+	depth  int
+}
+
+func newClip(parent *clipNode, sp *spatial, r geom.Rect, radii gfx.CornerRadii) *clipNode {
+	c := &clipNode{parent: parent, sp: sp, rect: r, radii: radii}
+	if parent != nil {
+		c.depth = parent.depth + 1
+	}
+	return c
+}
+
+type dkind uint8
+
+const (
+	dCanvas    dkind = iota // root background over the whole canvas
+	dBox                    // box decorations: shadows, background, border
+	dInlineBox              // inline box fragment decorations
+	dText                   // text fragment
+	dReplaced               // replaced content
+	dOutline
+	dTableBorders
+	dScrollbars
+	dPush // begin effect group
+	dPop  // end effect group
+	dHit  // hit-test-only rectangle (pointer events on boxes without paint)
+)
+
+// ditem is a display item.
+type ditem struct {
+	kind dkind
+	box  *Box
+	sp   *spatial
+	clip *clipNode
+	rect geom.Rect // border box / fragment rect in absolute layout coords
+	fr   *frag
+	ox   float64 // frag origin (absolute) for inline fragments
+	oy   float64
+	hit  bool
+	// effects
+	opacity float64
+	blend   gfx.CompositeOp
+	filters []css.FilterFunc
+	bgBox   *Box // dCanvas: box whose background is painted
+}
+
+type displayList struct {
+	items []ditem
+	gen   int
+}
+
+// ---------------------------------------------------------------------------
+
+type dlBuilder struct {
+	t        *Tree
+	items    []ditem
+	rootSp   *spatial
+	fixedSp  *spatial
+	outlines []*Box
+	canvasBg *Box // box whose background was propagated to the canvas
+}
+
+func (t *Tree) buildDisplayList() {
+	if t.Root == nil {
+		t.dl = &displayList{}
+		return
+	}
+	db := &dlBuilder{t: t}
+	db.rootSp = &spatial{kind: spRoot, t: t}
+	db.fixedSp = &spatial{kind: spFixed, parent: db.rootSp, t: t}
+	db.assign()
+	db.canvasBg = db.findCanvasBg()
+	if db.canvasBg != nil {
+		db.items = append(db.items, ditem{kind: dCanvas, box: db.canvasBg, sp: db.rootSp, bgBox: db.canvasBg,
+			rect: geom.RectXYWH(t.Root.ax, t.Root.ay, t.Root.W, t.Root.H)})
+	}
+	db.paintSC(t.Root)
+	db.items = append(db.items, ditem{kind: dScrollbars, sp: db.fixedSp, rect: geom.RectXYWH(0, 0, t.vp.W, t.vp.H)})
+	gen := 1
+	if t.dl != nil {
+		gen = t.dl.gen + 1
+	}
+	t.dl = &displayList{items: db.items, gen: gen}
+}
+
+// findCanvasBg returns the box whose background paints the canvas (root, or
+// body when the root has no background).
+func (db *dlBuilder) findCanvasBg() *Box {
+	root := db.t.Root
+	if hasBackground(root.Style) {
+		return root
+	}
+	if root.Node != nil && root.Node.IsHTMLElement("html") {
+		for _, c := range root.Kids {
+			if c.Node != nil && c.Node.IsHTMLElement("body") && c.pseudo == css.PseudoNone {
+				if hasBackground(c.Style) {
+					return c
+				}
+				break
+			}
+		}
+	}
+	return nil
+}
+
+func hasBackground(cs *css.ComputedStyle) bool {
+	if !cs.BackgroundColor.IsTransparent() {
+		return true
+	}
+	for _, im := range cs.BackgroundImage {
+		if im != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// isStackingContext reports whether b establishes a stacking context.
+func isStackingContext(b *Box) bool {
+	if b.Parent == nil {
+		return true
+	}
+	cs := b.Style
+	if b.kind == kindText || b.kind == kindBR || b.kind == kindWBR {
+		return false
+	}
+	if cs.Position != css.PositionStatic && !cs.ZIndex.Auto {
+		return true
+	}
+	if cs.Position == css.PositionFixed || cs.Position == css.PositionSticky {
+		return true
+	}
+	if cs.Opacity < 1 || hasTransform(cs) || len(cs.Filter) > 0 || cs.Isolation == css.IsolationIsolate ||
+		cs.MixBlendMode != css.BlendModeNormal || cs.ClipPath.Kind != css.ShapeNone || len(cs.MaskImage) > 0 && cs.MaskImage[0] != nil {
+		return true
+	}
+	if !cs.ZIndex.Auto && b.Parent != nil && (b.Parent.kind == kindFlex || b.Parent.kind == kindGrid) {
+		return true
+	}
+	if cs.Contain&css.ContainPaint != 0 {
+		return true
+	}
+	for _, w := range cs.WillChange {
+		if w == "opacity" || w == "transform" || w == "filter" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasTransform(cs *css.ComputedStyle) bool {
+	return len(cs.Transform) > 0 || !cs.Translate.None || !cs.Rotate.None || !cs.Scale.None
+}
+
+func zOf(b *Box) int {
+	if b.Style.ZIndex.Auto {
+		return 0
+	}
+	return b.Style.ZIndex.Value
+}
+
+// isLayer reports boxes painted from their stacking context's z-order
+// lists (positioned boxes and stacking contexts).
+func isLayer(b *Box) bool {
+	return b.sc || (b.Style.Position != css.PositionStatic && b.kind != kindText)
+}
+
+// assign computes absolute positions and spatial/clip nodes for every box.
+func (db *dlBuilder) assign() {
+	t := db.t
+	root := t.Root
+	type entry struct{ b *Box }
+	stack := []*Box{root}
+	for len(stack) > 0 {
+		b := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		var baseSp *spatial
+		var baseClip *clipNode
+		px, py := 0.0, 0.0
+		if b.Parent != nil {
+			px, py = b.Parent.ax, b.Parent.ay
+			if b.abspos {
+				cb := absCB(b)
+				if cb == nil {
+					if b.fixed {
+						baseSp = db.fixedSp
+					} else {
+						baseSp = db.rootSp
+					}
+					baseClip = nil
+				} else {
+					baseSp, baseClip = cb.csp, cb.cclip
+				}
+			} else if b.kind == kindMarker {
+				baseSp, baseClip = b.Parent.sp, b.Parent.clip
+			} else {
+				baseSp, baseClip = b.Parent.csp, b.Parent.cclip
+			}
+		} else {
+			baseSp = db.rootSp
+		}
+		b.ax, b.ay = px+b.X, py+b.Y
+		b.sc = isStackingContext(b)
+		b.sp, b.clip = baseSp, baseClip
+		if b.Style.Position == css.PositionSticky {
+			b.sp = &spatial{kind: spSticky, parent: b.sp, box: b, t: t}
+		}
+		if hasTransform(b.Style) && b.kind != kindInline && b.kind != kindText {
+			b.sp = &spatial{kind: spTransform, parent: b.sp, m: transformMatrix(b), t: t}
+		}
+		b.csp, b.cclip = b.sp, b.clip
+		if b.abspos && !b.Style.Clip.Auto {
+			b.clip = newClip(b.clip, b.sp, clipRectProp(b), gfx.CornerRadii{})
+			b.cclip = b.clip
+		}
+		if b.Parent != nil && b.clipsOverflow() && b.kind != kindTableWrapper {
+			r, radii := paddingBoxClip(b)
+			cs := b.Style
+			if cs.OverflowX == css.OverflowVisible {
+				r.Min.X, r.Max.X = -1e7, 1e7
+				radii = gfx.CornerRadii{}
+			}
+			if cs.OverflowY == css.OverflowVisible {
+				r.Min.Y, r.Max.Y = -1e7, 1e7
+				radii = gfx.CornerRadii{}
+			}
+			if b.kind == kindReplaced {
+				r, radii = contentBoxClip(b)
+			}
+			b.cclip = newClip(b.cclip, b.sp, r, radii)
+		}
+		if b.Parent != nil && b.isScrollContainer() {
+			b.csp = &spatial{kind: spScroll, parent: b.sp, box: b, t: t}
+		}
+		for i := len(b.Kids) - 1; i >= 0; i-- {
+			stack = append(stack, b.Kids[i])
+		}
+		if b.marker != nil {
+			stack = append(stack, b.marker)
+		}
+	}
+	_ = entry{}
+}
+
+// transformMatrix returns b's transform in absolute layout coordinates.
+func transformMatrix(b *Box) geom.Matrix {
+	cs := b.Style
+	w, h := b.W, b.H
+	ox := fc.LengthOr(cs.TransformOrigin.X, w, w/2)
+	oy := fc.LengthOr(cs.TransformOrigin.Y, h, h/2)
+	m := cs.EffectiveTransform().Matrix(w, h)
+	if !finite(m.A) || !finite(m.B) || !finite(m.C) || !finite(m.D) || !finite(m.E) || !finite(m.F) {
+		m = geom.Identity
+	}
+	cx, cy := b.ax+ox, b.ay+oy
+	return geom.Translate(cx, cy).Mul(m).Mul(geom.Translate(-cx, -cy))
+}
+
+func clipRectProp(b *Box) geom.Rect {
+	c := b.Style.Clip
+	x0, y0, x1, y1 := b.ax, b.ay, b.ax+b.W, b.ay+b.H
+	if !c.Top.IsAuto() {
+		y0 = b.ay + fc.LengthOr(c.Top, 0, 0)
+	}
+	if !c.Left.IsAuto() {
+		x0 = b.ax + fc.LengthOr(c.Left, 0, 0)
+	}
+	if !c.Right.IsAuto() {
+		x1 = b.ax + fc.LengthOr(c.Right, 0, 0)
+	}
+	if !c.Bottom.IsAuto() {
+		y1 = b.ay + fc.LengthOr(c.Bottom, 0, 0)
+	}
+	return geom.Rect{Min: geom.Pt(x0, y0), Max: geom.Pt(math.Max(x0, x1), math.Max(y0, y1))}
+}
+
+// borderRadii returns b's outer border radii (normalized).
+func borderRadii(cs *css.ComputedStyle, w, h float64) gfx.CornerRadii {
+	r := func(rr css.Radius) geom.Point {
+		return geom.Pt(math.Max(0, fc.LengthOr(rr.H, w, 0)), math.Max(0, fc.LengthOr(rr.V, h, 0)))
+	}
+	cr := gfx.CornerRadii{r(cs.BorderTopLeftRadius), r(cs.BorderTopRightRadius), r(cs.BorderBottomRightRadius), r(cs.BorderBottomLeftRadius)}
+	if cr.IsZero() {
+		return gfx.CornerRadii{}
+	}
+	return cr.Normalized(w, h)
+}
+
+// insetRadii shrinks radii by the given edge insets (inner border edge).
+func insetRadii(cr gfx.CornerRadii, e fc.Edges) gfx.CornerRadii {
+	if cr.IsZero() {
+		return cr
+	}
+	f := func(p geom.Point, dx, dy float64) geom.Point {
+		return geom.Pt(math.Max(0, p.X-dx), math.Max(0, p.Y-dy))
+	}
+	return gfx.CornerRadii{f(cr[0], e.Left, e.Top), f(cr[1], e.Right, e.Top), f(cr[2], e.Right, e.Bottom), f(cr[3], e.Left, e.Bottom)}
+}
+
+func paddingBoxClip(b *Box) (geom.Rect, gfx.CornerRadii) {
+	r := geom.RectXYWH(b.ax+b.border.Left, b.ay+b.border.Top, math.Max(0, b.W-b.border.H()), math.Max(0, b.H-b.border.V()))
+	cr := insetRadii(borderRadii(b.Style, b.W, b.H), b.border)
+	return r, cr
+}
+
+func contentBoxClip(b *Box) (geom.Rect, gfx.CornerRadii) {
+	e := b.border.Add(b.padding)
+	r := geom.RectXYWH(b.ax+e.Left, b.ay+e.Top, math.Max(0, b.W-e.H()), math.Max(0, b.H-e.V()))
+	cr := insetRadii(borderRadii(b.Style, b.W, b.H), e)
+	return r, cr
+}
+
+func borderRect(b *Box) geom.Rect { return geom.RectXYWH(b.ax, b.ay, b.W, b.H) }
+
+// ---------------------------------------------------------------------------
+// painting order
+
+func (db *dlBuilder) emit(it ditem) { db.items = append(db.items, it) }
+
+func visible(b *Box) bool { return b.Style.Visibility == css.VisibilityVisible }
+
+func hittable(b *Box) bool {
+	return visible(b) && b.Style.PointerEvents != css.PointerEventsNone
+}
+
+// collect gathers the z-ordered descendants of stacking context sc.
+func (db *dlBuilder) collect(sc *Box) (neg, zero, pos []*Box) {
+	stack := make([]*Box, 0, 16)
+	push := func(b *Box) {
+		for i := len(b.Kids) - 1; i >= 0; i-- {
+			stack = append(stack, b.Kids[i])
+		}
+	}
+	push(sc)
+	for len(stack) > 0 {
+		x := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if x.sc {
+			z := zOf(x)
+			switch {
+			case z < 0:
+				neg = append(neg, x)
+			case z > 0:
+				pos = append(pos, x)
+			default:
+				zero = append(zero, x)
+			}
+			continue
+		}
+		if x.Style.Position != css.PositionStatic && x.kind != kindText {
+			zero = append(zero, x)
+		}
+		push(x)
+	}
+	sort.SliceStable(neg, func(i, j int) bool { return zOf(neg[i]) < zOf(neg[j]) })
+	sort.SliceStable(pos, func(i, j int) bool { return zOf(pos[i]) < zOf(pos[j]) })
+	return
+}
+
+// paintSC emits the items of stacking context sc.
+func (db *dlBuilder) paintSC(sc *Box) {
+	effect := db.pushEffects(sc)
+	savedOutlines := db.outlines
+	db.outlines = nil
+	db.decorations(sc)
+	neg, zero, pos := db.collect(sc)
+	for _, b := range neg {
+		db.paintSC(b)
+	}
+	db.content(sc)
+	for _, b := range zero {
+		if b.sc {
+			db.paintSC(b)
+		} else {
+			db.paintPseudo(b)
+		}
+	}
+	for _, b := range pos {
+		db.paintSC(b)
+	}
+	for _, b := range db.outlines {
+		db.emit(ditem{kind: dOutline, box: b, sp: b.sp, clip: b.clip, rect: borderRect(b)})
+	}
+	db.outlines = savedOutlines
+	if effect {
+		db.emit(ditem{kind: dPop})
+	}
+}
+
+func (db *dlBuilder) pushEffects(b *Box) bool {
+	cs := b.Style
+	op := cs.Opacity
+	if !(op >= 0) {
+		op = 0
+	}
+	blend := blendOp(cs.MixBlendMode)
+	if op >= 1 && blend == gfx.SourceOver && len(cs.Filter) == 0 && cs.Isolation != css.IsolationIsolate {
+		return false
+	}
+	db.emit(ditem{kind: dPush, box: b, sp: b.sp, clip: b.clip, opacity: math.Min(op, 1), blend: blend, filters: cs.Filter, rect: borderRect(b)})
+	return true
+}
+
+// paintPseudo paints a box that is painted atomically but whose positioned
+// descendants belong to the enclosing stacking context (floats, inline
+// blocks, positioned boxes with z-index: auto).
+func (db *dlBuilder) paintPseudo(b *Box) {
+	db.decorations(b)
+	db.content(b)
+}
+
+// decorations emits the background/border item of b (or its inline
+// fragments for inline boxes) and records outlines.
+func (db *dlBuilder) decorations(b *Box) {
+	switch b.kind {
+	case kindInline:
+		db.inlineLayer(b)
+		return
+	case kindText, kindBR, kindWBR:
+		return
+	}
+	db.boxItem(b)
+}
+
+func (db *dlBuilder) boxItem(b *Box) {
+	if b.kind == kindMarker {
+		return
+	}
+	if b.Style.OutlineWidth > 0 && b.Style.OutlineStyle != css.BorderStyleNone && visible(b) {
+		db.outlines = append(db.outlines, b)
+	}
+	if b == db.t.Root && db.canvasBg == b {
+		// background painted by the canvas item; border still painted
+		db.emit(ditem{kind: dBox, box: b, sp: b.sp, clip: b.clip, rect: borderRect(b), hit: hittable(b), bgBox: nil, opacity: -1})
+		return
+	}
+	if b == db.canvasBg {
+		db.emit(ditem{kind: dBox, box: b, sp: b.sp, clip: b.clip, rect: borderRect(b), hit: hittable(b), opacity: -1})
+		return
+	}
+	if b.kind == kindCol || b.kind == kindColGroup || b.kind == kindRow || b.kind == kindRowGroup {
+		if !hasBackground(b.Style) {
+			return
+		}
+	}
+	db.emit(ditem{kind: dBox, box: b, sp: b.sp, clip: b.clip, rect: borderRect(b), hit: hittable(b)})
+}
+
+// content emits steps 3–5 of Appendix E for the descendants of root that
+// are not layers: block backgrounds, floats, then inline content.
+func (db *dlBuilder) content(root *Box) {
+	// step 3: block-level backgrounds
+	db.walk(root, func(x *Box) bool {
+		if x.kind == kindInline || x.kind == kindText || x.inline {
+			return false
+		}
+		db.boxItem(x)
+		return true
+	})
+	// step 4: floats
+	db.walkFloats(root)
+	// step 5: inline content and replaced content
+	db.inlineContent(root)
+	db.walk(root, func(x *Box) bool {
+		if x.kind == kindInline || x.kind == kindText || x.inline {
+			return false
+		}
+		db.inlineContent(x)
+		return true
+	})
+}
+
+// walk visits the descendants of root in tree order, skipping layers,
+// floats and atomic inlines (and their subtrees). fn returns false to skip
+// a box's children.
+func (db *dlBuilder) walk(root *Box, fn func(*Box) bool) {
+	stack := make([]*Box, 0, 16)
+	for i := len(root.Kids) - 1; i >= 0; i-- {
+		stack = append(stack, root.Kids[i])
+	}
+	for len(stack) > 0 {
+		x := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if isLayer(x) || x.float != css.FloatNone || (x.inline && x.kind != kindInline && x.kind != kindText) {
+			continue
+		}
+		if !fn(x) {
+			continue
+		}
+		for i := len(x.Kids) - 1; i >= 0; i-- {
+			stack = append(stack, x.Kids[i])
+		}
+	}
+}
+
+func (db *dlBuilder) walkFloats(root *Box) {
+	stack := make([]*Box, 0, 16)
+	for i := len(root.Kids) - 1; i >= 0; i-- {
+		stack = append(stack, root.Kids[i])
+	}
+	for len(stack) > 0 {
+		x := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if isLayer(x) || (x.inline && x.kind != kindInline && x.kind != kindText) {
+			continue
+		}
+		if x.float != css.FloatNone {
+			db.paintPseudo(x)
+			continue
+		}
+		for i := len(x.Kids) - 1; i >= 0; i-- {
+			stack = append(stack, x.Kids[i])
+		}
+	}
+}
+
+// inlineContent emits the line fragments of b (if it is an IFC root), its
+// replaced content, outside marker, table borders and scrollbars.
+func (db *dlBuilder) inlineContent(b *Box) {
+	if b.kind == kindReplaced && !b.inline {
+		db.replacedItem(b)
+	}
+	if b.kind == kindTable && b.tableRes != nil && len(b.tableRes.res.Borders) > 0 {
+		db.emit(ditem{kind: dTableBorders, box: b, sp: b.sp, clip: b.clip, rect: borderRect(b)})
+	}
+	if b.marker != nil && visible(b) {
+		db.lineFrags(b.marker, nil, b.marker.sp, b.marker.clip)
+	}
+	if len(b.lines) > 0 {
+		db.lineFrags(b, nil, b.csp, b.cclip)
+	}
+	if b.isScrollContainer() && b.Parent != nil {
+		db.emit(ditem{kind: dScrollbars, box: b, sp: b.sp, clip: b.clip, rect: borderRect(b)})
+	}
+}
+
+func (db *dlBuilder) replacedItem(b *Box) {
+	db.emit(ditem{kind: dReplaced, box: b, sp: b.sp, clip: b.clip, rect: borderRect(b), hit: hittable(b)})
+}
+
+// fragOwner returns the nearest layer box (positioned / stacking context)
+// between the fragment's box and the IFC root, or nil.
+func fragOwner(fr *frag, root *Box) *Box {
+	start := fr.box
+	if start == root {
+		return nil
+	}
+	if fr.kind == fragText && start != nil {
+		start = start.Parent
+	}
+	for x := start; x != nil && x != root; x = x.Parent {
+		if isLayer(x) {
+			return x
+		}
+	}
+	return nil
+}
+
+// lineFrags emits the fragments of IFC root's lines owned by layer owner
+// (nil = not owned by any inline layer).
+func (db *dlBuilder) lineFrags(root *Box, owner *Box, sp *spatial, clip *clipNode) {
+	for _, ln := range root.lines {
+		for _, fr := range ln.frags {
+			if fragOwner(fr, root) != owner {
+				continue
+			}
+			switch fr.kind {
+			case fragAtomic:
+				c := fr.box
+				if isLayer(c) {
+					continue // painted from the z-order lists
+				}
+				if c.kind == kindReplaced {
+					db.boxItem(c)
+					db.replacedItem(c)
+					continue
+				}
+				db.paintPseudo(c)
+			case fragBox:
+				b := fr.box
+				ox, oy := b.ax, b.ay
+				db.emit(ditem{kind: dInlineBox, box: b, sp: b.csp, clip: b.cclip, fr: fr, ox: ox, oy: oy,
+					rect: geom.RectXYWH(ox+fr.x, oy+fr.y, fr.w, fr.h), hit: hittable(b)})
+			case fragText:
+				b := fr.box
+				ox, oy := b.ax, b.ay
+				if fr.gen != "" {
+					ox, oy = root.ax, root.ay
+				}
+				if b.kind == kindText {
+					ox, oy = b.Parent.ax+b.X, b.Parent.ay+b.Y
+				}
+				db.emit(ditem{kind: dText, box: b, sp: sp, clip: clip, fr: fr, ox: ox, oy: oy,
+					rect: geom.RectXYWH(ox+fr.x, oy+fr.y, fr.w, fr.h), hit: true})
+			}
+		}
+	}
+}
+
+// inlineLayer paints a positioned / stacking inline box: its fragments and
+// its content (fragments owned by it).
+func (db *dlBuilder) inlineLayer(b *Box) {
+	root := b.ifcRoot
+	if root == nil {
+		return
+	}
+	if b.Style.OutlineWidth > 0 && b.Style.OutlineStyle != css.BorderStyleNone {
+		db.outlines = append(db.outlines, b)
+	}
+	db.lineFrags(root, b, b.csp, b.cclip)
+}

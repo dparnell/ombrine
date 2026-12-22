@@ -447,6 +447,10 @@ func buildInitialStyle() {
 	}
 	cs.Color = Black
 	finalizeColors(cs)
+	// Initial border/outline/column-rule styles are none, so their
+	// computed widths are 0 (as Compute does for every element).
+	cs.BorderTopWidth, cs.BorderRightWidth, cs.BorderBottomWidth, cs.BorderLeftWidth = 0, 0, 0, 0
+	cs.OutlineWidth, cs.ColumnRuleWidth = 0, 0
 	initialStyle = cs
 }
 

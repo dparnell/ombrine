@@ -1,0 +1,32 @@
+<!doctype html>
+<html><head><style>
+body { font-family: sans-serif; margin: 0; }
+nav { display: flex; align-items: center; background: #1a1a2e; padding: 0 20px; height: 56px; }
+nav .logo { color: #e94560; font-weight: bold; font-size: 20px; margin-right: auto; }
+nav a { color: #eee; text-decoration: none; padding: 8px 14px; border-radius: 4px; }
+nav a.active { background: #e94560; }
+nav button { margin-left: 12px; padding: 6px 14px; background: transparent; border: 1px solid #eee; color: #eee; border-radius: 16px; }
+.row { display: flex; gap: 10px; padding: 10px; background: #eee; margin: 10px; }
+.row > div { background: #16213e; color: white; padding: 10px; }
+.grow1 { flex: 1; } .grow2 { flex: 2; }
+.wrap { flex-wrap: wrap; } .wrap > div { width: 150px; }
+.center { justify-content: center; align-items: center; height: 100px; }
+.between { justify-content: space-between; }
+.col { flex-direction: column; height: 160px; } .col > div:last-child { margin-top: auto; }
+.cards { display: flex; gap: 16px; padding: 16px; }
+.card { flex: 1; border: 1px solid #ddd; border-radius: 8px; padding: 16px; display: flex; flex-direction: column; }
+.card h3 { margin: 0 0 8px; } .card p { flex: 1; margin: 0 0 12px; color: #555; }
+.card .btn { align-self: flex-start; background: #0f3460; color: white; padding: 6px 12px; border-radius: 4px; }
+</style></head><body>
+<nav><span class="logo">Brand</span><a class="active" href="#">Home</a><a href="#">Products</a><a href="#">Pricing</a><a href="#">Contact</a><button>Sign in</button></nav>
+<div class="row"><div class="grow1">flex: 1</div><div class="grow2">flex: 2</div><div>auto</div></div>
+<div class="row wrap"><div>1</div><div>2</div><div>3</div><div>4</div><div>5</div><div>6</div><div>7</div></div>
+<div class="row center"><div>centered</div><div style="align-self:flex-end">end</div></div>
+<div class="row between"><div>left</div><div>middle</div><div>right</div></div>
+<div class="row col"><div>top</div><div>second</div><div>pushed to bottom</div></div>
+<div class="cards">
+<div class="card"><h3>Basic</h3><p>Short description.</p><span class="btn">Choose</span></div>
+<div class="card"><h3>Pro</h3><p>A much longer description that wraps over several lines so the cards must stretch to equal height.</p><span class="btn">Choose</span></div>
+<div class="card"><h3>Team</h3><p>Medium length description here.</p><span class="btn">Choose</span></div>
+</div>
+</body></html>

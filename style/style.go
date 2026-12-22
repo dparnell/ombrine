@@ -303,27 +303,37 @@ func (r *Resolver) Style(n *dom.Node) *css.ComputedStyle {
 	return r.style(n, 0)
 }
 
-const maxDepth = 4096
-
-func (r *Resolver) style(n *dom.Node, depth int) *css.ComputedStyle {
+func (r *Resolver) style(n *dom.Node, _ int) *css.ComputedStyle {
 	if n == nil {
 		return nil
 	}
 	if n.Type != dom.ElementNode {
-		return r.style(n.ParentElement(), depth)
+		n = n.ParentElement()
+		if n == nil {
+			return nil
+		}
 	}
 	if cs, ok := r.cache[n]; ok {
 		return cs
 	}
+	// Walk up to the nearest cached ancestor (iteratively: DOMs built by
+	// script can be arbitrarily deep), then compute top-down.
+	chain := []*dom.Node{n}
 	var parent *css.ComputedStyle
-	if depth < maxDepth {
-		if p := n.ParentElement(); p != nil {
-			parent = r.style(p, depth+1)
+	for p := n.ParentElement(); p != nil; p = p.ParentElement() {
+		if cs, ok := r.cache[p]; ok {
+			parent = cs
+			break
 		}
+		chain = append(chain, p)
 	}
-	cs := r.Engine.Compute(Element(n), r.inlineDecls(n), parent, css.PseudoNone)
-	r.cache[n] = cs
-	return cs
+	for i := len(chain) - 1; i >= 0; i-- {
+		e := chain[i]
+		cs := r.Engine.Compute(Element(e), r.inlineDecls(e), parent, css.PseudoNone)
+		r.cache[e] = cs
+		parent = cs
+	}
+	return parent
 }
 
 // PseudoStyle returns the style of a pseudo-element of n (::before, ::after,

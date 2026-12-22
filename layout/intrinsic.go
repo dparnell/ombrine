@@ -1,0 +1,270 @@
+package layout
+
+import (
+	"math"
+
+	"browser/css"
+	"browser/layout/fc"
+	"browser/layout/flex"
+	"browser/layout/grid"
+	"browser/layout/table"
+)
+
+// contentWidths returns b's min-content and max-content border-box widths
+// ignoring its own width/min-width/max-width (fc.Item semantics).
+func (l *lctx) contentWidths(b *Box, cbW float64) (float64, float64) {
+	if b.mmGen == l.gen {
+		return b.mmMin, b.mmMax
+	}
+	l.depth++
+	defer func() { l.depth-- }()
+	if l.depth > maxLayoutDepth {
+		return 0, 0
+	}
+	bc := math.Max(cbW, 0)
+	if cbW < 0 {
+		bc = -1
+	}
+	bp := fc.Border(b.Style).H() + fc.Padding(b.Style, math.Max(bc, 0)).H()
+	if b.kind == kindTable && b.Style.BorderCollapse == css.BorderCollapseCollapse {
+		bp = fc.Border(b.Style).H()
+	}
+	var mn, mx float64
+	switch b.kind {
+	case kindReplaced:
+		saved := b.border
+		savedP := b.padding
+		savedM := b.margin
+		l.resolveEdges(b, math.Max(cbW, 0))
+		w, _ := l.replacedSize(b, cbW, -1)
+		b.border, b.padding, b.margin = saved, savedP, savedM
+		if b.Style.Width.HasPercent() || b.Style.MaxWidth.HasPercent() {
+			// percentage-sized replaced elements contribute 0 to min-content
+			mn = 0
+			mx = w
+		} else {
+			mn, mx = w, w
+		}
+		b.mmGen, b.mmMin, b.mmMax = l.gen, mn, mx
+		return mn, mx
+	case kindBlock, kindCell, kindMarker:
+		if hasInlineContent(b) {
+			mn, mx = l.ifcMinMax(b, bc)
+		} else {
+			floatRun := 0.0
+			for _, c := range b.Kids {
+				if c.abspos {
+					continue
+				}
+				cmn, cmx := l.contribution(c, -1)
+				if c.float != css.FloatNone {
+					if c.Style.Clear != css.ClearNone {
+						floatRun = 0
+					}
+					floatRun += cmx
+					mn = math.Max(mn, cmn)
+					mx = math.Max(mx, floatRun)
+					continue
+				}
+				if c.Style.Clear != css.ClearNone {
+					floatRun = 0
+				}
+				mn = math.Max(mn, cmn)
+				mx = math.Max(mx, cmx)
+				if c.establishesBFC() {
+					mx = math.Max(mx, floatRun+cmx)
+				}
+			}
+		}
+	case kindFlex, kindGrid:
+		items := l.fcItems(b)
+		c := fc.Container{Style: b.Style, ContentW: -1, ContentH: -1, MaxH: math.Inf(1)}
+		if b.kind == kindFlex {
+			mn, mx = flex.IntrinsicWidths(c, items)
+		} else {
+			mn, mx = grid.IntrinsicWidths(c, items)
+		}
+	case kindTableWrapper:
+		g := tableGrid(b)
+		if g != nil {
+			t, _ := l.buildTable(g)
+			mn, mx = table.IntrinsicWidths(t, -1)
+			if b.kind == kindTableWrapper {
+				bp = 0 // the grid box includes its own border/padding
+			}
+		}
+		for _, c := range b.Kids {
+			if c.kind == kindTable {
+				continue
+			}
+			cmn, _ := l.contribution(c, -1)
+			mn = math.Max(mn, cmn)
+		}
+		mx = math.Max(mx, mn)
+	case kindInline:
+		mn, mx = l.ifcMinMax(b, bc)
+	}
+	mn = clampf(mn + bp)
+	mx = clampf(math.Max(mx+bp, mn))
+	b.mmGen, b.mmMin, b.mmMax = l.gen, mn, mx
+	return mn, mx
+}
+
+// contribution returns c's outer min/max-content contribution: its border
+// box widths with its own width properties applied, plus margins.
+func (l *lctx) contribution(c *Box, cbW float64) (float64, float64) {
+	cs := c.Style
+	m := 0.0
+	if !cs.MarginLeft.HasPercent() {
+		m += fc.LengthOr(cs.MarginLeft, 0, 0)
+	}
+	if !cs.MarginRight.HasPercent() {
+		m += fc.LengthOr(cs.MarginRight, 0, 0)
+	}
+	if c.kind == kindTableWrapper || c.kind == kindReplaced {
+		mn, mx := l.contentWidths(c, cbW)
+		if c.kind == kindReplaced && cs.Width.HasPercent() {
+			return m, mx + m
+		}
+		return mn + m, mx + m
+	}
+	bp := fc.Border(cs).H() + fc.Padding(cs, 0).H()
+	var mn, mx float64
+	if w, ok := fc.Width(cs, -1, bp); ok && !cs.Width.HasPercent() {
+		mn, mx = w, w
+	} else if cs.Width.Unit == css.UnitMinContent {
+		mn, _ = l.contentWidths(c, cbW)
+		mx = mn
+	} else {
+		mn, mx = l.contentWidths(c, cbW)
+	}
+	lo, hi := fc.MinMaxWidth(cs, -1, bp)
+	if cs.MaxWidth.HasPercent() {
+		hi = math.Inf(1)
+	}
+	if cs.MinWidth.HasPercent() {
+		lo = bp
+	}
+	mn = fc.ClampSize(mn, lo, hi)
+	mx = fc.ClampSize(mx, lo, hi)
+	return mn + m, mx + m
+}
+
+// ifcMinMax returns the min-content / max-content widths of the inline
+// content of root (content box).
+func (l *lctx) ifcMinMax(root *Box, cbW float64) (float64, float64) {
+	if root.ifc == nil || root.ifc.items == nil {
+		root.ifc = l.collectInline(root)
+	}
+	d := root.ifc
+	para := d.para
+	var mn, mx float64
+	seg, line := 0.0, 0.0
+	segTrail, lineTrail := 0.0, 0.0
+	floats := 0.0
+	closeSeg := func() {
+		mn = math.Max(mn, seg-segTrail)
+		seg, segTrail = 0, 0
+	}
+	closeLine := func() {
+		mx = math.Max(mx, line-lineTrail)
+		line, lineTrail = 0, 0
+	}
+	addText := func(it *inlineItem, a, b int) {
+		if b <= a {
+			return
+		}
+		w := it.textWidth(a, b)
+		k := b
+		for k > a && para[k-1] == ' ' && it.ws != css.WhiteSpaceCollapseBreakSpaces {
+			k--
+		}
+		tr := it.textWidth(k, b)
+		seg += w
+		line += w
+		if k == a {
+			segTrail += w
+			lineTrail += w
+		} else {
+			segTrail, lineTrail = tr, tr
+		}
+	}
+	k := 0
+	for i := range d.items {
+		it := &d.items[i]
+		switch it.kind {
+		case itText, itBR:
+			if it.kind == itText {
+				l.shapeItem(it, para)
+			}
+			pos := it.start
+			for k < len(d.breaks) && d.breaks[k].Pos <= it.end {
+				bpos := d.breaks[k].Pos
+				if bpos > pos {
+					if it.kind == itText {
+						addText(it, pos, bpos)
+					}
+					pos = bpos
+				}
+				if d.allowed[k] {
+					closeSeg()
+				}
+				if d.breaks[k].Mandatory {
+					closeLine()
+				}
+				k++
+			}
+			if pos < it.end && it.kind == itText {
+				addText(it, pos, it.end)
+			}
+		case itOpen, itClose:
+			b := it.box
+			cs := b.Style
+			e := 0.0
+			if it.kind == itOpen {
+				e = fc.LengthOr(cs.MarginLeft, math.Max(cbW, 0), 0) + fc.Border(cs).Left + fc.LengthOr(cs.PaddingLeft, math.Max(cbW, 0), 0)
+			} else {
+				e = fc.LengthOr(cs.MarginRight, math.Max(cbW, 0), 0) + fc.Border(cs).Right + fc.LengthOr(cs.PaddingRight, math.Max(cbW, 0), 0)
+			}
+			seg += e
+			line += e
+			segTrail, lineTrail = 0, 0
+		case itAtomic:
+			cmn, cmx := l.contribution(it.box, cbW)
+			seg += cmn
+			line += cmx
+			segTrail, lineTrail = 0, 0
+			for k < len(d.breaks) && d.breaks[k].Pos <= it.end {
+				if d.breaks[k].Pos > it.start {
+					if d.allowed[k] {
+						closeSeg()
+					}
+					if d.breaks[k].Mandatory {
+						closeLine()
+					}
+				}
+				k++
+			}
+		case itFloat:
+			cmn, cmx := l.contribution(it.box, cbW)
+			mn = math.Max(mn, cmn)
+			floats += cmx
+		case itBlock:
+			closeSeg()
+			closeLine()
+			cmn, cmx := l.contribution(it.box, cbW)
+			mn = math.Max(mn, cmn)
+			mx = math.Max(mx, cmx)
+			for k < len(d.breaks) && d.breaks[k].Pos <= it.end {
+				k++
+			}
+		}
+	}
+	closeSeg()
+	closeLine()
+	if v, ok := fc.Length(root.Style.TextIndent.Length, math.Max(cbW, 0)); ok && v > 0 {
+		mx += v
+	}
+	mx += floats
+	return mn, math.Max(mn, mx)
+}

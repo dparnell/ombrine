@@ -1,0 +1,33 @@
+<!doctype html>
+<html><head><style>
+body { font-family: sans-serif; margin: 20px; font-size: 14px; }
+table.data { border-collapse: collapse; width: 100%; margin-bottom: 20px; }
+table.data th, table.data td { border: 1px solid #ccc; padding: 6px 10px; text-align: left; }
+table.data thead th { background: #34495e; color: white; }
+table.data tbody tr:nth-child(even) { background: #f2f2f2; }
+table.data td.num { text-align: right; }
+table.data caption { caption-side: bottom; font-size: 12px; color: #777; padding: 4px; }
+table.sep { border: 2px solid #888; border-spacing: 4px; }
+table.sep td { border: 1px solid #aaa; padding: 4px; background: #fff8dc; }
+</style></head><body>
+<table class="data">
+<caption>Table 1: Quarterly results</caption>
+<thead><tr><th>Region</th><th>Q1</th><th>Q2</th><th>Q3</th><th>Q4</th></tr></thead>
+<tbody>
+<tr><td>North</td><td class="num">1,200</td><td class="num">1,350</td><td class="num">1,500</td><td class="num">1,800</td></tr>
+<tr><td>South</td><td class="num">900</td><td class="num">950</td><td class="num">1,020</td><td class="num">1,100</td></tr>
+<tr><td>East with a much longer name</td><td class="num">400</td><td class="num">420</td><td class="num">480</td><td class="num">500</td></tr>
+<tr><td rowspan="2">West (rowspan)</td><td colspan="2">Merged Q1-Q2</td><td class="num">700</td><td class="num">750</td></tr>
+<tr><td class="num">1</td><td class="num">2</td><td class="num">3</td><td class="num">4</td></tr>
+</tbody>
+<tfoot><tr><th>Total</th><th>2,500</th><th>2,720</th><th>3,700</th><th>4,150</th></tr></tfoot>
+</table>
+<table class="sep">
+<tr><td>separated</td><td>borders</td><td style="vertical-align:middle" rowspan="2">middle</td></tr>
+<tr><td style="height:50px;vertical-align:bottom">bottom</td><td>x</td></tr>
+</table>
+<table border="1" cellpadding="8" style="margin-top:20px">
+<tr><th>Legacy</th><th width="200">width=200</th></tr>
+<tr><td bgcolor="#ffe0e0">bgcolor</td><td align="center">centered</td></tr>
+</table>
+</body></html>

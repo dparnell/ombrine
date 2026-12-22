@@ -1,0 +1,38 @@
+<!doctype html>
+<html><head><style>
+body { font-family: sans-serif; margin: 20px; font-size: 15px; }
+.box { width: 360px; border: 1px solid #ccc; padding: 6px; margin-bottom: 8px; }
+.ell { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ls { letter-spacing: 4px; } .ws { word-spacing: 12px; }
+.u { text-decoration: underline; } .o { text-decoration: overline; } .lt { text-decoration: line-through red; }
+.dbl { text-decoration: underline double blue; } .dot { text-decoration: underline dotted; } .wavy { text-decoration: underline wavy red; }
+.va span { border: 1px solid #f80; }
+.cap { text-transform: capitalize; } .up { text-transform: uppercase; }
+.indent { text-indent: 40px; }
+.just { text-align: justify; }
+img.fit { width: 100px; height: 100px; border: 1px solid #999; background: #eee; margin-right: 6px; }
+details { border: 1px solid #aaa; padding: 4px; }
+fieldset { width: 300px; }
+.pre { white-space: pre; font-family: monospace; background: #f6f6f6; }
+.prewrap { white-space: pre-wrap; font-family: monospace; background: #f6f6f6; }
+.before::before { content: "\2192  "; color: green; } .after::after { content: " [" attr(data-x) "]"; color: #999; }
+</style></head><body>
+<div class="box ell">This line is far too long to fit and should end with an ellipsis instead of overflowing the box.</div>
+<div class="box"><span class="ls">letter spacing</span> and <span class="ws">word spacing is wide</span></div>
+<div class="box"><span class="u">underline</span> <span class="o">overline</span> <span class="lt">line-through</span> <span class="dbl">double</span> <span class="dot">dotted</span> <span class="wavy">wavy</span></div>
+<div class="box va">x<span style="vertical-align:top">top</span><span style="vertical-align:middle">mid</span><span style="vertical-align:bottom">bot</span><span style="vertical-align:text-top;font-size:9px">tt</span><span style="vertical-align:sub">sub</span><span style="vertical-align:super">sup</span><span style="font-size:30px">Big</span></div>
+<div class="box"><span class="cap">capitalize each word here</span> / <span class="up">uppercase</span></div>
+<div class="box indent just">Text indent on the first line followed by justified text that spans multiple lines so the spacing between words is visibly stretched to both edges.</div>
+<div class="box" dir="rtl">עברית: שלום עולם! Mixed with English words 123.</div>
+<div class="box">Arabic: مرحبا بالعالم and CJK 日本語のテキストは折り返されます。漢字かな交じり文。 emoji? ✓ ★</div>
+<div class="box"><img class="fit" src="photo.png" style="object-fit:fill"><img class="fit" src="photo.png" style="object-fit:contain"><img class="fit" src="photo.png" style="object-fit:cover"></div>
+<div class="box"><img src="photo.png" style="vertical-align:middle"> middle-aligned image and text <img src="photo.png" width="40"></div>
+<details open><summary>Details summary</summary>Hidden content shown because open.</details>
+<details><summary>Closed details</summary>Not shown.</details>
+<fieldset><legend>Legend</legend>Fieldset content</fieldset>
+<div class="pre">pre   keeps   spaces
+	and tabs</div>
+<div class="prewrap box">pre-wrap keeps    spaces but also wraps long lines when they exceed the width of the box.</div>
+<p class="before after" data-x="attr">Generated content</p>
+<p>A <span style="display:contents;color:red">display: contents</span> span and an inline <span style="display:inline-block;padding:4px;background:#def;border:1px solid #9ab">inline-block<br>two lines</span> after.</p>
+</body></html>

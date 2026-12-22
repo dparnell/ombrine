@@ -1,0 +1,508 @@
+package layout
+
+import (
+	"math"
+
+	"browser/css"
+	"browser/layout/fc"
+)
+
+// marginPair accumulates collapsing margins: the largest positive and the
+// largest absolute negative margin.
+type marginPair struct{ pos, neg float64 }
+
+func (m marginPair) add(v float64) marginPair {
+	if v > 0 {
+		m.pos = math.Max(m.pos, v)
+	} else if v < 0 {
+		m.neg = math.Max(m.neg, -v)
+	}
+	return m
+}
+
+func (m marginPair) join(o marginPair) marginPair {
+	return marginPair{math.Max(m.pos, o.pos), math.Max(m.neg, o.neg)}
+}
+
+func (m marginPair) val() float64 { return m.pos - m.neg }
+
+// blockResult describes a laid-out block-level box to its parent flow.
+type blockResult struct {
+	top, bottom  marginPair // collapsed margins including the box's own
+	selfCollapse bool       // top and bottom margins collapse through (top holds all)
+}
+
+// layoutInside lays out b's contents and sets b.H. b.W, margins, borders
+// and paddings must be resolved. f and (bx, by) give the block formatting
+// context and b's border-box origin in it (used when b does not establish
+// its own BFC). cbH is the containing block height (for b's percentage
+// heights; < 0 indefinite); forcedH >= 0 forces the border-box height.
+func (l *lctx) layoutInside(b *Box, f *bfc, bx, by, cbH, forcedH float64) blockResult {
+	l.depth++
+	defer func() { l.depth-- }()
+	var res blockResult
+	b.lcur = 0
+	l.work++
+	if l.depth > maxLayoutDepth || l.work > l.budget {
+		b.H = l.usedHeight(b, 0, cbH, forcedH)
+		res.top = marginPair{}.add(b.margin.Top)
+		res.bottom = marginPair{}.add(b.margin.Bottom)
+		return res
+	}
+	b.hasBase = false
+	switch b.kind {
+	case kindBlock, kindCell:
+		res = l.layoutBlockContainer(b, f, bx, by, cbH, forcedH)
+	case kindFlex:
+		l.layoutFlex(b, cbH, forcedH)
+		res = simpleMargins(b)
+	case kindGrid:
+		l.layoutGrid(b, cbH, forcedH)
+		res = simpleMargins(b)
+	case kindTableWrapper:
+		l.layoutTableWrapper(b, cbH)
+		res = simpleMargins(b)
+	case kindReplaced:
+		_, h := l.replacedSize(b, b.lastCBW, cbH)
+		if forcedH >= 0 {
+			h = forcedH
+		}
+		b.H = h
+		if b.repl != nil {
+			switch b.repl.kind {
+			case replTextInput, replButton, replSelect, replFile:
+				// text controls: baseline of the vertically centered label
+				f := l.font(b.Style)
+				ch := math.Max(0, h-b.border.V()-b.padding.V())
+				b.baseline = b.border.Top + b.padding.Top + (ch-(f.ascent+f.descent))/2 + f.ascent
+				b.hasBase = true
+			}
+		}
+		res = simpleMargins(b)
+	default:
+		b.H = l.usedHeight(b, 0, cbH, forcedH)
+		res = simpleMargins(b)
+	}
+	if l.isAbsCB(b) {
+		l.layoutAbsFor(b)
+	}
+	return res
+}
+
+func simpleMargins(b *Box) blockResult {
+	return blockResult{top: marginPair{}.add(b.margin.Top), bottom: marginPair{}.add(b.margin.Bottom)}
+}
+
+// hasInlineContent reports whether b's in-flow children are inline-level.
+func hasInlineContent(b *Box) bool {
+	for _, c := range b.Kids {
+		if c.inFlow() {
+			return isInlineLevel(c)
+		}
+	}
+	// only out-of-flow children (or none): use the inline path when any
+	// text exists so static positions work; block path otherwise
+	for _, c := range b.Kids {
+		if c.kind == kindText {
+			return true
+		}
+	}
+	return false
+}
+
+func (l *lctx) layoutBlockContainer(b *Box, f *bfc, bx, by, cbH, forcedH float64) blockResult {
+	own := b.establishesBFC()
+	if own || f == nil {
+		f = &bfc{}
+		bx, by = 0, 0
+	}
+	defH, hasDef := l.definiteContentH(b, cbH, forcedH)
+	childCBH := -1.0
+	if hasDef {
+		childCBH = defH
+	}
+	var contentH float64
+	var topM, botM marginPair
+	selfCollapse := false
+	topCollapsible := !own && b.border.Top == 0 && b.padding.Top == 0 && b.Parent != nil
+	b.lines = nil
+	if hasInlineContent(b) {
+		contentH = l.layoutInlineContent(b, f, bx, by, childCBH)
+		if len(b.lines) == 0 && contentH == 0 {
+			selfCollapse = true
+		}
+	} else {
+		var allCollapse bool
+		contentH, topM, botM, allCollapse = l.layoutFlowChildren(b, f, bx, by, childCBH, topCollapsible)
+		selfCollapse = allCollapse
+	}
+	if own && b.Style.Height.IsAuto() && forcedH < 0 {
+		// BFC roots contain their floats
+		fb := f.bottom(css.ClearBoth) - b.contentY()
+		if fb > contentH {
+			contentH = fb
+		}
+	}
+	if b.kind == kindCell && forcedH < 0 {
+		// cells: content height only; the table sets the final height
+	}
+	b.H = l.usedHeight(b, contentH, cbH, forcedH)
+	if b.marker != nil {
+		l.layoutMarker(b)
+	}
+	if b.Node != nil && b.Node.IsHTMLElement("button") && forcedH < 0 {
+		// center button content vertically when taller than content
+	}
+
+	res := blockResult{}
+	ownTop := marginPair{}.add(b.margin.Top)
+	ownBot := marginPair{}.add(b.margin.Bottom)
+	if b.Parent == nil {
+		return blockResult{top: ownTop, bottom: ownBot}
+	}
+	bp := b.border.V() + b.padding.V()
+	heightAuto := b.Style.Height.IsAuto() || (b.Style.Height.HasPercent() && cbH < 0)
+	if own {
+		return blockResult{top: ownTop, bottom: ownBot}
+	}
+	if topCollapsible {
+		res.top = ownTop.join(topM)
+	} else {
+		res.top = ownTop
+	}
+	bottomCollapsible := b.border.Bottom == 0 && b.padding.Bottom == 0 && heightAuto && forcedH < 0 && math.Abs(b.H-(contentH+bp)) < 0.01
+	if bottomCollapsible {
+		res.bottom = ownBot.join(botM)
+	} else {
+		res.bottom = ownBot
+	}
+	if selfCollapse && topCollapsible && bottomCollapsible && b.H == 0 && bp == 0 {
+		res.selfCollapse = true
+		res.top = res.top.join(res.bottom)
+		res.bottom = marginPair{}
+	}
+	return res
+}
+
+// layoutFlowChildren lays out the block-level children of b (block flow).
+// It returns the content height, the margins collapsing through b's top
+// (from its first children) and bottom, and whether every child collapsed
+// through (b has no content separating its margins).
+func (l *lctx) layoutFlowChildren(b *Box, f *bfc, bx, by, cbH float64, topCollapsible bool) (float64, marginPair, marginPair, bool) {
+	cx, cy := b.contentX(), b.contentY()
+	cw := b.contentW()
+	atTop := topCollapsible
+	var topM, pending marginPair
+	y := 0.0
+	allCollapse := true
+	for _, c := range b.Kids {
+		c.lastCBW = cw
+		if c.abspos {
+			c.staticX = cx
+			c.staticY = cy + y
+			if !atTop {
+				c.staticY += pending.val()
+			}
+			l.registerAbs(c)
+			continue
+		}
+		if c.float != css.FloatNone {
+			minY := by + cy + y
+			if !atTop {
+				minY += pending.val()
+			}
+			l.layoutFloat(c, f, bx, by, cx, cw, minY, cbH)
+			continue
+		}
+		l.resolveEdges(c, cw)
+		ownMT := marginPair{}.add(c.margin.Top)
+		est := y
+		if !atTop {
+			est = y + pending.join(ownMT).val()
+		}
+		cleared := false
+		clearY := 0.0
+		if cl := c.Style.Clear; cl != css.ClearNone && len(f.floats) > 0 {
+			cl = physicalClear(cl, b.Style.Direction)
+			fb := f.bottom(cl)
+			if !math.IsInf(fb, -1) {
+				local := fb - by - cy
+				if est < local {
+					cleared = true
+					clearY = local
+					est = local
+				}
+			}
+		}
+		avoid := c.establishesBFC() && len(f.floats) > 0
+		nf := len(f.floats)
+		var r blockResult
+		placeX := func(avail, left float64) {
+			c.W = l.blockWidth(c, cw, avail)
+			c.X = left + c.margin.Left
+		}
+		layoutAt := func(yy float64) {
+			c.Y = cy + yy
+			r = l.layoutInside(c, f, bx+c.X, by+c.Y, cbH, -1)
+		}
+		if avoid {
+			yy := est
+			for i := 0; i < len(f.floats)+2; i++ {
+				// width available beside floats at this position
+				lft, rgt := f.band(by+cy+yy, math.Max(c.H, 1), bx+cx, bx+cx+cw)
+				avail := rgt - lft
+				l.resolveEdges(c, cw)
+				placeX(avail, lft-bx)
+				layoutAt(yy)
+				lft2, rgt2 := f.band(by+cy+yy, math.Max(c.H, 1), bx+cx, bx+cx+cw)
+				if c.W+c.margin.H() <= rgt2-lft2+0.01 || (lft2 == bx+cx && rgt2 == bx+cx+cw) {
+					if lft2 != lft {
+						placeX(rgt2-lft2, lft2-bx)
+						layoutAt(yy)
+					}
+					break
+				}
+				ny := f.nextEdge(by + cy + yy)
+				if math.IsInf(ny, 1) {
+					break
+				}
+				yy = ny - by - cy
+				if yy > est {
+					cleared = true
+					clearY = yy
+				}
+			}
+		} else {
+			placeX(cw, cx)
+			layoutAt(est)
+		}
+		var final float64
+		switch {
+		case r.selfCollapse && !cleared:
+			if atTop {
+				topM = topM.join(r.top)
+				final = 0
+			} else {
+				pending = pending.join(r.top)
+				final = y + pending.val()
+			}
+			c.Y = cy + final
+			l.applyRelative(c, cw, cbH)
+			continue
+		case cleared:
+			if atTop {
+				atTop = false
+			}
+			final = clearY
+		case atTop:
+			topM = topM.join(r.top)
+			atTop = false
+			final = 0
+		default:
+			final = y + pending.join(r.top).val()
+		}
+		if math.Abs(final-est) > 0.01 && (len(f.floats) > 0 || f.hasFloatsBelow(by+cy+math.Min(final, est))) {
+			f.floats = f.floats[:nf]
+			c.Y = cy + final
+			l.resolveEdges(c, cw)
+			if avoid {
+				lft, rgt := f.band(by+cy+final, math.Max(c.H, 1), bx+cx, bx+cx+cw)
+				placeX(rgt-lft, lft-bx)
+			} else {
+				placeX(cw, cx)
+			}
+			r = l.layoutInside(c, f, bx+c.X, by+c.Y, cbH, -1)
+		}
+		c.Y = cy + final
+		y = final + c.H
+		pending = r.bottom
+		allCollapse = false
+		l.applyRelative(c, cw, cbH)
+	}
+	if atTop {
+		// nothing separated the margins: everything collapsed through the top
+		return 0, topM, marginPair{}, allCollapse
+	}
+	// caller decides whether pending collapses through the bottom
+	contentH := y
+	heightAuto := b.Style.Height.IsAuto() || (b.Style.Height.HasPercent() && cbH < 0)
+	minZero := b.Style.MinHeight.IsZero() || b.Style.MinHeight.IsAuto()
+	bottomCollapsible := !b.establishesBFC() && b.Parent != nil && b.border.Bottom == 0 && b.padding.Bottom == 0 &&
+		heightAuto && minZero
+	if !bottomCollapsible {
+		contentH += pending.val()
+		pending = marginPair{}
+	}
+	return math.Max(0, contentH), topM, pending, allCollapse
+}
+
+func physicalClear(c css.Clear, dir css.Direction) css.Clear {
+	switch c {
+	case css.ClearInlineStart:
+		if dir == css.DirectionRtl {
+			return css.ClearRight
+		}
+		return css.ClearLeft
+	case css.ClearInlineEnd:
+		if dir == css.DirectionRtl {
+			return css.ClearLeft
+		}
+		return css.ClearRight
+	}
+	return c
+}
+
+// layoutFloat lays out and places float c inside container b's content box
+// [cx, cx+cw] (b at (bx,by) in BFC coordinates).
+func (l *lctx) layoutFloat(c *Box, f *bfc, bx, by, cx, cw, minY, cbH float64) {
+	l.resolveEdges(c, cw)
+	c.W = l.shrinkWidth(c, cw, cw)
+	l.layoutInside(c, nil, 0, 0, cbH, -1)
+	if cl := c.Style.Clear; cl != css.ClearNone {
+		fb := f.bottom(physicalClear(cl, c.Style.Direction))
+		if fb > minY {
+			minY = fb
+		}
+	}
+	mw, mh := c.W+c.margin.H(), c.H+c.margin.V()
+	fx, fy := f.place(mw, mh, c.float == css.FloatLeft, minY, bx+cx, bx+cx+cw)
+	c.X = fx - bx + c.margin.Left
+	c.Y = fy - by + c.margin.Top
+	l.applyRelative(c, cw, cbH)
+}
+
+// applyRelative applies position: relative offsets (sticky is handled at
+// paint time).
+func (l *lctx) applyRelative(c *Box, cbW, cbH float64) {
+	c.relX, c.relY = 0, 0
+	if c.Style.Position != css.PositionRelative {
+		return
+	}
+	cs := c.Style
+	dx, dy := 0.0, 0.0
+	if v, ok := fc.Length(cs.Left, cbW); ok {
+		dx = v
+	} else if v, ok := fc.Length(cs.Right, cbW); ok {
+		dx = -v
+	}
+	if v, ok := fc.Length(cs.Top, cbH); ok {
+		dy = v
+	} else if v, ok := fc.Length(cs.Bottom, cbH); ok {
+		dy = -v
+	}
+	if cs.Direction == css.DirectionRtl && !cs.Right.IsAuto() {
+		if v, ok := fc.Length(cs.Right, cbW); ok {
+			dx = -v
+		}
+	}
+	c.relX, c.relY = dx, dy
+	c.X += dx
+	c.Y += dy
+}
+
+// layoutMarker lays out an outside list marker next to the first line of
+// list item b.
+func (l *lctx) layoutMarker(b *Box) {
+	m := b.marker
+	m.W = 1e6
+	m.border, m.padding, m.margin = fc.Edges{}, fc.Edges{}, fc.Edges{}
+	m.lines = nil
+	m.ifc = nil
+	l.layoutInlineContent(m, &bfc{}, 0, 0, -1)
+	w := 0.0
+	base := 0.0
+	if len(m.lines) > 0 {
+		w = m.lines[0].width
+		base = m.lines[0].baseline
+	}
+	m.H = 0
+	for _, ln := range m.lines {
+		m.H = math.Max(m.H, ln.y+ln.h)
+	}
+	m.W = w
+	// first line baseline of the list item
+	fy, ok := firstBaseline(b)
+	if !ok {
+		f := l.font(b.Style)
+		fy = b.contentY() + f.ascent + (l.lineHeight(b.Style, f)-f.ascent-f.descent)/2
+	}
+	if b.Style.Direction == css.DirectionRtl {
+		m.X = b.W - b.contentX() + b.padding.Right - b.padding.Right
+		m.X = b.contentX() + b.contentW()
+	} else {
+		m.X = b.contentX() - w
+	}
+	m.Y = fy - base
+	// align line fragments to the left of the line box
+	for _, ln := range m.lines {
+		for _, fr := range ln.frags {
+			fr.x -= ln.x
+		}
+		ln.x = 0
+	}
+}
+
+// firstBaseline returns the y of the first line box baseline in b (b's
+// border-box coordinates), searching in-flow block descendants.
+func firstBaseline(b *Box) (float64, bool) {
+	y := 0.0
+	for depth := 0; b != nil && depth < 1000; depth++ {
+		if len(b.lines) > 0 {
+			for _, ln := range b.lines {
+				if ln.hasContent {
+					return y + ln.baseline, true
+				}
+			}
+			return y + b.lines[0].baseline, true
+		}
+		if b.kind == kindFlex || b.kind == kindGrid || b.kind == kindTableWrapper {
+			if b.hasBase {
+				return y + b.baseline, true
+			}
+			return 0, false
+		}
+		var next *Box
+		for _, c := range b.Kids {
+			if c.inFlow() && !isInlineLevel(c) && c.kind != kindReplaced {
+				next = c
+				break
+			}
+		}
+		if next == nil {
+			return 0, false
+		}
+		y += next.Y
+		b = next
+	}
+	return 0, false
+}
+
+// lastBaseline returns the last line box baseline of block container b.
+func lastBaseline(b *Box) (float64, bool) {
+	y := 0.0
+	for depth := 0; b != nil && depth < 1000; depth++ {
+		if len(b.lines) > 0 {
+			return y + b.lines[len(b.lines)-1].baseline, true
+		}
+		if b.kind == kindFlex || b.kind == kindGrid || b.kind == kindTableWrapper {
+			if b.hasBase {
+				return y + b.baseline, true
+			}
+			return 0, false
+		}
+		var next *Box
+		for i := len(b.Kids) - 1; i >= 0; i-- {
+			c := b.Kids[i]
+			if c.inFlow() && !isInlineLevel(c) && c.kind != kindReplaced {
+				next = c
+				break
+			}
+		}
+		if next == nil {
+			return 0, false
+		}
+		y += next.Y - next.relY
+		b = next
+	}
+	return 0, false
+}

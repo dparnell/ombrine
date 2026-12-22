@@ -1,0 +1,357 @@
+package layout
+
+import (
+	"math"
+
+	"browser/css"
+	"browser/dom"
+	"browser/gfx"
+	"browser/internal/geom"
+)
+
+// queryGen returns a fresh generation for spatial matrix caching.
+func (t *Tree) queryGen() int {
+	t.paintGen++
+	return t.paintGen
+}
+
+func (t *Tree) docRectOf(b *Box, r geom.Rect, gen int) geom.Rect {
+	if b.sp == nil {
+		return r
+	}
+	return b.sp.worldMatrix(gen).TransformRect(r)
+}
+
+// BorderBox returns the border box of n's first box in document coordinates
+// (transforms and element scroll offsets applied; bounding box for
+// transformed boxes). Inline boxes return the union of their fragments.
+func (t *Tree) BorderBox(n *dom.Node) (geom.Rect, bool) {
+	if t == nil || n == nil {
+		return geom.Rect{}, false
+	}
+	b := t.boxOf[n]
+	if b == nil {
+		return geom.Rect{}, false
+	}
+	gen := t.queryGen()
+	if b.kind == kindTable && b.Parent != nil && b.Parent.kind == kindTableWrapper {
+		b = b.Parent.tableGridOrSelf()
+	}
+	if b.kind == kindInline || b.kind == kindText {
+		rs := t.ClientRects(n)
+		if len(rs) == 0 {
+			return geom.Rect{}, false
+		}
+		u := rs[0]
+		for _, r := range rs[1:] {
+			u = u.Union(r)
+		}
+		return u, true
+	}
+	return t.docRectOf(b, borderRect(b), gen), true
+}
+
+func (w *Box) tableGridOrSelf() *Box {
+	if g := tableGrid(w); g != nil {
+		return g
+	}
+	return w
+}
+
+// ClientRects returns one rect per fragment (getClientRects).
+func (t *Tree) ClientRects(n *dom.Node) []geom.Rect {
+	if t == nil || n == nil {
+		return nil
+	}
+	b := t.boxOf[n]
+	if b == nil {
+		return nil
+	}
+	gen := t.queryGen()
+	if n.Type == dom.TextNode || b.kind == kindText {
+		var out []geom.Rect
+		root := b.ifcRoot
+		if root == nil && b.Parent != nil {
+			root = b.Parent.ifcRoot
+			if b.Parent.lines != nil {
+				root = b.Parent
+			}
+		}
+		if root == nil {
+			return nil
+		}
+		for _, ln := range root.lines {
+			for _, fr := range ln.frags {
+				if fr.kind == fragText && fr.box == b {
+					out = append(out, t.docRectOf(b, geom.RectXYWH(b.ax+fr.x, b.ay+fr.y, fr.w, fr.h), gen))
+				}
+			}
+		}
+		return out
+	}
+	if b.kind == kindInline {
+		var out []geom.Rect
+		for _, r := range inlineRects(b) {
+			out = append(out, t.docRectOf(b, r, gen))
+		}
+		if len(out) == 0 {
+			// empty inline on no line: a zero-size rect at its origin
+			out = append(out, t.docRectOf(b, geom.RectXYWH(b.ax, b.ay, 0, 0), gen))
+		}
+		return out
+	}
+	if b.kind == kindTableWrapper {
+		if g := tableGrid(b); g != nil {
+			b = g
+		}
+	}
+	return []geom.Rect{t.docRectOf(b, borderRect(b), gen)}
+}
+
+// Offset implements offsetParent / offsetLeft / offsetTop / offsetWidth /
+// offsetHeight (layout positions, ignoring transforms and scrolling).
+func (t *Tree) Offset(n *dom.Node) (parent *dom.Node, r geom.Rect) {
+	if t == nil || n == nil {
+		return nil, geom.Rect{}
+	}
+	b := t.boxOf[n]
+	if b == nil {
+		return nil, geom.Rect{}
+	}
+	var x, y, w, h float64
+	if b.kind == kindInline {
+		rs := inlineRects(b)
+		if len(rs) > 0 {
+			u := rs[0]
+			for _, q := range rs[1:] {
+				u = u.Union(q)
+			}
+			x, y, w, h = rs[0].Min.X, rs[0].Min.Y, u.W(), u.H()
+		} else {
+			x, y = b.ax, b.ay
+		}
+	} else {
+		bb := b
+		if bb.kind == kindTableWrapper {
+			bb = bb.tableGridOrSelf()
+		}
+		x, y, w, h = bb.ax, bb.ay, bb.W, bb.H
+	}
+	if t.doc != nil && (n == t.doc.Body() || n == t.doc.DocumentElement()) || b.fixed {
+		return nil, geom.RectXYWH(x, y, w, h)
+	}
+	var pb *Box
+	for p := b.Parent; p != nil; p = p.Parent {
+		if p.Node == nil || p.anon || p.pseudo != css.PseudoNone {
+			continue
+		}
+		pn := p.Node
+		if p.isPositioned() || hasTransform(p.Style) {
+			pb = p
+			break
+		}
+		if b.Style.Position == css.PositionStatic && (pn.IsHTMLElement("td") || pn.IsHTMLElement("th") || pn.IsHTMLElement("table")) {
+			pb = p
+			break
+		}
+		if t.doc != nil && pn == t.doc.Body() {
+			pb = p
+			break
+		}
+	}
+	if pb == nil {
+		return nil, geom.RectXYWH(x, y, w, h)
+	}
+	if t.doc != nil && pb.Node == t.doc.Body() && !pb.isPositioned() {
+		return pb.Node, geom.RectXYWH(x, y, w, h)
+	}
+	if pb.kind == kindTableWrapper {
+		pb = pb.tableGridOrSelf()
+	}
+	return pb.Node, geom.RectXYWH(x-pb.ax-pb.border.Left, y-pb.ay-pb.border.Top, w, h)
+}
+
+// HitTest returns the topmost node at document point (x, y) honoring
+// pointer-events and visibility, and the point in the node's border-box
+// coordinates.
+func (t *Tree) HitTest(x, y float64) (*dom.Node, geom.Point) {
+	b, lp, inner := t.hitBox(x, y)
+	if inner != nil {
+		return inner, lp
+	}
+	if b == nil {
+		if t != nil && t.doc != nil {
+			if de := t.doc.DocumentElement(); de != nil {
+				return de, geom.Pt(x, y)
+			}
+		}
+		return nil, geom.Point{}
+	}
+	return nodeOf(b), lp
+}
+
+// nodeOf returns the DOM element for a box (the parent element for text and
+// anonymous boxes, the originating element for pseudo-elements).
+func nodeOf(b *Box) *dom.Node {
+	for x := b; x != nil; x = x.Parent {
+		if x.Node != nil && !x.anon {
+			n := x.Node
+			if n.Type == dom.TextNode {
+				if p := n.ParentElement(); p != nil {
+					return p
+				}
+				continue
+			}
+			return n
+		}
+	}
+	return nil
+}
+
+func (t *Tree) hitBox(x, y float64) (*Box, geom.Point, *dom.Node) {
+	if t == nil || t.dl == nil || !finite(x) || !finite(y) {
+		return nil, geom.Point{}, nil
+	}
+	gen := t.queryGen()
+	pt := geom.Pt(x, y)
+	items := t.dl.items
+	for i := len(items) - 1; i >= 0; i-- {
+		it := &items[i]
+		if !it.hit || it.box == nil {
+			continue
+		}
+		b := it.box
+		if it.kind == dText {
+			cs := it.fr.style
+			if cs == nil || cs.Visibility != css.VisibilityVisible || cs.PointerEvents == css.PointerEventsNone {
+				continue
+			}
+		} else if !hittable(b) {
+			continue
+		}
+		inv, ok := it.sp.worldMatrix(gen).Invert()
+		if !ok {
+			continue
+		}
+		lp := inv.Apply(pt)
+		if !rectContains(it.rect, lp) {
+			continue
+		}
+		if it.kind == dBox || it.kind == dReplaced {
+			radii := borderRadii(b.Style, b.W, b.H)
+			if !radii.IsZero() && !inRoundRect(it.rect, radii, lp) {
+				continue
+			}
+		}
+		if !t.inClipChain(it.clip, pt, gen) {
+			continue
+		}
+		local := geom.Pt(lp.X-b.ax, lp.Y-b.ay)
+		if it.kind == dReplaced && b.repl != nil && b.repl.kind == replSVG && SVGHitTest != nil && b.Node != nil {
+			g := makeGeom(b.Style, borderRect(b), b.border, b.padding)
+			if n := SVGHitTest(b.Node, t.r, g.content, lp); n != nil {
+				return b, local, n
+			}
+		}
+		return b, local, nil
+	}
+	return nil, geom.Point{}, nil
+}
+
+func rectContains(r geom.Rect, p geom.Point) bool {
+	return p.X >= r.Min.X && p.X < r.Max.X && p.Y >= r.Min.Y && p.Y < r.Max.Y
+}
+
+// inRoundRect tests p against a rounded rectangle.
+func inRoundRect(r geom.Rect, radii gfx.CornerRadii, p geom.Point) bool {
+	corners := [4]struct{ cx, cy, sx, sy float64 }{
+		{r.Min.X + radii[0].X, r.Min.Y + radii[0].Y, -1, -1},
+		{r.Max.X - radii[1].X, r.Min.Y + radii[1].Y, 1, -1},
+		{r.Max.X - radii[2].X, r.Max.Y - radii[2].Y, 1, 1},
+		{r.Min.X + radii[3].X, r.Max.Y - radii[3].Y, -1, 1},
+	}
+	for i, c := range corners {
+		rx, ry := radii[i].X, radii[i].Y
+		if rx <= 0 || ry <= 0 {
+			continue
+		}
+		dx, dy := (p.X-c.cx)*c.sx, (p.Y-c.cy)*c.sy
+		if dx > 0 && dy > 0 {
+			if (dx*dx)/(rx*rx)+(dy*dy)/(ry*ry) > 1 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (t *Tree) inClipChain(c *clipNode, pt geom.Point, gen int) bool {
+	for n := 0; c != nil && n < 1024; c, n = c.parent, n+1 {
+		inv, ok := c.sp.worldMatrix(gen).Invert()
+		if !ok {
+			return false
+		}
+		lp := inv.Apply(pt)
+		if !rectContains(c.rect, lp) {
+			return false
+		}
+		if !c.radii.IsZero() && !inRoundRect(c.rect, c.radii, lp) {
+			return false
+		}
+	}
+	return true
+}
+
+// CursorAt returns the CSS cursor keyword for the point (document coords).
+func (t *Tree) CursorAt(x, y float64) string {
+	b, _, inner := t.hitBox(x, y)
+	if b == nil {
+		return "default"
+	}
+	var cs *css.ComputedStyle
+	if inner != nil && t.r != nil {
+		cs = t.r.Style(inner)
+	}
+	if cs == nil {
+		cs = b.Style
+		if b.kind == kindText && b.Parent != nil {
+			cs = b.Style
+		}
+	}
+	k := cs.Cursor.Kind
+	if k != css.CursorKindAuto {
+		return k.String()
+	}
+	for n := nodeOf(b); n != nil; n = n.ParentElement() {
+		if n.IsLink() {
+			return "pointer"
+		}
+	}
+	if b.kind == kindText {
+		return "text"
+	}
+	if b.repl != nil && (b.repl.kind == replTextInput || b.repl.kind == replTextarea) {
+		return "text"
+	}
+	return "default"
+}
+
+// LinkAt returns the link element (a/area with href) at the point.
+func (t *Tree) LinkAt(x, y float64) *dom.Node {
+	b, _, inner := t.hitBox(x, y)
+	var n *dom.Node
+	if inner != nil {
+		n = inner
+	} else if b != nil {
+		n = nodeOf(b)
+	}
+	for ; n != nil; n = n.Parent {
+		if n.Type == dom.ElementNode && n.IsLink() {
+			return n
+		}
+	}
+	return nil
+}
+
+// ensure math is used
+var _ = math.Abs

@@ -1,0 +1,483 @@
+package layout
+
+import (
+	"image"
+	"math"
+	"strconv"
+	"strings"
+
+	"browser/css"
+	"browser/gfx"
+	"browser/internal/geom"
+	"browser/layout/fc"
+)
+
+var (
+	ctlBorder = css.Color{R: 118, G: 118, B: 118, A: 255}
+	ctlAccent = css.Color{R: 0, G: 117, B: 255, A: 255}
+	ctlWhite  = css.Color{R: 255, G: 255, B: 255, A: 255}
+	ctlFace   = css.Color{R: 239, G: 239, B: 239, A: 255}
+	ctlTrack  = css.Color{R: 239, G: 239, B: 239, A: 255}
+	ctlGray   = css.Color{R: 169, G: 169, B: 169, A: 255}
+)
+
+// objectRect computes the destination rect of replaced content with
+// natural size nw×nh inside content box r (object-fit, object-position).
+func objectRect(cs *css.ComputedStyle, r geom.Rect, nw, nh float64) geom.Rect {
+	cw, ch := r.W(), r.H()
+	if !(nw > 0) || !(nh > 0) {
+		return r
+	}
+	w, h := cw, ch
+	switch cs.ObjectFit {
+	case css.ObjectFitContain, css.ObjectFitCover:
+		s := math.Min(cw/nw, ch/nh)
+		if cs.ObjectFit == css.ObjectFitCover {
+			s = math.Max(cw/nw, ch/nh)
+		}
+		w, h = nw*s, nh*s
+	case css.ObjectFitNone:
+		w, h = nw, nh
+	case css.ObjectFitScaleDown:
+		s := math.Min(1, math.Min(cw/nw, ch/nh))
+		w, h = nw*s, nh*s
+	}
+	x := r.Min.X + posOffset(cs.ObjectPosition.X, cw-w)
+	y := r.Min.Y + posOffset(cs.ObjectPosition.Y, ch-h)
+	return geom.RectXYWH(x, y, w, h)
+}
+
+func imgRect(img image.Image) geom.Rect {
+	b := img.Bounds()
+	return geom.Rect{Min: geom.Pt(float64(b.Min.X), float64(b.Min.Y)), Max: geom.Pt(float64(b.Max.X), float64(b.Max.Y))}
+}
+
+// paintReplaced paints the content of a replaced box.
+func (p *painter) paintReplaced(b *Box) {
+	r := b.repl
+	if r == nil {
+		return
+	}
+	cs := b.Style
+	g := makeGeom(cs, borderRect(b), b.border, b.padding)
+	content := g.content
+	smooth := cs.ImageRendering != css.ImageRenderingPixelated && cs.ImageRendering != css.ImageRenderingCrispEdges
+	p.c.Save()
+	defer p.c.Restore()
+	switch r.kind {
+	case replImage:
+		if r.img != nil {
+			p.clipContent(g)
+			dst := objectRect(cs, content, r.natW, r.natH)
+			p.c.DrawImage(r.img, imgRect(r.img), dst, smooth)
+			return
+		}
+		if r.svgDoc != nil && RenderSVGDocument != nil {
+			p.clipContent(g)
+			dst := objectRect(cs, content, r.natW, r.natH)
+			s := p.deviceScale()
+			w, h := int(math.Ceil(dst.W()*s)), int(math.Ceil(dst.H()*s))
+			if w > 0 && h > 0 && w*h <= 16<<20 {
+				if img := RenderSVGDocument(r.svgDoc, w, h, p.t.res); img != nil {
+					p.c.DrawImage(img, imgRect(img), dst, true)
+				}
+			}
+			return
+		}
+		p.paintBrokenImage(b, content)
+	case replCanvas:
+		if p.t.res != nil {
+			if img := p.t.res.Canvas(b.Node); img != nil && !img.Rect.Empty() {
+				p.clipContent(g)
+				dst := objectRect(cs, content, float64(img.Rect.Dx()), float64(img.Rect.Dy()))
+				p.c.DrawImage(img, imgRect(img), dst, smooth)
+			}
+		}
+	case replSVG:
+		if RenderSVG != nil && b.Node != nil {
+			p.clipContent(g)
+			RenderSVG(p.c, b.Node, p.t.r, p.t.res, content)
+		}
+	case replVideo:
+		p.c.FillRect(content, solid(css.Color{A: 255}))
+		if r.img != nil {
+			dst := objectRect(cs, content, r.natW, r.natH)
+			p.c.DrawImage(r.img, imgRect(r.img), dst, smooth)
+		} else {
+			// play symbol
+			cx, cy := content.Min.X+content.W()/2, content.Min.Y+content.H()/2
+			s := math.Min(20, math.Min(content.W(), content.H())/4)
+			path := gfx.NewPath()
+			path.MoveTo(cx-s*0.6, cy-s)
+			path.LineTo(cx+s, cy)
+			path.LineTo(cx-s*0.6, cy+s)
+			path.Close()
+			p.c.Fill(path, gfx.NonZero, solid(css.Color{R: 200, G: 200, B: 200, A: 255}))
+		}
+	case replIframe, replEmbed:
+		p.c.FillRect(content, solid(css.Color{R: 255, G: 255, B: 255, A: 255}))
+	case replAudio:
+		p.c.FillRect(content, solid(css.Color{R: 241, G: 243, B: 244, A: 255}))
+	case replTextInput:
+		p.clipContent(g)
+		p.paintInputText(b, content, r.label, r.isPlace, false)
+	case replTextarea:
+		p.clipContent(g)
+		p.paintInputText(b, content, r.label, r.isPlace, true)
+	case replButton, replFile:
+		p.clipContent(g)
+		label := r.label
+		if r.kind == replFile {
+			bw := p.labelWidth(cs, "Choose File") + 12
+			bh := math.Min(content.H(), 21)
+			br := geom.RectXYWH(content.Min.X, content.Min.Y+(content.H()-bh)/2, bw, bh)
+			p.c.Fill(roundRectPath(br, gfx.UniformRadii(2)), gfx.NonZero, solid(ctlFace))
+			p.ring(br, gfx.UniformRadii(2), insetRect(br, edges(1)), gfx.UniformRadii(1), solid(ctlBorder))
+			p.textCentered(cs, "Choose File", br, cs.Color)
+			p.textLeft(cs, label, geom.Rect{Min: geom.Pt(br.Max.X+4, content.Min.Y), Max: content.Max}, cs.Color)
+			return
+		}
+		switch cs.TextAlign {
+		case css.TextAlignLeft, css.TextAlignStart:
+			p.textLeft(cs, label, content, cs.Color)
+		default:
+			p.textCentered(cs, label, content, cs.Color)
+		}
+	case replCheckbox:
+		p.paintCheckbox(b, content)
+	case replRadio:
+		p.paintRadio(b, content)
+	case replRange:
+		p.paintRange(b, content)
+	case replColor:
+		v := "#000000"
+		if b.Node != nil {
+			if s := b.Node.Value(); s != "" {
+				v = s
+			}
+		}
+		col, ok := css.ParseColor(v)
+		if !ok {
+			col = css.Color{A: 255}
+		}
+		sw := insetRect(content, edges(2))
+		p.c.FillRect(sw, solid(col))
+		p.ring(sw, gfx.CornerRadii{}, insetRect(sw, edges(1)), gfx.CornerRadii{}, solid(ctlBorder))
+	case replSelect:
+		p.clipContent(g)
+		arrowW := 16.0
+		tr := content
+		tr.Max.X = math.Max(tr.Min.X, tr.Max.X-arrowW)
+		p.textLeft(cs, r.label, tr, cs.Color)
+		cx := content.Max.X - arrowW/2
+		cy := content.Min.Y + content.H()/2
+		path := gfx.NewPath()
+		path.MoveTo(cx-4, cy-2)
+		path.LineTo(cx, cy+2)
+		path.LineTo(cx+4, cy-2)
+		p.c.Stroke(path, gfx.StrokeStyle{Width: 1.5, Cap: gfx.RoundCap, Join: gfx.RoundJoin}, solid(cs.Color))
+	case replMeter, replProgress:
+		p.paintMeter(b, content)
+	}
+}
+
+func edges(v float64) fc.Edges { return fc.Edges{Top: v, Right: v, Bottom: v, Left: v} }
+
+func (p *painter) clipContent(g boxGeom) {
+	if g.rContent.IsZero() {
+		p.c.ClipRect(g.content)
+	} else {
+		p.c.ClipPath(roundRectPath(g.content, g.rContent), gfx.NonZero)
+	}
+}
+
+func (p *painter) textLeft(cs *css.ComputedStyle, s string, r geom.Rect, col css.Color) {
+	if s == "" || p.t.lc == nil {
+		return
+	}
+	f := p.t.lc.font(cs)
+	y := r.Min.Y + (r.H()-(f.ascent+f.descent))/2 + f.ascent
+	p.drawLabel(cs, s, r.Min.X, y, col)
+}
+
+func (p *painter) textCentered(cs *css.ComputedStyle, s string, r geom.Rect, col css.Color) {
+	if s == "" || p.t.lc == nil {
+		return
+	}
+	f := p.t.lc.font(cs)
+	w := p.labelWidth(cs, s)
+	y := r.Min.Y + (r.H()-(f.ascent+f.descent))/2 + f.ascent
+	p.drawLabel(cs, s, r.Min.X+(r.W()-w)/2, y, col)
+}
+
+func (p *painter) paintInputText(b *Box, r geom.Rect, label string, placeholder, multi bool) {
+	cs := b.Style
+	col := cs.Color
+	if placeholder {
+		col = ctlGray
+		if b.Node != nil {
+			if ps := p.t.r.PseudoStyle(b.Node, css.PseudoPlaceholder); ps != nil {
+				col = ps.Color
+			}
+		}
+	}
+	if !multi {
+		x := r.Min.X
+		switch cs.TextAlign {
+		case css.TextAlignCenter:
+			x += (r.W() - p.labelWidth(cs, label)) / 2
+		case css.TextAlignRight, css.TextAlignEnd:
+			x += r.W() - p.labelWidth(cs, label)
+		}
+		p.textLeft(cs, label, geom.Rect{Min: geom.Pt(x, r.Min.Y), Max: r.Max}, col)
+		return
+	}
+	if p.t.lc == nil {
+		return
+	}
+	f := p.t.lc.font(cs)
+	lh := p.t.lc.lineHeight(cs, f)
+	y := r.Min.Y + (lh-(f.ascent+f.descent))/2 + f.ascent
+	for _, line := range wrapText(p, cs, label, r.W()) {
+		if y-f.ascent > r.Max.Y {
+			break
+		}
+		p.drawLabel(cs, line, r.Min.X, y, col)
+		y += lh
+	}
+}
+
+// wrapText splits s into lines at newlines and (greedily) at spaces.
+func wrapText(p *painter, cs *css.ComputedStyle, s string, w float64) []string {
+	var out []string
+	for _, para := range strings.Split(s, "\n") {
+		words := strings.SplitAfter(para, " ")
+		line := ""
+		for _, wd := range words {
+			if line != "" && p.labelWidth(cs, strings.TrimRight(line+wd, " ")) > w {
+				out = append(out, line)
+				line = ""
+			}
+			line += wd
+		}
+		out = append(out, line)
+		if len(out) > 10000 {
+			break
+		}
+	}
+	return out
+}
+
+func (p *painter) paintBrokenImage(b *Box, r geom.Rect) {
+	rp := b.repl
+	cs := b.Style
+	if rp.alt == "" {
+		return
+	}
+	if r.W() >= 16 && r.H() >= 16 {
+		p.ring(r, gfx.CornerRadii{}, insetRect(r, edges(1)), gfx.CornerRadii{}, solid(ctlGray))
+	}
+	alt := rp.alt
+	if alt == "\x00" {
+		alt = ""
+	}
+	if alt == "" {
+		return
+	}
+	p.c.ClipRect(r)
+	if p.t.lc == nil {
+		return
+	}
+	f := p.t.lc.font(cs)
+	p.drawLabel(cs, alt, r.Min.X+2, r.Min.Y+2+f.ascent, cs.Color)
+}
+
+func (p *painter) checked(b *Box) bool {
+	return b.Node != nil && b.Node.Checked()
+}
+
+func (p *painter) paintCheckbox(b *Box, r geom.Rect) {
+	s := math.Min(r.W(), r.H())
+	if s <= 0 {
+		return
+	}
+	box := geom.RectXYWH(r.Min.X+(r.W()-s)/2, r.Min.Y+(r.H()-s)/2, s, s)
+	radii := gfx.UniformRadii(math.Min(2, s/4))
+	accent := accentOf(b.Style)
+	if p.checked(b) {
+		p.c.Fill(roundRectPath(box, radii), gfx.NonZero, solid(accent))
+		path := gfx.NewPath()
+		path.MoveTo(box.Min.X+s*0.22, box.Min.Y+s*0.52)
+		path.LineTo(box.Min.X+s*0.42, box.Min.Y+s*0.72)
+		path.LineTo(box.Min.X+s*0.78, box.Min.Y+s*0.3)
+		p.c.Stroke(path, gfx.StrokeStyle{Width: math.Max(1.5, s*0.14), Cap: gfx.ButtCap, Join: gfx.MiterJoin, MiterLimit: 4}, solid(ctlWhite))
+		return
+	}
+	p.c.Fill(roundRectPath(box, radii), gfx.NonZero, solid(ctlWhite))
+	p.ring(box, radii, insetRect(box, edges(1)), gfx.UniformRadii(math.Max(0, radii[0].X-1)), solid(ctlBorder))
+}
+
+func accentOf(cs *css.ComputedStyle) css.Color {
+	if !cs.AccentColor.Auto {
+		return cs.AccentColor.Color
+	}
+	return ctlAccent
+}
+
+func (p *painter) paintRadio(b *Box, r geom.Rect) {
+	s := math.Min(r.W(), r.H())
+	if s <= 0 {
+		return
+	}
+	cx, cy := r.Min.X+r.W()/2, r.Min.Y+r.H()/2
+	accent := accentOf(b.Style)
+	circle := func(rad float64) *gfx.Path {
+		path := gfx.NewPath()
+		path.Circle(cx, cy, rad)
+		return path
+	}
+	if p.checked(b) {
+		p.c.Fill(circle(s/2), gfx.NonZero, solid(accent))
+		p.c.Fill(circle(s/2-1.5), gfx.NonZero, solid(ctlWhite))
+		p.c.Fill(circle(s/2-3.5), gfx.NonZero, solid(accent))
+		return
+	}
+	p.c.Fill(circle(s/2), gfx.NonZero, solid(ctlBorder))
+	p.c.Fill(circle(s/2-1), gfx.NonZero, solid(ctlWhite))
+}
+
+func attrFloat(b *Box, name string, def float64) float64 {
+	if b.Node == nil {
+		return def
+	}
+	v, ok := b.Node.GetAttribute(name)
+	if !ok {
+		return def
+	}
+	f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+	if err != nil || !finite(f) {
+		return def
+	}
+	return f
+}
+
+func (p *painter) paintRange(b *Box, r geom.Rect) {
+	mn := attrFloat(b, "min", 0)
+	mx := attrFloat(b, "max", 100)
+	if mx < mn {
+		mx = mn
+	}
+	val := (mn + mx) / 2
+	if b.Node != nil {
+		if f, err := strconv.ParseFloat(strings.TrimSpace(b.Node.Value()), 64); err == nil && finite(f) {
+			val = f
+		}
+	}
+	val = math.Max(mn, math.Min(mx, val))
+	t := 0.5
+	if mx > mn {
+		t = (val - mn) / (mx - mn)
+	}
+	cy := r.Min.Y + r.H()/2
+	th := 4.0
+	tr := geom.Rect{Min: geom.Pt(r.Min.X, cy-th/2), Max: geom.Pt(r.Max.X, cy+th/2)}
+	p.c.Fill(roundRectPath(tr, gfx.UniformRadii(2)), gfx.NonZero, solid(ctlTrack))
+	p.ring(tr, gfx.UniformRadii(2), insetRect(tr, edges(1)), gfx.UniformRadii(1), solid(css.Color{R: 178, G: 178, B: 178, A: 255}))
+	accent := accentOf(b.Style)
+	tx := r.Min.X + 8 + (r.W()-16)*t
+	filled := geom.Rect{Min: tr.Min, Max: geom.Pt(tx, tr.Max.Y)}
+	p.c.Fill(roundRectPath(filled, gfx.UniformRadii(2)), gfx.NonZero, solid(accent))
+	path := gfx.NewPath()
+	path.Circle(tx, cy, 8)
+	p.c.Fill(path, gfx.NonZero, solid(accent))
+}
+
+func (p *painter) paintMeter(b *Box, r geom.Rect) {
+	mn := attrFloat(b, "min", 0)
+	mx := attrFloat(b, "max", 1)
+	if mx <= mn {
+		mx = mn + 1
+	}
+	val := attrFloat(b, "value", mn)
+	t := math.Max(0, math.Min(1, (val-mn)/(mx-mn)))
+	radii := gfx.UniformRadii(math.Min(r.H()/2, 5))
+	p.c.Fill(roundRectPath(r, radii), gfx.NonZero, solid(css.Color{R: 230, G: 230, B: 230, A: 255}))
+	col := css.Color{R: 16, G: 160, B: 16, A: 255}
+	if b.repl.kind == replProgress {
+		col = accentOf(b.Style)
+	}
+	fr := geom.Rect{Min: r.Min, Max: geom.Pt(r.Min.X+r.W()*t, r.Max.Y)}
+	if !fr.Empty() {
+		p.c.Save()
+		p.c.ClipRect(fr)
+		p.c.Fill(roundRectPath(r, radii), gfx.NonZero, solid(col))
+		p.c.Restore()
+	}
+}
+
+// ---------------------------------------------------------------------------
+// scrollbars (overlay style: they do not take layout space)
+
+const scrollbarW = 8.0
+
+func (p *painter) paintScrollbars(b *Box) {
+	if b == nil {
+		p.paintViewportScrollbars()
+		return
+	}
+	cs := b.Style
+	pad, _ := paddingBoxClip(b)
+	cw, ch := pad.W(), pad.H()
+	sw, sh := math.Max(b.scrollW, cw), math.Max(b.scrollH, ch)
+	showY := cs.OverflowY == css.OverflowScroll || (cs.OverflowY == css.OverflowAuto && sh > ch+0.5)
+	showX := cs.OverflowX == css.OverflowScroll || (cs.OverflowX == css.OverflowAuto && sw > cw+0.5)
+	p.drawBars(pad, sw, sh, b.scrollX, b.scrollY, showX, showY)
+}
+
+func (p *painter) drawBars(pad geom.Rect, sw, sh, sx, sy float64, showX, showY bool) {
+	cw, ch := pad.W(), pad.H()
+	thumbCol := css.Color{R: 0, G: 0, B: 0, A: 110}
+	trackCol := css.Color{R: 0, G: 0, B: 0, A: 18}
+	if showY && ch > 2*scrollbarW {
+		track := geom.Rect{Min: geom.Pt(pad.Max.X-scrollbarW, pad.Min.Y), Max: geom.Pt(pad.Max.X, pad.Max.Y)}
+		p.c.FillRect(track, solid(trackCol))
+		th := math.Max(20, ch*ch/sh)
+		ty := 0.0
+		if sh > ch {
+			ty = (ch - th) * sy / (sh - ch)
+		}
+		thumb := geom.RectXYWH(track.Min.X+1.5, pad.Min.Y+ty+1.5, scrollbarW-3, th-3)
+		p.c.Fill(roundRectPath(thumb, gfx.UniformRadii((scrollbarW-3)/2)), gfx.NonZero, solid(thumbCol))
+	}
+	if showX && cw > 2*scrollbarW {
+		track := geom.Rect{Min: geom.Pt(pad.Min.X, pad.Max.Y-scrollbarW), Max: geom.Pt(pad.Max.X, pad.Max.Y)}
+		p.c.FillRect(track, solid(trackCol))
+		tw := math.Max(20, cw*cw/sw)
+		tx := 0.0
+		if sw > cw {
+			tx = (cw - tw) * sx / (sw - cw)
+		}
+		thumb := geom.RectXYWH(pad.Min.X+tx+1.5, track.Min.Y+1.5, tw-3, scrollbarW-3)
+		p.c.Fill(roundRectPath(thumb, gfx.UniformRadii((scrollbarW-3)/2)), gfx.NonZero, solid(thumbCol))
+	}
+}
+
+// paintViewportScrollbars paints the root scroller's scrollbars (in the
+// fixed spatial node, i.e. viewport coordinates offset by the scroll).
+func (p *painter) paintViewportScrollbars() {
+	t := p.t
+	if t.Root == nil {
+		return
+	}
+	cs := t.Root.Style
+	showY := t.docH > t.vp.H+0.5 && cs.OverflowY != css.OverflowHidden && cs.OverflowY != css.OverflowClip
+	showX := t.docW > t.vp.W+0.5 && cs.OverflowX != css.OverflowHidden && cs.OverflowX != css.OverflowClip
+	if cs.OverflowY == css.OverflowScroll {
+		showY = true
+	}
+	if !showX && !showY {
+		return
+	}
+	pad := geom.RectXYWH(0, 0, t.vp.W, t.vp.H)
+	p.drawBars(pad, t.docW, t.docH, t.scrollX, t.scrollY, showX, showY)
+}

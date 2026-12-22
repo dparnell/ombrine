@@ -1,0 +1,625 @@
+package layout
+
+import (
+	"math"
+
+	"browser/css"
+	"browser/gfx/text"
+	"browser/layout/fc"
+)
+
+// vnode is an inline box (or the root inline box / an atomic inline) taking
+// part in vertical alignment on one line.
+type vnode struct {
+	item   int // open item index (-1 root), or atomic item index
+	atomic bool
+	parent int
+	font   *fontInfo
+	lh     float64
+	top    float64 // layout bounds relative to own baseline
+	bot    float64
+	shift  float64 // baseline offset from parent baseline (positive down)
+	tb     int     // 1 = top aligned, 2 = bottom aligned
+	abs    float64 // baseline relative to root baseline
+	x0, x1 float64 // horizontal extent on the line
+	hasX   bool
+	start  bool
+	end    bool
+	openX  float64
+	closeX float64
+}
+
+// finish finalizes one line: trims trailing spaces, orders and positions
+// the parts, computes vertical alignment, applies text-align and emits
+// fragments.
+func (lb *lineBreaker) finish(parts []part, left, ind, avail float64, lastLine, hasContent bool) {
+	d := lb.d
+	items := d.items
+	para := d.para
+	// 1. trim trailing hangable spaces
+	for k := len(parts) - 1; k >= 0; k-- {
+		p := &parts[k]
+		it := &items[p.it]
+		if it.kind == itClose || it.kind == itFloat || it.kind == itAbs || it.kind == itBR || it.kind == itOpen {
+			continue
+		}
+		if it.kind != itText {
+			break
+		}
+		hang := it.ws == css.WhiteSpaceCollapseCollapse || it.ws == css.WhiteSpaceCollapsePreserveBreaks || (it.ws == css.WhiteSpaceCollapsePreserve && !it.nowrap)
+		if !hang {
+			break
+		}
+		for p.to > p.from && (para[p.to-1] == ' ' || para[p.to-1] == '\n' || (it.ws == css.WhiteSpaceCollapsePreserve && para[p.to-1] == '\t')) {
+			p.to--
+		}
+		if p.to > p.from {
+			break
+		}
+	}
+	// 2. widths
+	total := 0.0
+	for k := range parts {
+		p := &parts[k]
+		it := &items[p.it]
+		switch it.kind {
+		case itText:
+			p.w = it.textWidth(p.from, p.to)
+		case itOpen, itClose:
+			p.w = it.edge
+		case itAtomic:
+			p.w = it.w
+		default:
+			p.w = 0
+		}
+		total += p.w
+	}
+	// 3. visual order
+	order := make([]int, len(parts))
+	for k := range order {
+		order[k] = k
+	}
+	if d.hasBidi {
+		order = bidiOrder(parts, items, d.rtl)
+	}
+	// 4. alignment
+	cs := lb.root.Style
+	rtl := cs.Direction == css.DirectionRtl
+	align := cs.TextAlign
+	if lastLine {
+		switch cs.TextAlignLast {
+		case css.TextAlignLastStart:
+			align = css.TextAlignStart
+		case css.TextAlignLastEnd:
+			align = css.TextAlignEnd
+		case css.TextAlignLastLeft:
+			align = css.TextAlignLeft
+		case css.TextAlignLastRight:
+			align = css.TextAlignRight
+		case css.TextAlignLastCenter:
+			align = css.TextAlignCenter
+		case css.TextAlignLastJustify:
+			align = css.TextAlignJustify
+		default:
+			if align == css.TextAlignJustify {
+				align = css.TextAlignStart
+			}
+		}
+	}
+	free := avail - total
+	offset := 0.0
+	justify := 0.0
+	switch align {
+	case css.TextAlignCenter, css.TextAlignWebkitCenter:
+		offset = free / 2
+	case css.TextAlignRight, css.TextAlignWebkitRight:
+		offset = free
+	case css.TextAlignEnd:
+		if !rtl {
+			offset = free
+		}
+	case css.TextAlignStart, css.TextAlignMatchParent:
+		if rtl {
+			offset = free
+		}
+	case css.TextAlignLeft, css.TextAlignWebkitLeft:
+	case css.TextAlignJustify:
+		if free > 0 {
+			n := 0
+			for _, k := range order {
+				p := parts[k]
+				if items[p.it].kind == itText {
+					for q := p.from; q < p.to; q++ {
+						if para[q] == ' ' {
+							n++
+						}
+					}
+				}
+			}
+			if n > 0 {
+				justify = free / float64(n)
+			} else if rtl {
+				offset = free
+			}
+		} else if rtl {
+			offset = free
+		}
+	}
+	if free < 0 && (align == css.TextAlignCenter || align == css.TextAlignRight || align == css.TextAlignEnd || (rtl && align != css.TextAlignLeft)) {
+		// overflowing lines start at the start edge
+		if !rtl {
+			offset = 0
+		}
+	}
+	startX := lb.cx + left + offset
+	if !rtl {
+		startX += ind
+	} else {
+		startX -= 0
+	}
+	// 5. x positions (visual order) with justification
+	x := startX
+	for _, k := range order {
+		p := &parts[k]
+		p.x = x
+		if justify > 0 && items[p.it].kind == itText {
+			n := 0
+			for q := p.from; q < p.to; q++ {
+				if para[q] == ' ' {
+					n++
+				}
+			}
+			p.w += justify * float64(n)
+		}
+		x += p.w
+	}
+	lineW := x - startX
+
+	// 6. vertical alignment
+	nodes := []vnode{{item: -1, parent: -1, font: lb.strut, lh: lb.strutH}}
+	lb.setBounds(&nodes[0], lb.root.Style)
+	stack := []int{0}
+	for _, oi := range lb.open {
+		n := vnode{item: oi, parent: stack[len(stack)-1]}
+		lb.initNode(&n)
+		lb.setShift(&n, nodes, items[oi].box.Style)
+		nodes = append(nodes, n)
+		stack = append(stack, len(nodes)-1)
+	}
+	partNode := make([]int, len(parts))
+	for k := range parts {
+		p := parts[k]
+		it := &items[p.it]
+		switch it.kind {
+		case itOpen:
+			n := vnode{item: p.it, parent: stack[len(stack)-1], start: true}
+			lb.initNode(&n)
+			lb.setShift(&n, nodes, it.box.Style)
+			nodes = append(nodes, n)
+			stack = append(stack, len(nodes)-1)
+			partNode[k] = len(nodes) - 1
+		case itClose:
+			top := stack[len(stack)-1]
+			if len(stack) > 1 && nodes[top].item >= 0 && items[nodes[top].item].box == it.box {
+				nodes[top].end = true
+				partNode[k] = top
+				stack = stack[:len(stack)-1]
+			} else {
+				partNode[k] = top
+			}
+		case itAtomic:
+			n := vnode{item: p.it, atomic: true, parent: stack[len(stack)-1]}
+			c := it.box
+			n.top = -it.ascent
+			n.bot = c.marginBoxH() - it.ascent
+			n.font = nodes[n.parent].font
+			lb.setShift(&n, nodes, c.Style)
+			nodes = append(nodes, n)
+			partNode[k] = len(nodes) - 1
+		default:
+			partNode[k] = stack[len(stack)-1]
+		}
+	}
+	// carried-open boxes for the next line
+	lb.open = lb.open[:0]
+	for _, ni := range stack[1:] {
+		lb.open = append(lb.open, nodes[ni].item)
+	}
+	// absolute baselines (parents precede children)
+	for k := 1; k < len(nodes); k++ {
+		n := &nodes[k]
+		if n.tb != 0 {
+			n.abs = 0
+			continue
+		}
+		n.abs = nodes[n.parent].abs + n.shift
+	}
+	inTB := func(k int) int {
+		for ; k > 0; k = nodes[k].parent {
+			if nodes[k].tb != 0 {
+				return k
+			}
+		}
+		return -1
+	}
+	lineTop, lineBot := math.Inf(1), math.Inf(-1)
+	if hasContent {
+		for k := range nodes {
+			if inTB(k) >= 0 {
+				continue
+			}
+			lineTop = math.Min(lineTop, nodes[k].abs+nodes[k].top)
+			lineBot = math.Max(lineBot, nodes[k].abs+nodes[k].bot)
+		}
+	}
+	if math.IsInf(lineTop, 1) {
+		lineTop, lineBot = 0, 0
+	}
+	for k := range nodes {
+		if nodes[k].tb == 0 {
+			continue
+		}
+		sTop, sBot := math.Inf(1), math.Inf(-1)
+		for j := range nodes {
+			if j == k || isDesc(nodes, j, k) {
+				rel := nodes[j].abs
+				if j != k {
+					rel = relTo(nodes, j, k)
+				}
+				sTop = math.Min(sTop, rel+nodes[j].top)
+				sBot = math.Max(sBot, rel+nodes[j].bot)
+			}
+		}
+		h := sBot - sTop
+		if lineBot-lineTop < h {
+			if nodes[k].tb == 1 {
+				lineBot = lineTop + h
+			} else {
+				lineTop = lineBot - h
+			}
+		}
+		if nodes[k].tb == 1 {
+			nodes[k].abs = lineTop - sTop
+		} else {
+			nodes[k].abs = lineBot - sBot
+		}
+		for j := range nodes {
+			if isDesc(nodes, j, k) {
+				nodes[j].abs = nodes[k].abs + relTo(nodes, j, k)
+			}
+		}
+	}
+	if !hasContent {
+		lineTop, lineBot = 0, 0
+	}
+	lineH := lineBot - lineTop
+	lineY := lb.cy + lb.y    // line top (IFC coords)
+	baseY := lineY - lineTop // root baseline (IFC coords)
+
+	ln := &lineBox{x: lb.cx + left, y: lineY, w: avail + ind, h: lineH, baseline: baseY, width: lineW, hasContent: hasContent}
+	// 7. fragments
+	for k := range parts {
+		p := parts[k]
+		ni := partNode[k]
+		n := &nodes[ni]
+		it := &items[p.it]
+		switch it.kind {
+		case itOpen:
+			n.openX = p.x
+		case itClose:
+			n.closeX = p.x + p.w
+		}
+		// extend ranges of node and ancestors
+		x0, x1 := p.x, p.x+p.w
+		for j := ni; j > 0; j = nodes[j].parent {
+			nd := &nodes[j]
+			if !nd.hasX {
+				nd.x0, nd.x1, nd.hasX = x0, x1, true
+			} else {
+				nd.x0 = math.Min(nd.x0, x0)
+				nd.x1 = math.Max(nd.x1, x1)
+			}
+		}
+	}
+	// inline box fragments first (painted below their content)
+	for k := 1; k < len(nodes); k++ {
+		n := &nodes[k]
+		if n.atomic || n.item < 0 {
+			continue
+		}
+		it := &items[n.item]
+		b := it.box
+		x0, x1 := n.x0, n.x1
+		if !n.hasX {
+			x0, x1 = startX, startX
+		}
+		if n.start {
+			x0 = n.openX + b.margin.Left
+		}
+		if n.end {
+			x1 = n.closeX - b.margin.Right
+		}
+		f := n.font
+		base := baseY + n.abs
+		fr := &frag{kind: fragBox, box: b, x: x0, w: math.Max(0, x1-x0), font: f, style: b.Style,
+			y: base - f.ascent - b.padding.Top - b.border.Top, baseline: base, startEdge: n.start, endEdge: n.end}
+		fr.h = f.ascent + f.descent + b.padding.V() + b.border.V()
+		ln.frags = append(ln.frags, fr)
+	}
+	for _, k := range order {
+		p := parts[k]
+		it := &items[p.it]
+		n := &nodes[partNode[k]]
+		switch it.kind {
+		case itText:
+			if p.to <= p.from {
+				continue
+			}
+			f := it.font
+			base := baseY + n.abs
+			g := sliceGlyphs(it, p.from, p.to, it.level%2 == 1)
+			if justify > 0 {
+				g = justifyGlyphs(g, para[it.start:], justify)
+			}
+			fr := &frag{kind: fragText, box: it.box, x: p.x, w: p.w, y: base - f.ascent, h: f.ascent + f.descent,
+				baseline: base, glyphs: g, font: f, style: it.style, decos: it.decos, level: it.level}
+			ln.frags = append(ln.frags, fr)
+		case itAtomic:
+			c := it.box
+			base := baseY + n.abs
+			top := base + n.top // margin-box top
+			ox, oy := inlineOrigin(c.Parent, lb.root)
+			c.X = p.x + c.margin.Left - ox
+			c.Y = top + c.margin.Top - oy
+			lb.l.applyRelative(c, lb.cw, lb.cbH)
+			ln.frags = append(ln.frags, &frag{kind: fragAtomic, box: c, x: p.x, w: p.w, y: top, h: c.marginBoxH(), baseline: base})
+		case itAbs:
+			c := it.box
+			ox, oy := inlineOrigin(c.Parent, lb.root)
+			c.staticX = p.x - ox
+			c.staticY = lineY - oy
+			if c.Style.Display.Outer == css.DisplayOuterBlock && hasContent && lb.l.absBlockStatic(c) {
+				// block-level abspos in inline content: static position is
+				// below the line
+				c.staticX = lb.cx - ox
+				c.staticY = lineY + lineH - oy
+			}
+			lb.l.registerAbs(c)
+		}
+	}
+	// ellipsis
+	if cs.TextOverflow == css.TextOverflowEllipsis && cs.OverflowX != css.OverflowVisible && lineW > avail+eps && !rtl {
+		lb.ellipsize(ln, lb.cx+left+ind+avail)
+	}
+	lb.lines = append(lb.lines, ln)
+	lb.y += lineH
+}
+
+func (lb *lineBreaker) initNode(n *vnode) {
+	it := &lb.d.items[n.item]
+	cs := it.box.Style
+	n.font = lb.l.font(cs)
+	n.lh = lb.l.lineHeight(cs, n.font)
+	lb.setBounds(n, cs)
+}
+
+func (lb *lineBreaker) setBounds(n *vnode, cs *css.ComputedStyle) {
+	f := n.font
+	hl := (n.lh - (f.ascent + f.descent)) / 2
+	n.top = -(f.ascent + hl)
+	n.bot = f.descent + hl
+}
+
+// setShift computes the baseline shift of n relative to its parent.
+func (lb *lineBreaker) setShift(n *vnode, nodes []vnode, cs *css.ComputedStyle) {
+	p := &nodes[n.parent]
+	pf := p.font
+	va := cs.VerticalAlign
+	switch va.Keyword {
+	case css.VerticalAlignKeywordBaseline:
+		n.shift = 0
+	case css.VerticalAlignKeywordSub:
+		n.shift = pf.size/5 + 1
+	case css.VerticalAlignKeywordSuper:
+		n.shift = -(pf.size/3 + 1)
+	case css.VerticalAlignKeywordTextTop:
+		n.shift = -pf.ascent - n.top
+	case css.VerticalAlignKeywordTextBottom:
+		n.shift = pf.descent - n.bot
+	case css.VerticalAlignKeywordMiddle:
+		n.shift = -pf.xHeight/2 - (n.top+n.bot)/2
+	case css.VerticalAlignKeywordTop:
+		n.tb = 1
+	case css.VerticalAlignKeywordBottom:
+		n.tb = 2
+	case css.VerticalAlignKeywordLength:
+		base := n.lh
+		if n.atomic {
+			base = lb.l.lineHeight(cs, lb.l.font(cs))
+		}
+		n.shift = -fc.LengthOr(va.Length, base, 0)
+	}
+}
+
+func isDesc(nodes []vnode, j, k int) bool {
+	for x := nodes[j].parent; x >= 0; x = nodes[x].parent {
+		if x == k {
+			return true
+		}
+	}
+	return false
+}
+
+// relTo returns node j's baseline relative to ancestor k's baseline.
+func relTo(nodes []vnode, j, k int) float64 {
+	r := 0.0
+	for x := j; x != k && x > 0; x = nodes[x].parent {
+		if nodes[x].tb != 0 && x != j {
+			break
+		}
+		r += nodes[x].shift
+	}
+	return r
+}
+
+// sliceGlyphs returns a copy of the glyphs of item text [from, to) rebased
+// to x=0, reversed for right-to-left runs.
+func sliceGlyphs(it *inlineItem, from, to int, rtl bool) text.Glyphs {
+	a, b := from-it.start, to-it.start
+	gs := it.glyphs
+	g0 := 0
+	for g0 < len(gs) && gs[g0].Cluster < a {
+		g0++
+	}
+	g1 := g0
+	for g1 < len(gs) && gs[g1].Cluster < b {
+		g1++
+	}
+	out := make(text.Glyphs, g1-g0)
+	copy(out, gs[g0:g1])
+	if rtl {
+		for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+			out[i], out[j] = out[j], out[i]
+		}
+	}
+	x := 0.0
+	for i := range out {
+		out[i].X = x
+		x += out[i].Advance
+	}
+	return out
+}
+
+// justifyGlyphs widens space glyphs by extra. s is the item text (clusters
+// index into it).
+func justifyGlyphs(g text.Glyphs, s string, extra float64) text.Glyphs {
+	x := 0.0
+	for i := range g {
+		c := g[i].Cluster
+		if c >= 0 && c < len(s) && s[c] == ' ' {
+			g[i].Advance += extra
+		}
+		g[i].X = x
+		x += g[i].Advance
+	}
+	return g
+}
+
+// bidiOrder returns the visual order of parts (UAX #9 L2).
+func bidiOrder(parts []part, items []inlineItem, rtl bool) []int {
+	n := len(parts)
+	order := make([]int, n)
+	levels := make([]uint8, n)
+	baseLevel := uint8(0)
+	if rtl {
+		baseLevel = 1
+	}
+	maxL, minOdd := uint8(0), uint8(255)
+	for k := range parts {
+		order[k] = k
+		it := &items[parts[k].it]
+		lv := it.level
+		if it.kind == itOpen || it.kind == itClose || it.kind == itFloat || it.kind == itAbs || it.kind == itBR {
+			// neutral zero-width parts take the level of a neighbour
+			lv = baseLevel
+			for j := k + 1; j < n; j++ {
+				jt := &items[parts[j].it]
+				if jt.kind == itText || jt.kind == itAtomic {
+					lv = jt.level
+					break
+				}
+			}
+			if it.kind == itClose {
+				for j := k - 1; j >= 0; j-- {
+					jt := &items[parts[j].it]
+					if jt.kind == itText || jt.kind == itAtomic {
+						lv = jt.level
+						break
+					}
+				}
+			}
+		}
+		levels[k] = lv
+		if lv > maxL {
+			maxL = lv
+		}
+		if lv%2 == 1 && lv < minOdd {
+			minOdd = lv
+		}
+	}
+	if minOdd == 255 {
+		return order
+	}
+	for lv := maxL; lv >= minOdd && lv > 0; lv-- {
+		for i := 0; i < n; {
+			if levels[order[i]] < lv {
+				i++
+				continue
+			}
+			j := i
+			for j < n && levels[order[j]] >= lv {
+				j++
+			}
+			for a, b := i, j-1; a < b; a, b = a+1, b-1 {
+				order[a], order[b] = order[b], order[a]
+			}
+			i = j
+		}
+	}
+	// open/close edges swap roles in reversed runs; keep it simple
+	return order
+}
+
+// ellipsize truncates the line so that it ends with an ellipsis at limit.
+func (lb *lineBreaker) ellipsize(ln *lineBox, limit float64) {
+	cs := lb.root.Style
+	f := lb.l.font(cs)
+	ell := "\u2026"
+	var eg text.Glyphs
+	if f.face != nil {
+		eg = text.Shape(f.face, f.size, ell, lb.l.shapeOpts(cs, false))
+	}
+	ew := eg.Width()
+	cut := limit - ew
+	var out []*frag
+	endX := ln.x
+	for _, fr := range ln.frags {
+		if fr.kind == fragBox {
+			if fr.x < cut {
+				if fr.x+fr.w > cut {
+					fr.w = cut - fr.x
+					fr.endEdge = false
+				}
+				out = append(out, fr)
+			}
+			continue
+		}
+		if fr.x+fr.w <= cut {
+			out = append(out, fr)
+			endX = math.Max(endX, fr.x+fr.w)
+			continue
+		}
+		if fr.kind == fragText && fr.x < cut {
+			var g text.Glyphs
+			w := 0.0
+			for _, gl := range fr.glyphs {
+				if fr.x+w+gl.Advance > cut {
+					break
+				}
+				g = append(g, gl)
+				w += gl.Advance
+			}
+			if len(g) > 0 {
+				nf := *fr
+				nf.glyphs = g
+				nf.w = w
+				out = append(out, &nf)
+				endX = math.Max(endX, fr.x+w)
+			}
+		}
+	}
+	base := ln.baseline
+	out = append(out, &frag{kind: fragText, box: lb.root, x: endX, w: ew, y: base - f.ascent, h: f.ascent + f.descent,
+		baseline: base, glyphs: eg, font: f, style: cs, gen: ell})
+	ln.frags = out
+}

@@ -1,0 +1,486 @@
+package layout
+
+import (
+	"math"
+
+	"browser/css"
+	"browser/layout/fc"
+	"browser/layout/flex"
+	"browser/layout/grid"
+	"browser/layout/table"
+)
+
+// layoutHook observes fc item layout calls (tests).
+var layoutHook func(b *Box, hit bool)
+
+// item adapts a Box to fc.Item.
+type item struct {
+	l *lctx
+	b *Box
+}
+
+func (it *item) Style() *css.ComputedStyle { return it.b.Style }
+
+func (it *item) ContentWidths(cbW float64) (float64, float64) { return it.l.contentWidths(it.b, cbW) }
+
+func (it *item) Layout(w, h, cbW, cbH float64) fc.Result {
+	l, b := it.l, it.b
+	kcbH := cbH
+	if !dependsOnCBH(b.Style) {
+		kcbH = -2 // the result does not depend on the containing block height
+	}
+	// memoized results: a measurement (h < 0) may reuse any cached entry;
+	// a sized layout only when the box tree is still in that state
+	for i := range b.lcache {
+		e := &b.lcache[i]
+		if e.gen == l.gen && e.w == w && e.h == h && e.cbW == cbW && e.cbH == kcbH {
+			if h < 0 || b.lcur == i+1 || l.overBudget() {
+				if layoutHook != nil {
+					layoutHook(b, true)
+				}
+				return fc.Result{Height: e.height, Baseline: e.base, LastBaseline: e.lastBase}
+			}
+		}
+	}
+	if layoutHook != nil {
+		layoutHook(b, false)
+	}
+	res := it.layout(w, h, cbW, cbH)
+	slot := 0
+	for i := range b.lcache {
+		if b.lcache[i].gen != l.gen {
+			slot = i
+			break
+		}
+		slot = (b.lcur) % len(b.lcache) // round robin after the current entry
+	}
+	b.lcache[slot] = layoutCacheEntry{gen: l.gen, w: w, h: h, cbW: cbW, cbH: kcbH, height: res.Height, base: res.Baseline, lastBase: res.LastBaseline}
+	b.lcur = slot + 1
+	return res
+}
+
+// dependsOnCBH reports whether a box's own sizes refer to its containing
+// block height.
+func dependsOnCBH(cs *css.ComputedStyle) bool {
+	return cs.Height.HasPercent() || cs.MinHeight.HasPercent() || cs.MaxHeight.HasPercent() ||
+		cs.Top.HasPercent() || cs.Bottom.HasPercent() || cs.FlexBasis.HasPercent()
+}
+
+func (it *item) layout(w, h, cbW, cbH float64) fc.Result {
+	l, b := it.l, it.b
+	b.lastCBW = cbW
+	l.resolveEdges(b, math.Max(cbW, 0))
+	b.W = clampf(math.Max(0, w))
+	if b.kind == kindReplaced && h < 0 {
+		// height from the used width and the ratio
+		r := l.natural(b)
+		bpw := b.border.H() + b.padding.H()
+		bph := b.border.V() + b.padding.V()
+		if sh, ok := l.specH(b, cbH); ok {
+			h = sh
+		} else if r.ratio > 0 || b.Style.AspectRatio.Ratio > 0 {
+			ratio := r.ratio
+			if b.Style.AspectRatio.Ratio > 0 {
+				ratio = b.Style.AspectRatio.Ratio
+			}
+			h = math.Max(0, b.W-bpw)/ratio + bph
+		} else {
+			_, h = l.replacedSize(b, cbW, cbH)
+		}
+		lo, hi := l.minMaxH(b, cbH)
+		h = fc.ClampSize(h, lo, hi)
+	}
+	l.layoutInside(b, nil, 0, 0, cbH, h)
+	res := fc.Result{Height: b.H, Baseline: math.NaN(), LastBaseline: math.NaN()}
+	if fb, ok := boxFirstBaseline(b); ok {
+		res.Baseline = fb
+	}
+	if lb, ok := boxLastBaseline(b); ok {
+		res.LastBaseline = lb
+	}
+	return res
+}
+
+func (it *item) SetPosition(x, y float64) { it.b.X, it.b.Y = x, y }
+
+func (it *item) AspectRatio() float64 {
+	b := it.b
+	if b.Style.AspectRatio.Ratio > 0 && (!b.Style.AspectRatio.Auto || b.kind != kindReplaced) {
+		return b.Style.AspectRatio.Ratio
+	}
+	if b.kind == kindReplaced {
+		r := it.l.natural(b)
+		if r.ratio > 0 {
+			return r.ratio
+		}
+	}
+	return b.Style.AspectRatio.Ratio
+}
+
+func (it *item) IsReplaced() bool { return it.b.kind == kindReplaced }
+
+func boxFirstBaseline(b *Box) (float64, bool) {
+	switch b.kind {
+	case kindFlex, kindGrid, kindTableWrapper:
+		return b.baseline, b.hasBase
+	case kindReplaced:
+		return 0, false
+	}
+	return firstBaseline(b)
+}
+
+func boxLastBaseline(b *Box) (float64, bool) {
+	switch b.kind {
+	case kindFlex, kindGrid, kindTableWrapper:
+		return b.baseline, b.hasBase
+	case kindReplaced:
+		return 0, false
+	}
+	return lastBaseline(b)
+}
+
+// fcItems returns the in-flow children of a flex/grid container as items.
+func (l *lctx) fcItems(b *Box) []fc.Item {
+	items := make([]fc.Item, 0, len(b.Kids))
+	for _, c := range b.Kids {
+		if c.abspos {
+			continue
+		}
+		items = append(items, &item{l: l, b: c})
+	}
+	return items
+}
+
+func (l *lctx) container(b *Box, cbH, forcedH float64) fc.Container {
+	defH, has := l.definiteContentH(b, cbH, forcedH)
+	bp := b.border.V() + b.padding.V()
+	lo, hi := l.minMaxH(b, cbH)
+	c := fc.Container{Style: b.Style, ContentW: b.contentW(), ContentH: -1, MinH: math.Max(0, lo-bp), MaxH: hi - bp,
+		OffsetX: b.contentX(), OffsetY: b.contentY()}
+	if has {
+		c.ContentH = defH
+	}
+	if c.MaxH < 0 {
+		c.MaxH = 0
+	}
+	return c
+}
+
+func (l *lctx) layoutFlex(b *Box, cbH, forcedH float64) {
+	c := l.container(b, cbH, forcedH)
+	for _, k := range b.Kids {
+		if k.abspos {
+			k.staticX, k.staticY = b.contentX(), b.contentY()
+			l.registerAbs(k)
+		}
+	}
+	res := flex.Layout(c, l.fcItems(b))
+	l.finishFC(b, res, cbH, forcedH)
+}
+
+func (l *lctx) layoutGrid(b *Box, cbH, forcedH float64) {
+	c := l.container(b, cbH, forcedH)
+	for _, k := range b.Kids {
+		if k.abspos {
+			k.staticX, k.staticY = b.contentX(), b.contentY()
+			l.registerAbs(k)
+		}
+	}
+	res := grid.Layout(c, l.fcItems(b))
+	l.finishFC(b, res, cbH, forcedH)
+}
+
+func (l *lctx) finishFC(b *Box, res fc.ContainerResult, cbH, forcedH float64) {
+	b.H = l.usedHeight(b, res.ContentH, cbH, forcedH)
+	if !math.IsNaN(res.Baseline) {
+		b.baseline = b.contentY() + res.Baseline
+		b.hasBase = true
+	}
+	cw := b.contentW()
+	ch := -1.0
+	if h, ok := l.definiteContentH(b, cbH, forcedH); ok {
+		ch = h
+	} else {
+		ch = b.contentH()
+	}
+	for _, k := range b.Kids {
+		if !k.abspos {
+			l.applyRelative(k, cw, ch)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// tables
+
+type tableResult struct {
+	res table.Result
+}
+
+func tableGrid(w *Box) *Box {
+	for _, c := range w.Kids {
+		if c.kind == kindTable {
+			return c
+		}
+	}
+	return nil
+}
+
+type cellItem struct {
+	item
+	gx, gy float64
+}
+
+func (c *cellItem) SetCollapsedBorder(e fc.Edges) {
+	c.b.border = e
+	c.b.collapsedBorder = true
+}
+
+func (c *cellItem) ShiftContent(dy float64) {
+	b := c.b
+	delta := dy - b.cellShift
+	b.cellShift = dy
+	if delta == 0 {
+		return
+	}
+	shiftContent(b, delta)
+}
+
+func (c *cellItem) SetPosition(x, y float64) { c.gx, c.gy = x, y }
+
+func (c *cellItem) Layout(w, h, cbW, cbH float64) fc.Result {
+	c.b.cellShift = 0
+	return c.item.Layout(w, h, cbW, cbH)
+}
+
+// shiftContent moves the content of b down by dy. Line fragments are in
+// IFC-root coordinates; non-atomic inline boxes and text boxes are
+// positioned relative to the IFC root and are not moved themselves, but
+// atomic inlines, floats and abspos boxes inside them are.
+func shiftContent(b *Box, dy float64) {
+	var shiftKids func(p *Box, depth int)
+	shiftKids = func(p *Box, depth int) {
+		for _, k := range p.Kids {
+			if (k.kind == kindInline || k.kind == kindText) && depth < maxBoxDepth {
+				shiftKids(k, depth+1)
+				continue
+			}
+			k.Y += dy
+		}
+	}
+	shiftKids(b, 0)
+	for _, ln := range b.lines {
+		ln.y += dy
+		ln.baseline += dy
+		for _, f := range ln.frags {
+			f.y += dy
+			f.baseline += dy
+		}
+	}
+	if b.marker != nil {
+		b.marker.Y += dy
+	}
+	b.baseline += dy
+}
+
+type rectBox struct {
+	b              *Box
+	gx, gy, gw, gh float64
+	set            bool
+}
+
+func (r *rectBox) SetRect(x, y, w, h float64) { r.gx, r.gy, r.gw, r.gh, r.set = x, y, w, h, true }
+
+type tableBuild struct {
+	cells  []*cellItem
+	rows   []*rectBox
+	groups []*rectBox
+	cols   []*Box // col boxes per column index
+}
+
+// buildTable converts a table grid box's children to table.Table.
+func (l *lctx) buildTable(g *Box) (*table.Table, *tableBuild) {
+	t := &table.Table{Style: g.Style}
+	tb := &tableBuild{}
+	for _, c := range g.Kids {
+		switch c.kind {
+		case kindColGroup:
+			n := 0
+			for _, col := range c.Kids {
+				if col.kind != kindCol {
+					continue
+				}
+				for s := 0; s < col.colSpan && len(t.Columns) < 20000; s++ {
+					t.Columns = append(t.Columns, table.Column{Style: col.Style, GroupStyle: c.Style})
+					tb.cols = append(tb.cols, col)
+					n++
+				}
+			}
+			if n == 0 {
+				for s := 0; s < c.colSpan && len(t.Columns) < 20000; s++ {
+					t.Columns = append(t.Columns, table.Column{GroupStyle: c.Style})
+					tb.cols = append(tb.cols, nil)
+				}
+			}
+		case kindCol:
+			for s := 0; s < c.colSpan && len(t.Columns) < 20000; s++ {
+				t.Columns = append(t.Columns, table.Column{Style: c.Style})
+				tb.cols = append(tb.cols, c)
+			}
+		case kindRowGroup:
+			rg := table.RowGroup{Style: c.Style}
+			switch c.Style.Display.Inner {
+			case css.DisplayTableHeaderGroup:
+				rg.Kind = table.Header
+			case css.DisplayTableFooterGroup:
+				rg.Kind = table.Footer
+			}
+			gp := &rectBox{b: c}
+			rg.Box = gp
+			tb.groups = append(tb.groups, gp)
+			for _, r := range c.Kids {
+				if r.kind != kindRow {
+					continue
+				}
+				rp := &rectBox{b: r}
+				tb.rows = append(tb.rows, rp)
+				row := table.Row{Box: rp, Style: r.Style}
+				for _, cell := range r.Kids {
+					if cell.kind != kindCell {
+						continue
+					}
+					ci := &cellItem{item: item{l: l, b: cell}}
+					cell.collapsedBorder = false
+					tb.cells = append(tb.cells, ci)
+					cs, rs := cell.colSpan, cell.rowSpan
+					if cs < 1 {
+						cs = 1
+					}
+					row.Cells = append(row.Cells, table.Slot{Cell: ci, ColSpan: cs, RowSpan: rs})
+				}
+				rg.Rows = append(rg.Rows, row)
+			}
+			t.Groups = append(t.Groups, rg)
+		}
+	}
+	return t, tb
+}
+
+// tableWrapperWidth computes the border-box width of a table wrapper box
+// (= the grid box width, at least the captions' min-content widths).
+func (l *lctx) tableWrapperWidth(w *Box, cbW, avail float64) float64 {
+	g := tableGrid(w)
+	if g == nil {
+		return 0
+	}
+	t, _ := l.buildTable(g)
+	res := table.Layout(t, cbW, -1, math.Max(0, avail-w.margin.H()))
+	width := res.Width
+	for _, c := range w.Kids {
+		if c.kind == kindTable {
+			continue
+		}
+		cmn, _ := l.contribution(c, cbW)
+		width = math.Max(width, cmn)
+	}
+	return clampf(width)
+}
+
+// layoutTableWrapper lays out the captions and grid box of a table wrapper
+// whose width has been determined.
+func (l *lctx) layoutTableWrapper(w *Box, cbH float64) {
+	g := tableGrid(w)
+	y := 0.0
+	if g == nil {
+		w.H = 0
+		return
+	}
+	cbW := w.lastCBW
+	t, tb := l.buildTable(g)
+	l.resolveEdges(g, math.Max(cbW, 0))
+	res := table.Layout(t, cbW, cbH, w.W)
+	g.W, g.H = res.Width, res.Height
+	g.tableRes = &tableResult{res: res}
+	// positions: groups/rows relative to their parents
+	for _, gp := range tb.groups {
+		gp.b.X, gp.b.Y, gp.b.W, gp.b.H = gp.gx, gp.gy, gp.gw, gp.gh
+	}
+	for _, rp := range tb.rows {
+		p := rp.b.Parent
+		rp.b.X, rp.b.Y, rp.b.W, rp.b.H = rp.gx-p.X, rp.gy-p.Y, rp.gw, rp.gh
+	}
+	for _, ci := range tb.cells {
+		r := ci.b.Parent
+		gx, gy := r.X, r.Y
+		if r.Parent != nil && r.Parent != g {
+			gx += r.Parent.X
+			gy += r.Parent.Y
+		}
+		ci.b.X, ci.b.Y = ci.gx-gx, ci.gy-gy
+	}
+	for i, col := range tb.cols {
+		if col == nil || i >= len(res.ColX) {
+			continue
+		}
+		if col.W == 0 || col.mmGen != -2 {
+			col.X, col.W = res.ColX[i], res.ColW[i]
+			col.Y, col.H = 0, res.Height
+			col.mmGen = -2
+		} else {
+			x1 := math.Max(col.X+col.W, res.ColX[i]+res.ColW[i])
+			col.X = math.Min(col.X, res.ColX[i])
+			col.W = x1 - col.X
+		}
+	}
+	for _, c := range g.Kids {
+		if c.kind == kindCol {
+			c.mmGen = 0
+		}
+		if c.kind == kindColGroup {
+			var gg geom4
+			for _, col := range c.Kids {
+				col.mmGen = 0
+				gg = gg.union(geom4{col.X, col.Y, col.X + col.W, col.Y + col.H})
+			}
+			c.X, c.Y, c.W, c.H = gg.x0, gg.y0, gg.x1-gg.x0, gg.y1-gg.y0
+			for _, col := range c.Kids {
+				col.X -= c.X
+			}
+		}
+	}
+	if !math.IsNaN(res.Baseline) {
+		g.baseline = res.Baseline
+		g.hasBase = true
+	}
+	// captions and grid stacked
+	for _, c := range w.Kids {
+		if c.kind == kindTable {
+			c.X = 0
+			c.Y = y
+			y += c.H
+			if c.hasBase {
+				w.baseline = c.Y + c.baseline
+				w.hasBase = true
+			}
+			continue
+		}
+		if c.abspos {
+			c.staticX, c.staticY = 0, y
+			l.registerAbs(c)
+			continue
+		}
+		l.resolveEdges(c, w.W)
+		c.W = l.blockWidth(c, w.W, w.W)
+		c.X = c.margin.Left
+		y += c.margin.Top
+		c.Y = y
+		l.layoutInside(c, nil, 0, 0, -1, -1)
+		y += c.H + c.margin.Bottom
+	}
+	// center the grid box when captions are wider
+	g.X = 0
+	w.H = y
+	if l.isAbsCB(g) {
+		l.layoutAbsFor(g)
+	}
+}

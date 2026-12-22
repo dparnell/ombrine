@@ -1,0 +1,664 @@
+package flex
+
+import (
+	"math"
+	"testing"
+	"time"
+
+	"browser/css"
+	"browser/layout/fc"
+)
+
+// fake is a test item. Its content box has min/max-content widths minW/maxW
+// and a height of h, or area/innerWidth when area > 0 (text-like).
+type fake struct {
+	cs         *css.ComputedStyle
+	minW, maxW float64
+	h          float64
+	area       float64
+	bl         float64 // baseline from the content-box top; NaN = none
+	ratio      float64
+
+	// recorded
+	w, hh, x, y float64
+	forcedH     float64
+	layouts     int
+	cwCalls     int
+}
+
+func (f *fake) Style() *css.ComputedStyle { return f.cs }
+func (f *fake) AspectRatio() float64      { return f.ratio }
+func (f *fake) IsReplaced() bool          { return false }
+func (f *fake) SetPosition(x, y float64)  { f.x, f.y = x, y }
+
+func (f *fake) ContentWidths(cbW float64) (float64, float64) {
+	f.cwCalls++
+	bp := fc.BorderPadding(f.cs, cbW).H()
+	return f.minW + bp, f.maxW + bp
+}
+
+func (f *fake) Layout(w, h, cbW, cbH float64) fc.Result {
+	f.layouts++
+	bp := fc.BorderPadding(f.cs, cbW)
+	f.w = w
+	f.forcedH = h
+	var hh float64
+	if h >= 0 {
+		hh = h
+	} else {
+		if v, ok := fc.Height(f.cs, cbH, bp.V()); ok {
+			hh = v
+		} else if f.area > 0 {
+			hh = f.area/math.Max(w-bp.H(), 1) + bp.V()
+		} else {
+			hh = f.h + bp.V()
+		}
+		lo, hi := fc.MinMaxHeight(f.cs, cbH, bp.V())
+		hh = fc.ClampSize(hh, lo, hi)
+	}
+	f.hh = hh
+	b := math.NaN()
+	if !math.IsNaN(f.bl) {
+		b = f.bl + bp.Top
+	}
+	return fc.Result{Height: hh, Baseline: b, LastBaseline: b}
+}
+
+// baseStyle is the initial style with computed border widths (style none
+// → 0; InitialStyle keeps the "medium" widths).
+func baseStyle() *css.ComputedStyle {
+	cs := css.InitialStyle()
+	cs.BorderTopWidth, cs.BorderRightWidth, cs.BorderBottomWidth, cs.BorderLeftWidth = 0, 0, 0, 0
+	return cs
+}
+
+func newFake(minW, maxW, h float64, mods ...func(*css.ComputedStyle)) *fake {
+	cs := baseStyle()
+	for _, m := range mods {
+		m(cs)
+	}
+	return &fake{cs: cs, minW: minW, maxW: maxW, h: h, bl: math.NaN()}
+}
+
+func container(w, h float64, mods ...func(*css.ComputedStyle)) fc.Container {
+	cs := baseStyle()
+	cs.Display = css.DisplayFlex
+	for _, m := range mods {
+		m(cs)
+	}
+	return fc.Container{Style: cs, ContentW: w, ContentH: h, MinH: 0, MaxH: math.Inf(1)}
+}
+
+func items(fs ...*fake) []fc.Item {
+	out := make([]fc.Item, len(fs))
+	for i, f := range fs {
+		out[i] = f
+	}
+	return out
+}
+
+// style modifiers
+func flex(grow, shrink float64, basis css.Length) func(*css.ComputedStyle) {
+	return func(cs *css.ComputedStyle) { cs.FlexGrow, cs.FlexShrink, cs.FlexBasis = grow, shrink, basis }
+}
+func width(v float64) func(*css.ComputedStyle) {
+	return func(cs *css.ComputedStyle) { cs.Width = css.Px(v) }
+}
+func height(v float64) func(*css.ComputedStyle) {
+	return func(cs *css.ComputedStyle) { cs.Height = css.Px(v) }
+}
+func dir(d css.FlexDirection) func(*css.ComputedStyle) {
+	return func(cs *css.ComputedStyle) { cs.FlexDirection = d }
+}
+func justify(k css.AlignKeyword) func(*css.ComputedStyle) {
+	return func(cs *css.ComputedStyle) { cs.JustifyContent = css.Alignment{Keyword: k} }
+}
+func alignItems(k css.AlignKeyword) func(*css.ComputedStyle) {
+	return func(cs *css.ComputedStyle) { cs.AlignItems = css.Alignment{Keyword: k} }
+}
+
+func near(a, b float64) bool { return math.Abs(a-b) < 1e-6 }
+
+func check(t *testing.T, what string, got, want float64) {
+	t.Helper()
+	if !near(got, want) {
+		t.Errorf("%s = %v, want %v", what, got, want)
+	}
+}
+
+func checkBox(t *testing.T, name string, f *fake, x, y, w, h float64) {
+	t.Helper()
+	if !near(f.x, x) || !near(f.y, y) || !near(f.w, w) || !near(f.hh, h) {
+		t.Errorf("%s: got x=%v y=%v w=%v h=%v, want x=%v y=%v w=%v h=%v", name, f.x, f.y, f.w, f.hh, x, y, w, h)
+	}
+}
+
+func TestEqualFlexWithGap(t *testing.T) {
+	c := container(320, fc.Indefinite, func(cs *css.ComputedStyle) { cs.ColumnGap = css.Px(10) })
+	c.OffsetX, c.OffsetY = 5, 7
+	a := newFake(10, 50, 20, flex(1, 1, css.Px(0)))
+	b := newFake(10, 50, 30, flex(1, 1, css.Px(0)))
+	d := newFake(10, 50, 20, flex(1, 1, css.Px(0)))
+	res := Layout(c, items(a, b, d))
+	checkBox(t, "a", a, 5, 7, 100, 30)
+	checkBox(t, "b", b, 115, 7, 100, 30)
+	checkBox(t, "d", d, 225, 7, 100, 30)
+	check(t, "ContentH", res.ContentH, 30)
+	// stretched items are re-laid out with a forced height
+	check(t, "a forced", a.forcedH, 30)
+	if !math.IsNaN(b.forcedH) && b.forcedH != 30 {
+		t.Errorf("b forced height %v", b.forcedH)
+	}
+}
+
+func TestGrowRatios(t *testing.T) {
+	c := container(600, fc.Indefinite)
+	a := newFake(0, 0, 10, width(100), flex(1, 1, css.LengthAuto))
+	b := newFake(0, 0, 10, width(100), flex(2, 1, css.LengthAuto))
+	d := newFake(0, 0, 10, width(100), flex(3, 1, css.LengthAuto))
+	Layout(c, items(a, b, d))
+	check(t, "a.w", a.w, 150)
+	check(t, "b.w", b.w, 200)
+	check(t, "d.w", d.w, 250)
+	check(t, "b.x", b.x, 150)
+	check(t, "d.x", d.x, 350)
+}
+
+func TestShrinkWithAutoMinimum(t *testing.T) {
+	c := container(300, fc.Indefinite)
+	a := newFake(250, 400, 10)
+	b := newFake(20, 200, 10)
+	Layout(c, items(a, b))
+	check(t, "a.w", a.w, 250)
+	check(t, "b.w", b.w, 50)
+	check(t, "b.x", b.x, 250)
+
+	// A scroll container has no automatic minimum.
+	a2 := newFake(250, 400, 10, func(cs *css.ComputedStyle) { cs.OverflowX, cs.OverflowY = css.OverflowHidden, css.OverflowHidden })
+	b2 := newFake(20, 200, 10)
+	Layout(c, items(a2, b2))
+	check(t, "a2.w", a2.w, 200)
+	check(t, "b2.w", b2.w, 100)
+
+	// min-width: 0 also disables it.
+	a3 := newFake(250, 400, 10, func(cs *css.ComputedStyle) { cs.MinWidth = css.Px(0) })
+	b3 := newFake(20, 200, 10)
+	Layout(c, items(a3, b3))
+	check(t, "a3.w", a3.w, 200)
+}
+
+func TestFlexBasisZeroVsAuto(t *testing.T) {
+	c := container(400, fc.Indefinite)
+	a := newFake(0, 100, 10, flex(1, 1, css.LengthAuto))
+	b := newFake(0, 50, 10, flex(1, 1, css.LengthAuto))
+	Layout(c, items(a, b))
+	check(t, "auto a.w", a.w, 225)
+	check(t, "auto b.w", b.w, 175)
+
+	a = newFake(0, 100, 10, flex(1, 1, css.Px(0)))
+	b = newFake(0, 50, 10, flex(1, 1, css.Px(0)))
+	Layout(c, items(a, b))
+	check(t, "zero a.w", a.w, 200)
+	check(t, "zero b.w", b.w, 200)
+
+	// flex-basis: content ignores width; percentages resolve against the
+	// container main size.
+	a = newFake(0, 100, 10, width(300), flex(0, 1, css.Length{Unit: css.UnitContent}))
+	b = newFake(0, 50, 10, flex(0, 1, css.Pct(25)))
+	Layout(c, items(a, b))
+	check(t, "content a.w", a.w, 100)
+	check(t, "pct b.w", b.w, 100)
+
+	// flex-basis honors box-sizing and padding.
+	pad := func(cs *css.ComputedStyle) { cs.PaddingLeft, cs.PaddingRight = css.Px(10), css.Px(10) }
+	a = newFake(0, 0, 10, pad, flex(0, 1, css.Px(50)))
+	b = newFake(0, 0, 10, pad, flex(0, 1, css.Px(50)), func(cs *css.ComputedStyle) { cs.BoxSizing = css.BoxSizingBorderBox })
+	Layout(c, items(a, b))
+	check(t, "content-box basis", a.w, 70)
+	check(t, "border-box basis", b.w, 50)
+}
+
+func TestMaxWidthFreezing(t *testing.T) {
+	c := container(500, fc.Indefinite)
+	a := newFake(0, 0, 10, flex(1, 1, css.Px(0)), func(cs *css.ComputedStyle) { cs.MaxWidth = css.Px(50) })
+	b := newFake(0, 0, 10, flex(1, 1, css.Px(0)))
+	d := newFake(0, 0, 10, flex(1, 1, css.Px(0)))
+	Layout(c, items(a, b, d))
+	check(t, "a.w", a.w, 50)
+	check(t, "b.w", b.w, 225)
+	check(t, "d.w", d.w, 225)
+	check(t, "d.x", d.x, 275)
+
+	// min-width violation while shrinking
+	a = newFake(0, 0, 10, width(200), func(cs *css.ComputedStyle) { cs.MinWidth = css.Px(180) })
+	b = newFake(0, 0, 10, width(200))
+	c = container(300, fc.Indefinite)
+	Layout(c, items(a, b))
+	check(t, "min a.w", a.w, 180)
+	check(t, "min b.w", b.w, 120)
+}
+
+func TestWrapAlignContentSpaceBetween(t *testing.T) {
+	c := container(200, 300, func(cs *css.ComputedStyle) {
+		cs.FlexWrap = css.FlexWrapWrap
+		cs.AlignContent = css.Alignment{Keyword: css.AlignKeywordSpaceBetween}
+	})
+	var fs []*fake
+	for i := 0; i < 5; i++ {
+		fs = append(fs, newFake(0, 0, 50, width(80)))
+	}
+	fs[2].h = 70
+	res := Layout(c, items(fs...))
+	check(t, "ContentH", res.ContentH, 300)
+	checkBox(t, "0", fs[0], 0, 0, 80, 50)
+	checkBox(t, "1", fs[1], 80, 0, 80, 50)
+	// line 2 cross = 70 (fs[2]); fs[3] stretched to 70
+	// lines: 50, 70, 50 → free 130 → gaps of 65
+	checkBox(t, "2", fs[2], 0, 115, 80, 70)
+	checkBox(t, "3", fs[3], 80, 115, 80, 70)
+	checkBox(t, "4", fs[4], 0, 250, 80, 50)
+
+	// wrap-reverse with default align-content (stretch) and indefinite height
+	c = container(200, fc.Indefinite, func(cs *css.ComputedStyle) {
+		cs.FlexWrap = css.FlexWrapWrapReverse
+		cs.RowGap = css.Px(10)
+	})
+	a, b, d := newFake(0, 0, 20, width(120)), newFake(0, 0, 30, width(120)), newFake(0, 0, 10, width(50))
+	res = Layout(c, items(a, b, d))
+	check(t, "rev ContentH", res.ContentH, 60)
+	checkBox(t, "rev a", a, 0, 40, 120, 20)
+	checkBox(t, "rev b", b, 0, 0, 120, 30)
+	checkBox(t, "rev d", d, 120, 0, 50, 30)
+}
+
+func TestJustifyContent(t *testing.T) {
+	cases := []struct {
+		kw     css.AlignKeyword
+		x0, x1 float64
+	}{
+		{css.AlignKeywordNormal, 0, 50},
+		{css.AlignKeywordFlexStart, 0, 50},
+		{css.AlignKeywordFlexEnd, 200, 250},
+		{css.AlignKeywordEnd, 200, 250},
+		{css.AlignKeywordRight, 200, 250},
+		{css.AlignKeywordCenter, 100, 150},
+		{css.AlignKeywordSpaceBetween, 0, 250},
+		{css.AlignKeywordSpaceAround, 50, 200},
+		{css.AlignKeywordSpaceEvenly, 200.0 / 3, 50 + 400.0/3},
+	}
+	for _, tc := range cases {
+		c := container(300, fc.Indefinite, justify(tc.kw))
+		a, b := newFake(0, 0, 10, width(50)), newFake(0, 0, 10, width(50))
+		Layout(c, items(a, b))
+		if !near(a.x, tc.x0) || !near(b.x, tc.x1) {
+			t.Errorf("%v: x = %v, %v; want %v, %v", tc.kw, a.x, b.x, tc.x0, tc.x1)
+		}
+	}
+	// single item: space-between → flex-start; space-around → center
+	c := container(300, fc.Indefinite, justify(css.AlignKeywordSpaceBetween))
+	a := newFake(0, 0, 10, width(50))
+	Layout(c, items(a))
+	check(t, "single space-between", a.x, 0)
+	c = container(300, fc.Indefinite, justify(css.AlignKeywordSpaceAround))
+	Layout(c, items(a))
+	check(t, "single space-around", a.x, 125)
+	// overflow: center is unsafe by default, safe center falls back to start
+	c = container(100, fc.Indefinite, justify(css.AlignKeywordCenter))
+	a = newFake(0, 0, 10, width(200), flex(0, 0, css.LengthAuto))
+	Layout(c, items(a))
+	check(t, "unsafe center", a.x, -50)
+	c = container(100, fc.Indefinite, func(cs *css.ComputedStyle) {
+		cs.JustifyContent = css.Alignment{Keyword: css.AlignKeywordCenter, Safe: true}
+	})
+	Layout(c, items(a))
+	check(t, "safe center", a.x, 0)
+	// space-between with negative free space → flex-start
+	c = container(100, fc.Indefinite, justify(css.AlignKeywordSpaceBetween))
+	a, b := newFake(0, 0, 10, width(80), flex(0, 0, css.LengthAuto)), newFake(0, 0, 10, width(80), flex(0, 0, css.LengthAuto))
+	Layout(c, items(a, b))
+	check(t, "neg space-between b.x", b.x, 80)
+}
+
+func TestReverseDirections(t *testing.T) {
+	c := container(300, fc.Indefinite, dir(css.FlexDirectionRowReverse))
+	a, b := newFake(0, 0, 10, width(50)), newFake(0, 0, 10, width(60))
+	Layout(c, items(a, b))
+	check(t, "row-reverse a.x", a.x, 250)
+	check(t, "row-reverse b.x", b.x, 190)
+
+	// justify-content: start in row-reverse is the writing-mode start (left)
+	c = container(300, fc.Indefinite, dir(css.FlexDirectionRowReverse), justify(css.AlignKeywordStart))
+	Layout(c, items(a, b))
+	check(t, "row-reverse start a.x", a.x, 60)
+	check(t, "row-reverse start b.x", b.x, 0)
+
+	c = container(100, 200, dir(css.FlexDirectionColumnReverse))
+	a, b = newFake(0, 0, 30), newFake(0, 0, 40)
+	res := Layout(c, items(a, b))
+	check(t, "ContentH", res.ContentH, 200)
+	checkBox(t, "col-rev a", a, 0, 170, 100, 30)
+	checkBox(t, "col-rev b", b, 0, 130, 100, 40)
+}
+
+func TestAlignItems(t *testing.T) {
+	mk := func(k css.AlignKeyword) *fake {
+		c := container(300, 100, alignItems(k))
+		a := newFake(0, 0, 20, width(50))
+		Layout(c, items(a))
+		return a
+	}
+	checkBox(t, "stretch", mk(css.AlignKeywordStretch), 0, 0, 50, 100)
+	checkBox(t, "normal", mk(css.AlignKeywordNormal), 0, 0, 50, 100)
+	checkBox(t, "center", mk(css.AlignKeywordCenter), 0, 40, 50, 20)
+	checkBox(t, "flex-end", mk(css.AlignKeywordFlexEnd), 0, 80, 50, 20)
+	checkBox(t, "end", mk(css.AlignKeywordEnd), 0, 80, 50, 20)
+	checkBox(t, "flex-start", mk(css.AlignKeywordFlexStart), 0, 0, 50, 20)
+
+	// stretch respects max-height and a definite height
+	c := container(300, 100)
+	a := newFake(0, 0, 20, width(50), func(cs *css.ComputedStyle) { cs.MaxHeight = css.Px(60) })
+	b := newFake(0, 0, 20, width(50), height(30))
+	d := newFake(0, 0, 20, width(50), func(cs *css.ComputedStyle) { cs.MarginTop = css.LengthAuto })
+	Layout(c, items(a, b, d))
+	check(t, "max-height stretch", a.hh, 60)
+	check(t, "definite height", b.hh, 30)
+	// auto cross margin: no stretch, pushed to the end
+	checkBox(t, "auto margin-top", d, 100, 80, 50, 20)
+
+	// align-self overrides align-items
+	c = container(300, 100, alignItems(css.AlignKeywordCenter))
+	a = newFake(0, 0, 20, width(50), func(cs *css.ComputedStyle) { cs.AlignSelf = css.Alignment{Keyword: css.AlignKeywordFlexEnd} })
+	Layout(c, items(a))
+	check(t, "align-self", a.y, 80)
+}
+
+func TestAlignBaseline(t *testing.T) {
+	c := container(300, fc.Indefinite, alignItems(css.AlignKeywordBaseline))
+	c.OffsetY = 3
+	a := newFake(0, 0, 20, width(50))
+	a.bl = 15
+	b := newFake(0, 0, 50, width(50))
+	b.bl = 30
+	d := newFake(0, 0, 10, width(50)) // no baseline: synthesized from bottom (10)
+	res := Layout(c, items(a, b, d))
+	check(t, "ContentH", res.ContentH, 50)
+	check(t, "a.y", a.y, 3+15)
+	check(t, "b.y", b.y, 3)
+	check(t, "d.y", d.y, 3+20)
+	check(t, "container baseline", res.Baseline, 30)
+
+	// last baseline groups at the line end
+	c = container(300, 100, alignItems(css.AlignKeywordLastBaseline))
+	a = newFake(0, 0, 20, width(50))
+	a.bl = 15
+	b = newFake(0, 0, 50, width(50))
+	b.bl = 30
+	res = Layout(c, items(a, b))
+	// maxBL = max(5, 20) = 20 → baseline at 80
+	check(t, "last a.y", a.y, 65)
+	check(t, "last b.y", b.y, 50)
+	check(t, "last baseline", res.LastBaseline, 80)
+}
+
+func TestAutoMargins(t *testing.T) {
+	c := container(300, 200)
+	a := newFake(0, 0, 50, width(100), func(cs *css.ComputedStyle) {
+		cs.MarginTop, cs.MarginRight, cs.MarginBottom, cs.MarginLeft = css.LengthAuto, css.LengthAuto, css.LengthAuto, css.LengthAuto
+	})
+	Layout(c, items(a))
+	checkBox(t, "centered", a, 100, 75, 100, 50)
+
+	// navbar: margin-left:auto pushes the last item to the end
+	c = container(400, fc.Indefinite, justify(css.AlignKeywordCenter))
+	x, y, z := newFake(0, 0, 10, width(50)), newFake(0, 0, 10, width(50)), newFake(0, 0, 10, width(50), func(cs *css.ComputedStyle) { cs.MarginLeft = css.LengthAuto })
+	Layout(c, items(x, y, z))
+	check(t, "nav x", x.x, 0)
+	check(t, "nav y", y.x, 50)
+	check(t, "nav z", z.x, 350)
+}
+
+func TestColumnDefiniteHeightGrow(t *testing.T) {
+	c := container(200, 300, dir(css.FlexDirectionColumn))
+	a, b := newFake(0, 0, 50), newFake(0, 0, 50)
+	d := newFake(0, 0, 50, flex(1, 1, css.LengthAuto))
+	res := Layout(c, items(a, b, d))
+	check(t, "ContentH", res.ContentH, 300)
+	checkBox(t, "a", a, 0, 0, 200, 50)
+	checkBox(t, "b", b, 0, 50, 200, 50)
+	checkBox(t, "d", d, 0, 100, 200, 200)
+	check(t, "d forced", d.forcedH, 200)
+}
+
+func TestColumnIndefiniteHeight(t *testing.T) {
+	c := container(100, fc.Indefinite, dir(css.FlexDirectionColumn), func(cs *css.ComputedStyle) { cs.RowGap = css.Px(5) })
+	a := newFake(10, 200, 0)
+	a.area = 2000 // 20px tall at 100px wide
+	b := newFake(0, 0, 30, flex(1, 1, css.Px(0)))
+	res := Layout(c, items(a, b))
+	check(t, "ContentH", res.ContentH, 55)
+	checkBox(t, "a", a, 0, 0, 100, 20)
+	checkBox(t, "b", b, 0, 25, 100, 30)
+
+	// clamped by max-height: items shrink
+	c.MaxH = 45
+	a2, b2 := newFake(0, 0, 30), newFake(0, 0, 30, func(cs *css.ComputedStyle) { cs.MinHeight = css.Px(0) })
+	res = Layout(c, items(a2, b2))
+	check(t, "max ContentH", res.ContentH, 45)
+	check(t, "a2 (auto min)", a2.hh, 30)
+	check(t, "b2", b2.hh, 10)
+
+	// fit-content widths when not stretched
+	c = container(100, fc.Indefinite, dir(css.FlexDirectionColumn), alignItems(css.AlignKeywordFlexStart))
+	p, q, r := newFake(30, 120, 10), newFake(30, 80, 10), newFake(30, 80, 10, func(cs *css.ComputedStyle) { cs.MaxWidth = css.Px(60) })
+	Layout(c, items(p, q, r))
+	check(t, "fit p", p.w, 100)
+	check(t, "fit q", q.w, 80)
+	check(t, "fit r", r.w, 60)
+	check(t, "q.y", q.y, 10)
+	// center in column
+	c = container(100, fc.Indefinite, dir(css.FlexDirectionColumn), alignItems(css.AlignKeywordCenter))
+	Layout(c, items(q))
+	check(t, "center q.x", q.x, 10)
+}
+
+func TestOrder(t *testing.T) {
+	c := container(300, fc.Indefinite)
+	setOrder := func(o int) func(*css.ComputedStyle) { return func(cs *css.ComputedStyle) { cs.Order = o } }
+	a := newFake(0, 0, 10, width(10), setOrder(2))
+	b := newFake(0, 0, 10, width(20), setOrder(0))
+	d := newFake(0, 0, 10, width(30), setOrder(1))
+	e := newFake(0, 0, 10, width(40), setOrder(0))
+	Layout(c, items(a, b, d, e))
+	check(t, "b.x", b.x, 0)
+	check(t, "e.x", e.x, 20)
+	check(t, "d.x", d.x, 60)
+	check(t, "a.x", a.x, 90)
+}
+
+func TestRTL(t *testing.T) {
+	rtl := func(cs *css.ComputedStyle) { cs.Direction = css.DirectionRtl }
+	c := container(300, fc.Indefinite, rtl)
+	a, b := newFake(0, 0, 10, width(50)), newFake(0, 0, 10, width(60))
+	Layout(c, items(a, b))
+	check(t, "rtl a.x", a.x, 250)
+	check(t, "rtl b.x", b.x, 190)
+
+	c = container(300, fc.Indefinite, rtl, justify(css.AlignKeywordLeft))
+	Layout(c, items(a, b))
+	check(t, "rtl left a.x", a.x, 60)
+	check(t, "rtl left b.x", b.x, 0)
+
+	c = container(300, fc.Indefinite, rtl, dir(css.FlexDirectionRowReverse))
+	Layout(c, items(a, b))
+	check(t, "rtl row-reverse a.x", a.x, 0)
+	check(t, "rtl row-reverse b.x", b.x, 50)
+
+	// column + rtl: cross-start is the right edge
+	c = container(300, fc.Indefinite, rtl, dir(css.FlexDirectionColumn), alignItems(css.AlignKeywordFlexStart))
+	Layout(c, items(a, b))
+	check(t, "rtl column a.x", a.x, 250)
+	check(t, "rtl column b.x", b.x, 240)
+	check(t, "rtl column b.y", b.y, 10)
+}
+
+func TestIntrinsicWidths(t *testing.T) {
+	gap := func(cs *css.ComputedStyle) { cs.ColumnGap = css.Px(10) }
+	a := newFake(10, 50, 10)
+	b := newFake(20, 80, 10, func(cs *css.ComputedStyle) {
+		cs.MarginLeft, cs.MarginRight = css.Px(5), css.Pct(50)
+		cs.PaddingLeft = css.Px(5)
+	})
+	d := newFake(10, 300, 10, width(40))
+	mn, mx := IntrinsicWidths(container(0, fc.Indefinite, gap), items(a, b, d))
+	// contributions: a (10,50), b (30,90), d (40,40)
+	check(t, "row min", mn, 10+30+40+20)
+	check(t, "row max", mx, 50+90+40+20)
+
+	mn, mx = IntrinsicWidths(container(0, fc.Indefinite, gap, func(cs *css.ComputedStyle) { cs.FlexWrap = css.FlexWrapWrap }), items(a, b, d))
+	check(t, "wrap min", mn, 40)
+	check(t, "wrap max", mx, 200)
+
+	mn, mx = IntrinsicWidths(container(0, fc.Indefinite, gap, dir(css.FlexDirectionColumn)), items(a, b, d))
+	check(t, "column min", mn, 40)
+	check(t, "column max", mx, 90)
+
+	// min/max-width clamp the contributions
+	e := newFake(10, 500, 10, func(cs *css.ComputedStyle) { cs.MaxWidth = css.Px(100); cs.MinWidth = css.Px(20) })
+	mn, mx = IntrinsicWidths(container(0, fc.Indefinite), items(e))
+	check(t, "clamped min", mn, 20)
+	check(t, "clamped max", mx, 100)
+
+	mn, mx = IntrinsicWidths(container(0, fc.Indefinite), nil)
+	check(t, "empty", mn+mx, 0)
+}
+
+func TestGarbageInput(t *testing.T) {
+	nan, inf := math.NaN(), math.Inf(1)
+	mods := []func(*css.ComputedStyle){
+		func(cs *css.ComputedStyle) { cs.FlexGrow, cs.FlexShrink = nan, inf },
+		func(cs *css.ComputedStyle) { cs.FlexGrow, cs.FlexShrink = inf, nan; cs.Width = css.Px(1e300) },
+		func(cs *css.ComputedStyle) {
+			cs.MarginLeft = css.Px(nan)
+			cs.MaxWidth = css.Px(-5)
+			cs.MinWidth = css.Px(inf)
+		},
+		func(cs *css.ComputedStyle) { cs.FlexBasis = css.Px(-1e308); cs.FlexGrow = 1e308 },
+		func(cs *css.ComputedStyle) {
+			cs.Height = css.Px(nan)
+			cs.PaddingTop = css.Px(1e300)
+			cs.BorderLeftWidth = nan
+		},
+		func(cs *css.ComputedStyle) { cs.AlignSelf = css.Alignment{Keyword: css.AlignKeywordBaseline} },
+		func(cs *css.ComputedStyle) { cs.FlexBasis = css.Pct(nan); cs.MarginTop = css.LengthAuto },
+	}
+	containers := []fc.Container{
+		{Style: css.InitialStyle(), ContentW: nan, ContentH: nan, MinH: nan, MaxH: nan},
+		{Style: css.InitialStyle(), ContentW: inf, ContentH: -inf, MinH: inf, MaxH: -1},
+		{Style: css.InitialStyle(), ContentW: -100, ContentH: 1e300, MaxH: inf, OffsetX: nan},
+		{Style: nil, ContentW: 100, ContentH: fc.Indefinite, MaxH: inf},
+	}
+	for ci, c := range containers {
+		for _, d := range []css.FlexDirection{css.FlexDirectionRow, css.FlexDirectionColumnReverse} {
+			for _, w := range []css.FlexWrap{css.FlexWrapNowrap, css.FlexWrapWrapReverse} {
+				if c.Style != nil {
+					c.Style = css.InitialStyle()
+					c.Style.FlexDirection, c.Style.FlexWrap = d, w
+					c.Style.ColumnGap, c.Style.RowGap = css.Px(nan), css.Pct(1e300)
+					c.Style.JustifyContent = css.Alignment{Keyword: css.AlignKeywordSpaceEvenly}
+					c.Style.AlignContent = css.Alignment{Keyword: css.AlignKeywordSpaceAround}
+				}
+				var fs []*fake
+				for i, m := range mods {
+					f := newFake(nan, inf, -inf, m)
+					if i%2 == 0 {
+						f.minW, f.maxW, f.h = 1e300, -1, nan
+						f.bl = inf
+						f.ratio = nan
+					}
+					fs = append(fs, f)
+				}
+				res := Layout(c, items(fs...))
+				if math.IsNaN(res.ContentH) || math.IsInf(res.ContentH, 0) || res.ContentH < 0 {
+					t.Errorf("container %d: bad ContentH %v", ci, res.ContentH)
+				}
+				for i, f := range fs {
+					for _, v := range []float64{f.x, f.y, f.w} {
+						if math.IsNaN(v) || math.IsInf(v, 0) {
+							t.Errorf("container %d item %d: non-finite geometry %v %v %v", ci, i, f.x, f.y, f.w)
+						}
+					}
+				}
+				mn, mx := IntrinsicWidths(c, items(fs...))
+				if math.IsNaN(mn) || math.IsNaN(mx) || math.IsInf(mx, 0) {
+					t.Errorf("intrinsic widths %v %v", mn, mx)
+				}
+			}
+		}
+	}
+	// nil items are skipped
+	Layout(container(100, fc.Indefinite), []fc.Item{nil, newFake(0, 0, 1)})
+	Layout(container(100, fc.Indefinite), nil)
+}
+
+func TestManyItemsFast(t *testing.T) {
+	const n = 5000
+	for _, wrap := range []css.FlexWrap{css.FlexWrapNowrap, css.FlexWrapWrap} {
+		for _, d := range []css.FlexDirection{css.FlexDirectionRow, css.FlexDirectionColumn} {
+			c := container(1000, fc.Indefinite, dir(d), func(cs *css.ComputedStyle) { cs.FlexWrap = wrap })
+			fs := make([]*fake, n)
+			for i := range fs {
+				fs[i] = newFake(float64(i%7), float64(10+i%13), float64(5+i%3), flex(float64(i%3), 1, css.LengthAuto), func(cs *css.ComputedStyle) {
+					cs.MaxWidth = css.Px(float64(12 + i%5))
+					cs.Order = i % 4
+				})
+			}
+			start := time.Now()
+			Layout(c, items(fs...))
+			IntrinsicWidths(c, items(fs...))
+			if el := time.Since(start); el > 2*time.Second {
+				t.Errorf("wrap=%v dir=%v: %v items took %v", wrap, d, n, el)
+			}
+			for i, f := range fs {
+				if f.layouts > 3 || f.layouts == 0 || f.cwCalls > 2 {
+					t.Fatalf("item %d: %d Layout calls, %d ContentWidths calls", i, f.layouts, f.cwCalls)
+				}
+			}
+		}
+	}
+}
+
+// TestFreezeLoopWorstCase stresses the §9.7 freeze loop with thousands of
+// max-width violations (the loop is bounded by len(items)+1 iterations).
+func TestFreezeLoopWorstCase(t *testing.T) {
+	const n = 5000
+	const W = 1e6
+	c := container(W, fc.Indefinite)
+	fs := make([]*fake, n)
+	remaining := float64(W)
+	for k := 0; k < n; k++ {
+		share := remaining / float64(n-k)
+		mx := share * 0.999
+		if k == n-1 {
+			mx = math.Inf(1)
+		}
+		remaining -= mx
+		m := mx
+		fs[k] = newFake(0, 0, 1, flex(1, 1, css.Px(0)), func(cs *css.ComputedStyle) {
+			if !math.IsInf(m, 1) {
+				cs.MaxWidth = css.Px(m)
+			}
+		})
+	}
+	start := time.Now()
+	Layout(c, items(fs...))
+	if el := time.Since(start); el > 2*time.Second {
+		t.Errorf("worst-case freeze loop took %v", el)
+	}
+	var sum float64
+	for _, f := range fs {
+		sum += f.w
+	}
+	if math.Abs(sum-W) > 1e-3 {
+		t.Errorf("sum of widths %v, want %v", sum, W)
+	}
+}

@@ -1,0 +1,37 @@
+<!doctype html>
+<html><head><style>
+body { font-family: sans-serif; margin: 20px; font-size: 15px; }
+.cols { display: flex; gap: 30px; }
+ul.square { list-style-type: square; }
+ol.alpha { list-style-type: lower-alpha; }
+ol.roman { list-style-type: upper-roman; }
+ul.inside { list-style-position: inside; background: #f0f0f0; }
+ol.start { counter-reset: none; }
+li.custom::marker { color: red; font-weight: bold; }
+ol.counters { counter-reset: item; list-style: none; }
+ol.counters li::before { content: counters(item, ".") ". "; counter-increment: item; color: #06c; }
+ol.counters ol { counter-reset: item; list-style: none; }
+dl dt { font-weight: bold; } dl dd { margin-left: 24px; color: #555; }
+q { quotes: "\201C" "\201D" "\2018" "\2019"; }
+</style></head><body>
+<div class="cols">
+<div>
+<h3>Nested unordered</h3>
+<ul><li>Fruit<ul><li>Apple</li><li>Banana<ul><li>Cavendish</li><li>Plantain</li></ul></li></ul></li><li>Vegetables</li></ul>
+<ul class="square"><li>Square one</li><li class="custom">Custom marker</li></ul>
+<ul class="inside"><li>Inside marker that wraps onto a second line to show position</li><li>Second</li></ul>
+</div>
+<div>
+<h3>Ordered</h3>
+<ol><li>One</li><li>Two<ol class="alpha"><li>Alpha</li><li>Beta</li></ol></li><li>Three</li></ol>
+<ol class="roman" start="4"><li>Four</li><li>Five</li><li value="10">Ten</li><li>Eleven</li></ol>
+<ol reversed><li>Three</li><li>Two</li><li>One</li></ol>
+</div>
+<div>
+<h3>Counters</h3>
+<ol class="counters"><li>Intro<ol><li>Scope</li><li>Goals</li></ol></li><li>Design<ol><li>Boxes<ol><li>Blocks</li></ol></li></ol></li></ol>
+<dl><dt>Term</dt><dd>Definition of the term.</dd><dt>Another</dt><dd>More text.</dd></dl>
+<p>She said <q>hello <q>world</q></q>.</p>
+</div>
+</div>
+</body></html>

@@ -168,10 +168,10 @@ table {
   border-spacing: 2px;
   border-collapse: separate;
   text-indent: initial;
-  border-color: gray;
 }
+table, td, th { border-color: gray; }
 td, th { padding: 1px; }
-th { font-weight: bold; }
+th { font-weight: bold; text-align: center; }
 caption { text-align: center; }
 thead, tbody, tfoot, table > tr { vertical-align: middle; }
 tr, td, th { vertical-align: inherit; }

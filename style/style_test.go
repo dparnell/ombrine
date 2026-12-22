@@ -52,3 +52,17 @@ func TestPipeline(t *testing.T) {
 		t.Fatalf("UA body margin = %q", body.GetPropertyValue("margin-top"))
 	}
 }
+
+func TestDeepInheritance(t *testing.T) {
+	doc := html.ParseString(`<!doctype html><body style="color: rgb(1, 2, 3)"></body>`, html.ParseOptions{})
+	r := NewResolver(doc)
+	n := doc.Body()
+	for i := 0; i < 5000; i++ { // (css descendant matching is O(depth) per element)
+		c := doc.CreateElement("div")
+		n.AppendChild(c)
+		n = c
+	}
+	if got := r.Style(n).GetPropertyValue("color"); got != "rgb(1, 2, 3)" {
+		t.Fatalf("deep inherited color = %q", got)
+	}
+}

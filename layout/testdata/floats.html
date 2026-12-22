@@ -1,0 +1,26 @@
+<!doctype html>
+<html><head><style>
+body { font-family: sans-serif; margin: 20px; width: 560px; font-size: 14px; line-height: 1.4; }
+.l { float: left; width: 120px; height: 80px; background: #e74c3c; margin: 0 10px 10px 0; color: white; }
+.r { float: right; width: 100px; height: 120px; background: #3498db; margin: 0 0 10px 10px; color: white; }
+.small { float: left; width: 50px; height: 30px; background: #2ecc71; margin: 2px; }
+.clear { clear: both; border-top: 2px dashed #999; padding-top: 4px; }
+.bfc { overflow: hidden; background: #fdf2e9; border: 1px solid #e67e22; }
+.container { border: 2px solid #333; padding: 5px; margin-bottom: 10px; }
+.container::after { content: ""; display: block; clear: both; }
+</style></head><body>
+<div class="container">
+<div class="l">left float</div><div class="r">right float</div>
+<p>Text flows around both floats. Lorem ipsum dolor sit amet, consectetur adipiscing elit. Integer nec odio. Praesent libero. Sed cursus ante dapibus diam. Sed nisi. Nulla quis sem at nibh elementum imperdiet. Duis sagittis ipsum. Praesent mauris. Fusce nec tellus sed augue semper porta. Mauris massa. Vestibulum lacinia arcu eget nulla.</p>
+<div class="bfc">This BFC box avoids the floats instead of flowing around them.</div>
+</div>
+<div class="container">
+<div class="small"></div><div class="small"></div><div class="small"></div><div class="small"></div><div class="small"></div><div class="small"></div><div class="small"></div><div class="small"></div><div class="small"></div><div class="small"></div><div class="small"></div><div class="small"></div>
+<p class="clear">Cleared paragraph after many small floats that wrap.</p>
+</div>
+<div class="container">
+<div class="l" style="height:40px">A</div><div class="l" style="height:60px;width:80px">B</div><div class="r" style="height:30px">C</div>
+<div class="l" style="clear:left;height:30px">D (clear left)</div>
+<p>Short text.</p>
+</div>
+</body></html>

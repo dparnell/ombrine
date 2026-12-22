@@ -1,0 +1,909 @@
+package layout
+
+import (
+	"math"
+	"sort"
+	"strings"
+	"unicode/utf8"
+
+	"browser/css"
+	"browser/gfx/text"
+	"browser/layout/fc"
+)
+
+type itemKind uint8
+
+const (
+	itText itemKind = iota
+	itOpen
+	itClose
+	itAtomic
+	itBR
+	itFloat
+	itAbs
+	itBlock // block-level box inside an inline (block-in-inline)
+)
+
+// inlineItem is one piece of an inline formatting context's content.
+type inlineItem struct {
+	kind       itemKind
+	box        *Box
+	style      *css.ComputedStyle
+	start, end int // byte range in ifcData.para
+	font       *fontInfo
+	glyphs     text.Glyphs
+	cum        []float64 // cum[i] = advance of para[start:start+i]
+	level      uint8
+	ws         css.WhiteSpaceCollapse
+	nowrap     bool
+	decos      []decoration
+	edge       float64 // open: start edge (margin+border+padding); close: end edge
+	w          float64 // atomic: margin-box width
+	ascent     float64 // atomic: distance from margin-box top to baseline
+	shaped     bool
+}
+
+type ifcData struct {
+	items   []inlineItem
+	para    string
+	breaks  []text.Break
+	allowed []bool // per break: soft wrap allowed
+	hasBidi bool
+	rtl     bool
+}
+
+// ---------------------------------------------------------------------------
+// collection
+
+func (l *lctx) collectInline(root *Box) *ifcData {
+	d := &ifcData{rtl: root.Style.Direction == css.DirectionRtl}
+	var sb strings.Builder
+	prevSpace := true
+	base := l.inheritedDecos(root)
+	var walk func(p *Box, decos []decoration, depth int)
+	walk = func(p *Box, decos []decoration, depth int) {
+		for _, c := range p.Kids {
+			c.ifcRoot = root
+			switch {
+			case c.kind == kindText:
+				s := processWS(c.text, c.Style, &prevSpace)
+				if s == "" {
+					continue
+				}
+				start := sb.Len()
+				sb.WriteString(s)
+				d.items = append(d.items, inlineItem{kind: itText, box: c, style: c.Style, start: start, end: sb.Len(),
+					ws: c.Style.WhiteSpaceCollapse, nowrap: c.Style.TextWrapMode == css.TextWrapModeNowrap, decos: decos})
+			case c.kind == kindBR:
+				start := sb.Len()
+				sb.WriteByte('\n')
+				d.items = append(d.items, inlineItem{kind: itBR, box: c, style: c.Style, start: start, end: start + 1})
+				prevSpace = true
+			case c.kind == kindWBR:
+				start := sb.Len()
+				sb.WriteString("\u200b")
+				d.items = append(d.items, inlineItem{kind: itText, box: c, style: p.Style, start: start, end: sb.Len(), ws: css.WhiteSpaceCollapsePreserve})
+			case c.abspos:
+				d.items = append(d.items, inlineItem{kind: itAbs, box: c, style: c.Style, start: sb.Len(), end: sb.Len()})
+			case c.float != css.FloatNone:
+				d.items = append(d.items, inlineItem{kind: itFloat, box: c, style: c.Style, start: sb.Len(), end: sb.Len()})
+			case c.kind == kindInline:
+				dd := decos
+				if c.Style.TextDecorationLine != 0 {
+					dd = append(decos[:len(decos):len(decos)], l.decoFor(c.Style))
+				}
+				d.items = append(d.items, inlineItem{kind: itOpen, box: c, style: c.Style, start: sb.Len(), end: sb.Len()})
+				if depth < maxBoxDepth {
+					walk(c, dd, depth+1)
+				}
+				d.items = append(d.items, inlineItem{kind: itClose, box: c, style: c.Style, start: sb.Len(), end: sb.Len()})
+			case c.inline:
+				start := sb.Len()
+				sb.WriteString("\uFFFC")
+				d.items = append(d.items, inlineItem{kind: itAtomic, box: c, style: c.Style, start: start, end: sb.Len(),
+					nowrap: p.Style.TextWrapMode == css.TextWrapModeNowrap})
+				prevSpace = false
+			default:
+				start := sb.Len()
+				sb.WriteString("\uFFFC")
+				d.items = append(d.items, inlineItem{kind: itBlock, box: c, style: c.Style, start: start, end: sb.Len()})
+				prevSpace = true
+			}
+		}
+	}
+	walk(root, base, 0)
+	d.para = sb.String()
+	opts := text.LineBreakOptions{}
+	switch root.Style.WordBreak {
+	case css.WordBreakBreakAll:
+		opts.WordBreak = text.WordBreakBreakAll
+	case css.WordBreakKeepAll:
+		opts.WordBreak = text.WordBreakKeepAll
+	}
+	if root.Style.LineBreak == css.LineBreakAnywhere {
+		opts.Anywhere = true
+	}
+	if root.Style.LineBreak == css.LineBreakStrict {
+		opts.Strict = true
+	}
+	d.breaks = text.LineBreaks(d.para, opts)
+	d.computeAllowed()
+	d.hasBidi = d.rtl || needsBidi(d.para)
+	if d.hasBidi {
+		l.splitBidi(d, root)
+	}
+	return d
+}
+
+// processWS applies white-space processing to s.
+func processWS(s string, cs *css.ComputedStyle, prevSpace *bool) string {
+	switch cs.WhiteSpaceCollapse {
+	case css.WhiteSpaceCollapseCollapse:
+		var b []byte
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' {
+				if *prevSpace {
+					continue
+				}
+				b = append(b, ' ')
+				*prevSpace = true
+				continue
+			}
+			b = append(b, c)
+			*prevSpace = false
+		}
+		return string(b)
+	case css.WhiteSpaceCollapsePreserveBreaks:
+		var b []byte
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			switch c {
+			case '\n':
+				for len(b) > 0 && b[len(b)-1] == ' ' {
+					b = b[:len(b)-1]
+				}
+				b = append(b, '\n')
+				*prevSpace = true
+			case ' ', '\t', '\r', '\f':
+				if *prevSpace {
+					continue
+				}
+				b = append(b, ' ')
+				*prevSpace = true
+			default:
+				b = append(b, c)
+				*prevSpace = false
+			}
+		}
+		return string(b)
+	case css.WhiteSpaceCollapseDiscard:
+		var b []byte
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' {
+				continue
+			}
+			b = append(b, c)
+		}
+		*prevSpace = false
+		return string(b)
+	}
+	// preserve / preserve-spaces / break-spaces
+	if strings.IndexByte(s, '\r') >= 0 {
+		s = strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
+	}
+	if cs.WhiteSpaceCollapse == css.WhiteSpaceCollapsePreserveSpaces {
+		s = strings.ReplaceAll(s, "\n", " ")
+	}
+	*prevSpace = strings.HasSuffix(s, "\n")
+	return s
+}
+
+func (d *ifcData) itemAt(pos int) *inlineItem {
+	// last item with start <= pos < end (content items only)
+	i := sort.Search(len(d.items), func(i int) bool { return d.items[i].start > pos }) - 1
+	for ; i >= 0; i-- {
+		it := &d.items[i]
+		if it.end > it.start && pos >= it.start && pos < it.end {
+			return it
+		}
+		if it.end > it.start && it.end <= pos {
+			return nil
+		}
+	}
+	return nil
+}
+
+// computeAllowed suppresses soft wrap opportunities inside nowrap text.
+func (d *ifcData) computeAllowed() {
+	d.allowed = make([]bool, len(d.breaks))
+	for k, br := range d.breaks {
+		if br.Mandatory {
+			d.allowed[k] = true
+			continue
+		}
+		ok := true
+		if it := d.itemAt(br.Pos - 1); it != nil && it.nowrap {
+			ok = false
+		}
+		if it := d.itemAt(br.Pos); it != nil && it.nowrap && br.Pos > it.start {
+			ok = false
+		}
+		d.allowed[k] = ok
+	}
+}
+
+// nextBreak returns the first break opportunity after off: its position
+// and whether it is mandatory.
+func (d *ifcData) nextBreak(off int) (int, bool) {
+	k := sort.Search(len(d.breaks), func(i int) bool { return d.breaks[i].Pos > off })
+	for ; k < len(d.breaks); k++ {
+		if d.allowed[k] {
+			return d.breaks[k].Pos, d.breaks[k].Mandatory
+		}
+	}
+	return len(d.para), true
+}
+
+func (l *lctx) shapeItem(it *inlineItem, para string) {
+	if it.shaped {
+		return
+	}
+	it.shaped = true
+	it.font = l.font(it.style)
+	s := para[it.start:it.end]
+	if it.font.face != nil {
+		rtl := it.level%2 == 1
+		it.glyphs = text.Shape(it.font.face, it.font.size, s, l.shapeOpts(it.style, rtl))
+		if rtl {
+			// RTL shaping mirrors brackets and returns visual order; keep
+			// logical order here (lines reverse RTL runs when emitted)
+			g := it.glyphs
+			for a, b := 0, len(g)-1; a < b; a, b = a+1, b-1 {
+				g[a], g[b] = g[b], g[a]
+			}
+			x := 0.0
+			for k := range g {
+				g[k].X = x
+				x += g[k].Advance
+			}
+		}
+	}
+	n := len(s)
+	it.cum = make([]float64, n+1)
+	g := 0
+	w := 0.0
+	for i := 0; i <= n; i++ {
+		for g < len(it.glyphs) && it.glyphs[g].Cluster < i {
+			w += it.glyphs[g].Advance
+			g++
+		}
+		it.cum[i] = w
+	}
+	// tabs: advance to tab stops is approximated as tab-size spaces
+	if strings.IndexByte(s, '\t') >= 0 && it.ws != css.WhiteSpaceCollapseCollapse {
+		ts := 8.0
+		if it.style.TabSize.Unit == css.UnitNumber {
+			ts = it.style.TabSize.Value
+		} else if v, ok := fc.Length(it.style.TabSize, 0); ok && it.font.space > 0 {
+			ts = v / it.font.space
+		}
+		extra := math.Max(0, ts-1) * it.font.space
+		add := 0.0
+		for i := 0; i <= n; i++ {
+			it.cum[i] += add
+			if i < n && s[i] == '\t' {
+				add += extra
+				for gi := range it.glyphs {
+					if it.glyphs[gi].Cluster == i {
+						it.glyphs[gi].Advance += extra
+					}
+				}
+			}
+		}
+		x := 0.0
+		for gi := range it.glyphs {
+			it.glyphs[gi].X = x
+			x += it.glyphs[gi].Advance
+		}
+	}
+}
+
+// width of item text para[from:to].
+func (it *inlineItem) textWidth(from, to int) float64 {
+	a, b := from-it.start, to-it.start
+	if a < 0 {
+		a = 0
+	}
+	if b > len(it.cum)-1 {
+		b = len(it.cum) - 1
+	}
+	if b <= a {
+		return 0
+	}
+	return it.cum[b] - it.cum[a]
+}
+
+// ---------------------------------------------------------------------------
+// decorations
+
+func (l *lctx) decoFor(cs *css.ComputedStyle) decoration {
+	col := cs.TextDecorationColor
+	if col.Current {
+		c := cs.Color
+		c.Current = false
+		col = c
+	}
+	f := l.font(cs)
+	th := 0.0
+	if v, ok := fc.Length(cs.TextDecorationThickness, f.size); ok {
+		th = v
+	}
+	off := 0.0
+	if v, ok := fc.Length(cs.TextUnderlineOffset, f.size); ok {
+		off = v
+	}
+	return decoration{line: cs.TextDecorationLine, style: cs.TextDecorationStyle, color: col, thickness: th, offset: off, font: f}
+}
+
+// inheritedDecos collects decorations propagated to root's inline content
+// from root and its block ancestors.
+func (l *lctx) inheritedDecos(root *Box) []decoration {
+	var out []decoration
+	for b := root; b != nil; b = b.Parent {
+		if b.Style.TextDecorationLine != 0 && b.kind != kindMarker {
+			out = append([]decoration{l.decoFor(b.Style)}, out...)
+		}
+		if b.Parent == nil || b.abspos || b.float != css.FloatNone || b.inline || b.kind == kindMarker {
+			break
+		}
+		if b.Parent.kind == kindFlex || b.Parent.kind == kindGrid {
+			// propagation continues into flex/grid items in browsers
+		}
+	}
+	return out
+}
+
+// ---------------------------------------------------------------------------
+// bidi
+
+func needsBidi(s string) bool {
+	for _, r := range s {
+		if r >= 0x0590 && r <= 0x08FF || r >= 0xFB1D && r <= 0xFDFF || r >= 0xFE70 && r <= 0xFEFF ||
+			r >= 0x10800 && r <= 0x10FFF || r >= 0x1E800 && r <= 0x1EFFF || r >= 0x202A && r <= 0x202E || r >= 0x2066 && r <= 0x2069 {
+			return true
+		}
+	}
+	return false
+}
+
+// splitBidi resolves embedding levels and splits text items at level
+// boundaries.
+func (l *lctx) splitBidi(d *ifcData, root *Box) {
+	base := text.LTR
+	if d.rtl {
+		base = text.RTL
+	}
+	runs, baseLevel := text.BidiParagraph(d.para, base)
+	levelAt := func(pos int) uint8 {
+		k := sort.Search(len(runs), func(i int) bool { return runs[i].End > pos })
+		if k < len(runs) && runs[k].Start <= pos {
+			return runs[k].Level
+		}
+		return baseLevel
+	}
+	var out []inlineItem
+	for _, it := range d.items {
+		if it.kind != itText {
+			if it.end > it.start {
+				it.level = levelAt(it.start)
+			} else {
+				it.level = baseLevel
+			}
+			out = append(out, it)
+			continue
+		}
+		s := it.start
+		cur := levelAt(s)
+		for p := it.start; p < it.end; {
+			_, sz := utf8.DecodeRuneInString(d.para[p:])
+			lv := levelAt(p)
+			if lv != cur {
+				ni := it
+				ni.start, ni.end, ni.level = s, p, cur
+				out = append(out, ni)
+				s, cur = p, lv
+			}
+			p += sz
+		}
+		ni := it
+		ni.start, ni.end, ni.level = s, it.end, cur
+		out = append(out, ni)
+	}
+	d.items = out
+}
+
+// ---------------------------------------------------------------------------
+// line breaking
+
+type part struct {
+	it       int
+	from, to int
+	x, w     float64
+}
+
+type lineBreaker struct {
+	l        *lctx
+	root     *Box
+	d        *ifcData
+	f        *bfc
+	bx, by   float64
+	cx, cy   float64
+	cw       float64
+	cbH      float64
+	y        float64 // content-box coordinates
+	strut    *fontInfo
+	strutH   float64
+	first    bool
+	open     []int // item indices of inline boxes open at the current line start
+	deferred []int
+	lines    []*lineBox
+}
+
+// layoutInlineContent lays out the inline-level content of block container
+// root and returns the content height.
+func (l *lctx) layoutInlineContent(root *Box, f *bfc, bx, by, cbH float64) float64 {
+	if root.ifc == nil || root.ifc.items == nil {
+		root.ifc = l.collectInline(root)
+	}
+	d := root.ifc
+	lb := &lineBreaker{l: l, root: root, d: d, f: f, bx: bx, by: by, cx: root.contentX(), cy: root.contentY(), cw: root.contentW(), cbH: cbH, first: true}
+	lb.strut = l.font(root.Style)
+	lb.strutH = l.lineHeight(root.Style, lb.strut)
+	// prepare items
+	for i := range d.items {
+		it := &d.items[i]
+		switch it.kind {
+		case itText:
+			l.shapeItem(it, d.para)
+		case itOpen, itClose:
+			b := it.box
+			l.resolveEdges(b, lb.cw)
+			b.ifcRoot = root
+			if it.kind == itOpen {
+				it.edge = b.margin.Left + b.border.Left + b.padding.Left
+				if b.Style.Direction == css.DirectionRtl {
+					it.edge = b.margin.Right + b.border.Right + b.padding.Right
+				}
+				l.applyRelative(b, lb.cw, cbH)
+				b.X, b.Y = b.relX, b.relY
+			} else {
+				it.edge = b.margin.Right + b.border.Right + b.padding.Right
+				if b.Style.Direction == css.DirectionRtl {
+					it.edge = b.margin.Left + b.border.Left + b.padding.Left
+				}
+			}
+		case itAtomic:
+			l.layoutAtomic(it, lb.cw, cbH)
+		}
+	}
+	for _, it := range d.items {
+		if it.kind == itText {
+			it.box.X, it.box.Y = 0, 0
+		}
+	}
+	lb.run()
+	root.lines = lb.lines
+	l.processInlineCBs(root)
+	h := lb.y
+	if len(lb.lines) > 0 {
+		root.baseline = lb.lines[0].baseline
+	}
+	return math.Max(0, h)
+}
+
+// layoutAtomic lays out an atomic inline box.
+func (l *lctx) layoutAtomic(it *inlineItem, cw, cbH float64) {
+	c := it.box
+	c.lastCBW = cw
+	l.resolveEdges(c, cw)
+	c.W = l.shrinkWidth(c, cw, cw)
+	l.layoutInside(c, nil, 0, 0, cbH, -1)
+	it.w = c.marginBoxW()
+	base, ok := atomicBaseline(c)
+	if ok {
+		it.ascent = c.margin.Top + base
+	} else {
+		it.ascent = c.marginBoxH()
+	}
+}
+
+// atomicBaseline returns the baseline of an atomic inline from its
+// border-box top.
+func atomicBaseline(c *Box) (float64, bool) {
+	switch c.kind {
+	case kindReplaced:
+		if c.repl != nil {
+			switch c.repl.kind {
+			case replTextInput, replButton, replSelect, replFile:
+				// text controls align on their text baseline
+				return c.baseline, c.hasBase
+			}
+		}
+		return 0, false
+	case kindBlock:
+		if c.isScrollContainer() {
+			return 0, false
+		}
+		return lastBaseline(c)
+	case kindFlex, kindGrid, kindTableWrapper:
+		if c.hasBase {
+			return c.baseline, true
+		}
+		return 0, false
+	}
+	return 0, false
+}
+
+const eps = 0.01
+
+func (lb *lineBreaker) lineSpace(y, h float64) (float64, float64) {
+	if len(lb.f.floats) == 0 {
+		return 0, lb.cw
+	}
+	x0 := lb.bx + lb.cx
+	l, r := lb.f.band(lb.by+lb.cy+y, h, x0, x0+lb.cw)
+	return l - x0, r - x0
+}
+
+func (lb *lineBreaker) indent() float64 {
+	cs := lb.root.Style
+	v, ok := fc.Length(cs.TextIndent.Length, lb.cw)
+	if !ok {
+		return 0
+	}
+	return v
+}
+
+func (lb *lineBreaker) run() {
+	d := lb.d
+	items := d.items
+	i, off := 0, 0
+	guard := 0
+	for i < len(items) && guard < 10_000_000 {
+		guard++
+		// block-in-inline
+		if items[i].kind == itBlock {
+			lb.blockInInline(&items[i])
+			i++
+			if i < len(items) {
+				off = items[i].start
+			}
+			lb.first = false
+			continue
+		}
+		left, right := lb.lineSpace(lb.y, lb.strutH)
+		ind := 0.0
+		cs := lb.root.Style
+		if lb.first != cs.TextIndent.Hanging {
+			ind = lb.indent()
+		}
+		avail := right - left - ind
+		var parts []part
+		lw, trail := 0.0, 0.0
+		hasContent := false
+		forced := false
+		for i < len(items) {
+			if items[i].kind == itBlock {
+				forced = true
+				break
+			}
+			np, mand := d.nextBreak(off)
+			segParts, ni, noff, segW, segTrail, segContent, segFloats := lb.segment(i, off, np)
+			if len(segParts) == 0 && ni == i && noff == off {
+				// no progress: force consumption of one item
+				segParts = []part{{it: i, from: items[i].start, to: items[i].end}}
+				ni, noff = i+1, items[i].end
+			}
+			fits := lw-trail+segW-segTrail <= avail+eps
+			if hasContent && !fits {
+				break
+			}
+			if !hasContent && !fits && segContent && lb.canBreakWord(segParts) {
+				// emergency break inside the word
+				cut := lb.emergencyCut(segParts, avail-(lw-trail))
+				if cut != nil {
+					segParts, ni, noff, segW, segTrail = cut.parts, cut.ni, cut.noff, cut.w, 0
+					mand = false
+				}
+			}
+			parts = append(parts, segParts...)
+			if segContent {
+				lw += segW
+				trail = segTrail
+				hasContent = true
+			} else {
+				lw += segW
+				trail += segW
+				if lb.segHasEdgeOrBR(segParts) {
+					hasContent = true
+				}
+			}
+			i, off = ni, noff
+			// floats in this segment
+			for _, fi := range segFloats {
+				fit := lb.placeFloatInline(fi, lw-trail, avail)
+				if fit {
+					left, right = lb.lineSpace(lb.y, lb.strutH)
+					avail = right - left - ind
+				}
+			}
+			if mand && noff >= np {
+				forced = true
+				break
+			}
+			if i < len(items) && items[i].start > off {
+				off = items[i].start
+			}
+		}
+		lb.finish(parts, left, ind, avail, forced || i >= len(items), hasContent)
+		lb.first = false
+		for _, fi := range lb.deferred {
+			lb.placeFloatAt(fi, lb.by+lb.cy+lb.y)
+		}
+		lb.deferred = lb.deferred[:0]
+	}
+}
+
+func (lb *lineBreaker) segHasEdgeOrBR(ps []part) bool {
+	for _, p := range ps {
+		it := &lb.d.items[p.it]
+		switch it.kind {
+		case itBR:
+			return true
+		case itOpen, itClose:
+			b := it.box
+			if b.border.Left+b.border.Right+b.padding.Left+b.padding.Right+math.Abs(b.margin.Left)+math.Abs(b.margin.Right) > 0 {
+				return true
+			}
+		case itText:
+			if it.ws != css.WhiteSpaceCollapseCollapse && p.to > p.from {
+				return true // preserved white space
+			}
+		}
+	}
+	return false
+}
+
+// segment collects the items from (i, off) up to break opportunity np.
+func (lb *lineBreaker) segment(i, off, np int) (ps []part, ni, noff int, w, trail float64, content bool, floats []int) {
+	items := lb.d.items
+	para := lb.d.para
+	for i < len(items) {
+		it := &items[i]
+		switch it.kind {
+		case itText:
+			if off < it.start {
+				off = it.start
+			}
+			if it.start >= np {
+				goto done
+			}
+			to := it.end
+			if to > np {
+				to = np
+			}
+			if off < to {
+				ps = append(ps, part{it: i, from: off, to: to})
+				tw := it.textWidth(off, to)
+				w += tw
+				// trailing hangable spaces
+				sp := 0.0
+				k := to
+				hang := it.ws == css.WhiteSpaceCollapseCollapse || it.ws == css.WhiteSpaceCollapsePreserveBreaks || (it.ws == css.WhiteSpaceCollapsePreserve && !it.nowrap)
+				for hang && k > off && (para[k-1] == ' ' || para[k-1] == '\n') {
+					k--
+				}
+				if hang {
+					sp = it.textWidth(k, to)
+				}
+				if k > off && !onlyIgnorable(para[off:k]) {
+					content = true
+					trail = sp
+				} else {
+					trail += tw
+				}
+			}
+			off = to
+			if off >= it.end {
+				i++
+				continue
+			}
+			goto done
+		case itOpen:
+			if it.start >= np && np > off {
+				goto done
+			}
+			ps = append(ps, part{it: i, from: it.start, to: it.start})
+			w += it.edge
+			i++
+		case itClose:
+			if it.start > np {
+				goto done
+			}
+			ps = append(ps, part{it: i, from: it.start, to: it.start})
+			w += it.edge
+			i++
+		case itAtomic:
+			if it.start >= np {
+				goto done
+			}
+			ps = append(ps, part{it: i, from: it.start, to: it.end})
+			w += it.w
+			content = true
+			trail = 0
+			off = it.end
+			i++
+		case itBR:
+			if it.start >= np {
+				goto done
+			}
+			ps = append(ps, part{it: i, from: it.start, to: it.end})
+			off = it.end
+			i++
+			goto done
+		case itFloat, itAbs:
+			if it.start > np {
+				goto done
+			}
+			ps = append(ps, part{it: i, from: it.start, to: it.start})
+			if it.kind == itFloat {
+				floats = append(floats, i)
+			}
+			i++
+		case itBlock:
+			goto done
+		}
+	}
+done:
+	return ps, i, off, w, trail, content, floats
+}
+
+func onlyIgnorable(s string) bool {
+	for _, r := range s {
+		if r != 0x200B && r != 0xAD && r != ' ' && r != '\n' {
+			return false
+		}
+	}
+	return true
+}
+
+func (lb *lineBreaker) canBreakWord(ps []part) bool {
+	for _, p := range ps {
+		it := &lb.d.items[p.it]
+		if it.kind == itText && !it.nowrap {
+			cs := it.style
+			if cs.OverflowWrap != css.OverflowWrapNormal || cs.WordBreak == css.WordBreakBreakWord {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type cutResult struct {
+	parts    []part
+	ni, noff int
+	w        float64
+}
+
+// emergencyCut breaks a too-long word at a grapheme boundary so that it
+// fits avail (at least one grapheme stays on the line).
+func (lb *lineBreaker) emergencyCut(ps []part, avail float64) *cutResult {
+	w := 0.0
+	var out []part
+	for _, p := range ps {
+		it := &lb.d.items[p.it]
+		if it.kind != itText {
+			out = append(out, p)
+			switch it.kind {
+			case itOpen, itClose:
+				w += it.edge
+			case itAtomic:
+				w += it.w
+			}
+			continue
+		}
+		s := lb.d.para[p.from:p.to]
+		gb := text.GraphemeBoundaries(s)
+		best := -1
+		for _, g := range gb {
+			if g == 0 {
+				continue
+			}
+			if w+it.textWidth(p.from, p.from+g) <= avail+eps || best < 0 && len(out) == 0 {
+				best = g
+				if w+it.textWidth(p.from, p.from+g) > avail+eps {
+					break
+				}
+				continue
+			}
+			break
+		}
+		if best < 0 {
+			if len(out) == 0 {
+				return nil
+			}
+			return &cutResult{parts: out, ni: p.it, noff: p.from, w: w}
+		}
+		if p.from+best >= p.to {
+			out = append(out, p)
+			w += it.textWidth(p.from, p.to)
+			continue
+		}
+		out = append(out, part{it: p.it, from: p.from, to: p.from + best})
+		w += it.textWidth(p.from, p.from+best)
+		return &cutResult{parts: out, ni: p.it, noff: p.from + best, w: w}
+	}
+	return nil
+}
+
+// placeFloatInline places a float encountered on the current line: beside
+// the content if it fits, otherwise after the line.
+func (lb *lineBreaker) placeFloatInline(fi int, used, avail float64) bool {
+	it := &lb.d.items[fi]
+	c := it.box
+	l := lb.l
+	l.resolveEdges(c, lb.cw)
+	c.W = l.shrinkWidth(c, lb.cw, lb.cw)
+	l.layoutInside(c, nil, 0, 0, lb.cbH, -1)
+	if used+c.marginBoxW() <= avail+eps || used == 0 {
+		lb.placeFloatAt(fi, lb.by+lb.cy+lb.y)
+		return true
+	}
+	lb.deferred = append(lb.deferred, fi)
+	return false
+}
+
+func (lb *lineBreaker) placeFloatAt(fi int, minY float64) {
+	c := lb.d.items[fi].box
+	if cl := c.Style.Clear; cl != css.ClearNone {
+		if fb := lb.f.bottom(physicalClear(cl, c.Style.Direction)); fb > minY {
+			minY = fb
+		}
+	}
+	x0 := lb.bx + lb.cx
+	fx, fy := lb.f.place(c.marginBoxW(), c.marginBoxH(), c.float == css.FloatLeft, minY, x0, x0+lb.cw)
+	// float positions are relative to its parent box origin; floats inside
+	// inline boxes share the IFC root origin (plus inline rel offsets)
+	ox, oy := inlineOrigin(c.Parent, lb.root)
+	c.X = fx - lb.bx + c.margin.Left - ox
+	c.Y = fy - lb.by + c.margin.Top - oy
+	lb.l.applyRelative(c, lb.cw, lb.cbH)
+}
+
+// inlineOrigin returns the offset of box p's origin relative to IFC root
+// (sum of relative offsets of inline ancestors).
+func inlineOrigin(p, root *Box) (float64, float64) {
+	x, y := 0.0, 0.0
+	for b := p; b != nil && b != root; b = b.Parent {
+		x += b.X
+		y += b.Y
+	}
+	return x, y
+}
+
+func (lb *lineBreaker) blockInInline(it *inlineItem) {
+	c := it.box
+	l := lb.l
+	l.resolveEdges(c, lb.cw)
+	c.W = l.blockWidth(c, lb.cw, lb.cw)
+	ox, oy := inlineOrigin(c.Parent, lb.root)
+	lb.y += c.margin.Top
+	c.X = lb.cx + c.margin.Left - ox
+	c.Y = lb.cy + lb.y - oy
+	l.layoutInside(c, lb.f, lb.bx+lb.cx+c.margin.Left, lb.by+lb.cy+lb.y, lb.cbH, -1)
+	lb.y += c.H + c.margin.Bottom
+	l.applyRelative(c, lb.cw, lb.cbH)
+}
