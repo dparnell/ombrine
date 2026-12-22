@@ -2416,21 +2416,7 @@ func parseBasicShape(c *ComponentValue, s *specShape) bool {
 		}
 		return l, ok
 	}
-	switch name {
-	case "inset":
-		s.Kind = ShapeInset
-		for !a.done() && len(s.args) < 4 {
-			l, ok := parseLengthCV(a.peek(), fNeg|fPct)
-			if !ok {
-				break
-			}
-			a.i++
-			s.args = append(s.args, l)
-		}
-		if len(s.args) == 0 {
-			return false
-		}
-		s.args = expandBox(s.args)
+	parseRound := func() bool {
 		if _, ok := a.keyword("round"); ok {
 			var hs []Length
 			for !a.done() {
@@ -2465,6 +2451,26 @@ func parseBasicShape(c *ComponentValue, s *specShape) bool {
 				s.radii[i] = [2]Length{hs[i], vs[i]}
 			}
 			s.hasRadii = true
+		}
+		return true
+	}
+	switch name {
+	case "inset":
+		s.Kind = ShapeInset
+		for !a.done() && len(s.args) < 4 {
+			l, ok := parseLengthCV(a.peek(), fNeg|fPct)
+			if !ok {
+				break
+			}
+			a.i++
+			s.args = append(s.args, l)
+		}
+		if len(s.args) == 0 {
+			return false
+		}
+		s.args = expandBox(s.args)
+		if !parseRound() {
+			return false
 		}
 	case "circle", "ellipse":
 		s.Kind = ShapeCircle
@@ -2580,8 +2586,8 @@ func parseBasicShape(c *ComponentValue, s *specShape) bool {
 				s.args[i] = Px(0)
 			}
 		}
-		if _, ok := a.keyword("round"); ok {
-			a.i = len(a.v)
+		if !parseRound() {
+			return false
 		}
 	default:
 		return false

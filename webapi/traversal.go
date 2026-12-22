@@ -311,142 +311,147 @@ func (w *Window) newNodeIterator(c *Call, d *dom.Document) js.Value {
 }
 
 // ---------------------------------------------------------------------------
-// Selection (minimal: a list of ranges, no rendering)
+// Selection: backed by the document's dom.Selection, which the engine
+// also uses (mouse selection, highlighting, copy).
 
 type selectionHost struct {
-	ranges []*dom.Range
+	doc *dom.Document
 }
 
 func (w *Window) getSelection() js.Value {
+	if w.doc == nil {
+		return js.Null
+	}
 	if w.selectionObj == nil {
-		w.selectionObj = w.rt.NewHostObject(w.classes["Selection"].JS, &selectionHost{})
+		w.selectionObj = w.rt.NewHostObject(w.classes["Selection"].JS, &selectionHost{doc: w.doc})
 	}
 	return w.selectionObj.Value()
 }
 
+// queueSelectionChange fires one selectionchange event at the document
+// per task in which the selection changed.
+func (w *Window) queueSelectionChange() {
+	if w.closed || w.selChangeQueued || w.doc == nil {
+		return
+	}
+	w.selChangeQueued = true
+	w.Post("selectionchange", func() {
+		w.selChangeQueued = false
+		w.FireEvent(&w.doc.Node, "selectionchange", false, false)
+	})
+}
+
 func (w *Window) installSelection() {
 	s := w.DefineClass("Selection", "", nil, 0)
-	sh := func(c *Call) *selectionHost { return HostAs[*selectionHost](c) }
-	first := func(c *Call) *dom.Range {
-		h := sh(c)
-		if len(h.ranges) == 0 {
-			return nil
-		}
-		return h.ranges[0]
-	}
-	s.Getter("rangeCount", func(c *Call) js.Value { return Int(len(sh(c).ranges)) })
-	s.Getter("isCollapsed", func(c *Call) js.Value { r := first(c); return Bool(r == nil || r.Collapsed()) })
+	sel := func(c *Call) *dom.Selection { return HostAs[*selectionHost](c).doc.Selection() }
+	s.Getter("rangeCount", func(c *Call) js.Value { return Int(sel(c).RangeCount()) })
+	s.Getter("isCollapsed", func(c *Call) js.Value { return Bool(sel(c).IsCollapsed()) })
 	s.Getter("type", func(c *Call) js.Value {
-		r := first(c)
+		x := sel(c)
 		switch {
-		case r == nil:
+		case x.Range() == nil:
 			return Str("None")
-		case r.Collapsed():
+		case x.IsCollapsed():
 			return Str("Caret")
 		}
 		return Str("Range")
 	})
-	s.Getter("anchorNode", func(c *Call) js.Value {
-		if r := first(c); r != nil {
-			return w.Wrap(r.StartContainer())
+	s.Getter("direction", func(c *Call) js.Value {
+		x := sel(c)
+		switch {
+		case x.Range() == nil || x.IsCollapsed():
+			return Str("none")
+		case x.Backward():
+			return Str("backward")
 		}
-		return js.Null
+		return Str("forward")
 	})
-	s.Getter("anchorOffset", func(c *Call) js.Value {
-		if r := first(c); r != nil {
-			return Int(r.StartOffset())
-		}
-		return Int(0)
-	})
-	s.Getter("focusNode", func(c *Call) js.Value {
-		if r := first(c); r != nil {
-			return w.Wrap(r.EndContainer())
-		}
-		return js.Null
-	})
-	s.Getter("focusOffset", func(c *Call) js.Value {
-		if r := first(c); r != nil {
-			return Int(r.EndOffset())
-		}
-		return Int(0)
-	})
+	s.Getter("anchorNode", func(c *Call) js.Value { n, _ := sel(c).Anchor(); return w.Wrap(n) })
+	s.Getter("anchorOffset", func(c *Call) js.Value { _, o := sel(c).Anchor(); return Int(o) })
+	s.Getter("focusNode", func(c *Call) js.Value { n, _ := sel(c).Focus(); return w.Wrap(n) })
+	s.Getter("focusOffset", func(c *Call) js.Value { _, o := sel(c).Focus(); return Int(o) })
 	s.Method("getRangeAt", 1, func(c *Call) js.Value {
-		h := sh(c)
+		x := sel(c)
 		i := int(c.ULong(0))
-		if i >= len(h.ranges) {
+		if i >= x.RangeCount() {
 			c.DOMError("IndexSizeError", "The index provided is out of range.")
 		}
-		return w.wrapRange(h.ranges[i])
+		r := x.Range()
+		// the same Range object while the selection's range is the same
+		if w.selRange != r || w.selRangeObj == nil {
+			w.selRange, w.selRangeObj = r, w.wrapRange(r).Object()
+		}
+		return w.selRangeObj.Value()
 	})
 	s.Method("addRange", 1, func(c *Call) js.Value {
 		r, ok := ArgHost[*dom.Range](c, 0)
 		if !ok {
 			c.TypeError("parameter 1 is not of type 'Range'.")
 		}
-		h := sh(c)
-		if len(h.ranges) == 0 {
-			h.ranges = append(h.ranges, r)
+		sel(c).AddRange(r)
+		if sel(c).Range() == r {
+			w.selRange, w.selRangeObj = r, c.Arg(0).Object()
 		}
 		return js.Undefined
 	})
 	s.Method("removeRange", 1, func(c *Call) js.Value {
-		r, _ := ArgHost[*dom.Range](c, 0)
-		h := sh(c)
-		for i, x := range h.ranges {
-			if x == r {
-				h.ranges = append(h.ranges[:i], h.ranges[i+1:]...)
-				break
-			}
+		r, ok := ArgHost[*dom.Range](c, 0)
+		if !ok {
+			c.TypeError("parameter 1 is not of type 'Range'.")
 		}
+		c.Check(sel(c).RemoveRange(r))
 		return js.Undefined
 	})
-	clear := func(c *Call) js.Value { sh(c).ranges = nil; return js.Undefined }
+	clear := func(c *Call) js.Value { sel(c).RemoveAllRanges(); return js.Undefined }
 	s.Method("removeAllRanges", 0, clear)
 	s.Method("empty", 0, clear)
-	s.Method("collapse", 1, func(c *Call) js.Value {
+	collapse := func(c *Call) js.Value {
 		n := c.NullableNode(0)
-		h := sh(c)
-		if n == nil {
-			h.ranges = nil
-			return js.Undefined
+		c.Check(sel(c).Collapse(n, int(c.ULong(1))))
+		return js.Undefined
+	}
+	s.Method("collapse", 1, collapse)
+	s.Method("setPosition", 1, collapse)
+	s.Method("collapseToStart", 0, func(c *Call) js.Value {
+		x := sel(c)
+		r := x.Range()
+		if r == nil {
+			c.DOMError("InvalidStateError", "There is no selection to collapse.")
 		}
-		r := n.OwnerDocument.CreateRange()
-		c.Check(r.SetStart(n, int(c.ULong(1))))
-		r.Collapse(true)
-		h.ranges = []*dom.Range{r}
+		c.Check(x.Collapse(r.StartContainer(), r.StartOffset()))
+		return js.Undefined
+	})
+	s.Method("collapseToEnd", 0, func(c *Call) js.Value {
+		x := sel(c)
+		r := x.Range()
+		if r == nil {
+			c.DOMError("InvalidStateError", "There is no selection to collapse.")
+		}
+		c.Check(x.Collapse(r.EndContainer(), r.EndOffset()))
 		return js.Undefined
 	})
 	s.Method("selectAllChildren", 1, func(c *Call) js.Value {
-		n := c.NodeArg(0)
-		r := n.OwnerDocument.CreateRange()
-		c.Check(r.SelectNodeContents(n))
-		sh(c).ranges = []*dom.Range{r}
+		c.Check(sel(c).SelectAllChildren(c.NodeArg(0)))
 		return js.Undefined
 	})
 	s.Method("setBaseAndExtent", 4, func(c *Call) js.Value {
 		a, f := c.NodeArg(0), c.NodeArg(2)
-		r := a.OwnerDocument.CreateRange()
-		c.Check(r.SetStart(a, int(c.ULong(1))))
-		c.Check(r.SetEnd(f, int(c.ULong(3))))
-		sh(c).ranges = []*dom.Range{r}
+		c.Check(sel(c).SetBaseAndExtent(a, int(c.ULong(1)), f, int(c.ULong(3))))
+		return js.Undefined
+	})
+	s.Method("extend", 1, func(c *Call) js.Value {
+		c.Check(sel(c).Extend(c.NodeArg(0), int(c.ULong(1))))
 		return js.Undefined
 	})
 	s.Method("containsNode", 1, func(c *Call) js.Value {
-		r := first(c)
-		return Bool(r != nil && r.IntersectsNode(c.NodeArg(0)))
+		return Bool(sel(c).ContainsNode(c.NodeArg(0), c.Bool(1)))
 	})
 	s.Method("deleteFromDocument", 0, func(c *Call) js.Value {
-		if r := first(c); r != nil {
+		if r := sel(c).Range(); r != nil {
 			c.Check(r.DeleteContents())
 		}
 		return js.Undefined
 	})
-	s.Method("toString", 0, func(c *Call) js.Value {
-		if r := first(c); r != nil {
-			return Str(r.String())
-		}
-		return Str("")
-	})
-	s.Method("extend", 1, func(c *Call) js.Value { return js.Undefined })
+	s.Method("toString", 0, func(c *Call) js.Value { return Str(sel(c).String()) })
 	s.Method("modify", 0, func(c *Call) js.Value { return js.Undefined })
 }

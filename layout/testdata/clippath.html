@@ -1,0 +1,31 @@
+<!doctype html>
+<html><head><style>
+body { font: 13px sans-serif; margin: 10px; }
+.row { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 14px; }
+.b { width: 100px; height: 80px; background: linear-gradient(135deg, #e33, #33e); padding: 5px; border: 6px solid #2a2; color: white; }
+.c1 { clip-path: inset(10px 20px round 12px); }
+.c2 { clip-path: circle(40%); }
+.c3 { clip-path: ellipse(50% 30% at 50% 50%); }
+.c4 { clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%); }
+.c5 { clip-path: path("M 10 10 L 100 20 L 60 90 Z"); }
+.c6 { clip-path: xywh(10px 10px 60% 50% round 8px); }
+.c7 { clip-path: rect(5px 90px 70px 20px); }
+.c8 { clip-path: content-box; }
+.c9 { clip-path: circle(30% at 0 0) padding-box; }
+.c10 { clip-path: url(#cp); }
+.c11 { clip-path: url(#cpobb); }
+.c12 { -webkit-clip-path: polygon(evenodd, 0 0, 100% 0, 100% 100%, 0 100%, 0 0, 30% 30%, 70% 30%, 70% 70%, 30% 70%, 30% 30%); }
+.child { position: relative; left: 60px; top: 20px; width: 80px; height: 40px; background: gold; }
+</style></head><body>
+<div class=row>
+<div class="b c1">inset</div><div class="b c2">circle</div><div class="b c3">ellipse</div><div class="b c4">polygon</div><div class="b c5">path</div><div class="b c6">xywh</div>
+</div>
+<div class=row>
+<div class="b c7">rect</div><div class="b c8">content-box</div><div class="b c9">circle padding-box</div><div class="b c10">url clipPath</div><div class="b c11">url obb</div><div class="b c12">evenodd</div>
+</div>
+<div class=row><div class="b c2"><div class=child>child</div></div></div>
+<svg width="0" height="0" style="position:absolute">
+ <clipPath id="cp"><circle cx="30" cy="30" r="30"/><rect x="60" y="40" width="50" height="40"/></clipPath>
+ <clipPath id="cpobb" clipPathUnits="objectBoundingBox"><polygon points="0,1 .5,0 1,1"/></clipPath>
+</svg>
+</body></html>

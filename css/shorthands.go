@@ -175,18 +175,18 @@ func defineShorthands() {
 	reg4("border-color", sideNames(func(s string) string { return "border-" + s + "-color" }))
 	reg4("scroll-margin", sideNames(func(s string) string { return "scroll-margin-" + s }))
 	reg4("scroll-padding", sideNames(func(s string) string { return "scroll-padding-" + s }))
-	reg("margin-block", []string{"margin-top", "margin-bottom"}, pair("margin-top", "margin-bottom"))
-	reg("margin-inline", []string{"margin-left", "margin-right"}, pair("margin-left", "margin-right"))
-	reg("padding-block", []string{"padding-top", "padding-bottom"}, pair("padding-top", "padding-bottom"))
-	reg("padding-inline", []string{"padding-left", "padding-right"}, pair("padding-left", "padding-right"))
-	reg("inset-block", []string{"top", "bottom"}, pair("top", "bottom"))
-	reg("inset-inline", []string{"left", "right"}, pair("left", "right"))
-	reg("border-block-width", []string{"border-top-width", "border-bottom-width"}, pair("border-top-width", "border-bottom-width"))
-	reg("border-inline-width", []string{"border-left-width", "border-right-width"}, pair("border-left-width", "border-right-width"))
-	reg("border-block-style", []string{"border-top-style", "border-bottom-style"}, pair("border-top-style", "border-bottom-style"))
-	reg("border-inline-style", []string{"border-left-style", "border-right-style"}, pair("border-left-style", "border-right-style"))
-	reg("border-block-color", []string{"border-top-color", "border-bottom-color"}, pair("border-top-color", "border-bottom-color"))
-	reg("border-inline-color", []string{"border-left-color", "border-right-color"}, pair("border-left-color", "border-right-color"))
+	reg("margin-block", []string{"margin-block-start", "margin-block-end"}, pair("margin-block-start", "margin-block-end"))
+	reg("margin-inline", []string{"margin-inline-start", "margin-inline-end"}, pair("margin-inline-start", "margin-inline-end"))
+	reg("padding-block", []string{"padding-block-start", "padding-block-end"}, pair("padding-block-start", "padding-block-end"))
+	reg("padding-inline", []string{"padding-inline-start", "padding-inline-end"}, pair("padding-inline-start", "padding-inline-end"))
+	reg("inset-block", []string{"inset-block-start", "inset-block-end"}, pair("inset-block-start", "inset-block-end"))
+	reg("inset-inline", []string{"inset-inline-start", "inset-inline-end"}, pair("inset-inline-start", "inset-inline-end"))
+	reg("border-block-width", []string{"border-block-start-width", "border-block-end-width"}, pair("border-block-start-width", "border-block-end-width"))
+	reg("border-inline-width", []string{"border-inline-start-width", "border-inline-end-width"}, pair("border-inline-start-width", "border-inline-end-width"))
+	reg("border-block-style", []string{"border-block-start-style", "border-block-end-style"}, pair("border-block-start-style", "border-block-end-style"))
+	reg("border-inline-style", []string{"border-inline-start-style", "border-inline-end-style"}, pair("border-inline-start-style", "border-inline-end-style"))
+	reg("border-block-color", []string{"border-block-start-color", "border-block-end-color"}, pair("border-block-start-color", "border-block-end-color"))
+	reg("border-inline-color", []string{"border-inline-start-color", "border-inline-end-color"}, pair("border-inline-start-color", "border-inline-end-color"))
 
 	// border sides
 	sideExpand := func(w, s, c string) expandFn {
@@ -202,8 +202,8 @@ func defineShorthands() {
 		w, st, c := "border-"+s+"-width", "border-"+s+"-style", "border-"+s+"-color"
 		reg("border-"+s, []string{w, st, c}, sideExpand(w, st, c))
 	}
-	for logical, physical := range map[string]string{"border-block-start": "top", "border-block-end": "bottom", "border-inline-start": "left", "border-inline-end": "right"} {
-		w, st, c := "border-"+physical+"-width", "border-"+physical+"-style", "border-"+physical+"-color"
+	for _, logical := range []string{"border-block-start", "border-block-end", "border-inline-start", "border-inline-end"} {
+		w, st, c := logical+"-width", logical+"-style", logical+"-color"
 		reg(logical, []string{w, st, c}, sideExpand(w, st, c))
 	}
 	multiSide := func(ss []string) ([]string, expandFn) {
@@ -230,9 +230,9 @@ func defineShorthands() {
 			return m, true
 		}
 	}
-	lh, e := multiSide([]string{"top", "bottom"})
+	lh, e := multiSide([]string{"block-start", "block-end"})
 	reg("border-block", lh, e)
-	lh, e = multiSide([]string{"left", "right"})
+	lh, e = multiSide([]string{"inline-start", "inline-end"})
 	reg("border-inline", lh, e)
 	// border also resets border-image
 	borderLH, borderE := multiSide(sides[:])
@@ -599,6 +599,26 @@ func defineShorthands() {
 		return tokMap{pid("background-position-x"): joinLayers(xs), pid("background-position-y"): joinLayers(ys)}, p.done()
 	})
 
+	reg("mask-position", []string{"mask-position-x", "mask-position-y"}, func(p *vcur) (tokMap, bool) {
+		var xs, ys [][]ComponentValue
+		for {
+			pos, ok := parsePosition(p)
+			if !ok {
+				return nil, false
+			}
+			xs = append(xs, lengthTokens(pos.x))
+			ys = append(ys, lengthTokens(pos.y))
+			if !p.comma() {
+				break
+			}
+		}
+		return tokMap{pid("mask-position-x"): joinLayers(xs), pid("mask-position-y"): joinLayers(ys)}, p.done()
+	})
+	alias("-webkit-mask-position", "mask-position")
+	reg("mask", []string{"mask-image", "mask-position-x", "mask-position-y", "mask-size", "mask-repeat",
+		"mask-origin", "mask-clip", "mask-composite", "mask-mode"}, expandMask)
+	alias("-webkit-mask", "mask")
+
 	bgLonghands := []string{"background-image", "background-position-x", "background-position-y", "background-size",
 		"background-repeat", "background-attachment", "background-origin", "background-clip", "background-color"}
 	reg("background", bgLonghands, expandBackground)
@@ -809,6 +829,118 @@ func expandBackground(p *vcur) (tokMap, bool) {
 	if color != nil {
 		m[pid("background-color")] = color
 	}
+	return m, true
+}
+
+// expandMask expands the mask shorthand (CSS Masking 1 §7.1): per layer
+// <mask-reference> || <position> [/ <bg-size>]? || <repeat-style> ||
+// <geometry-box> || [<geometry-box> | no-clip] || <compositing-operator> ||
+// <masking-mode>.
+func expandMask(p *vcur) (tokMap, bool) {
+	type layer struct {
+		img, posx, posy, size, repeat, origin, clip, comp, mode []ComponentValue
+	}
+	var layers []layer
+	boxes := []string{"border-box", "padding-box", "content-box", "fill-box", "stroke-box", "view-box", "border", "padding", "content"}
+	for {
+		var l layer
+		gotBoxes := 0
+		for !p.done() {
+			c := p.peek()
+			if c.Type == CommaToken {
+				break
+			}
+			if l.img == nil {
+				start := p.i
+				if _, ok := imageOrNoneItem(p); ok {
+					l.img = trimWS(p.v[start:p.i])
+					continue
+				}
+				p.i = start
+			}
+			if l.posx == nil {
+				save := p.i
+				if pos, ok := parsePosition(p); ok {
+					l.posx, l.posy = lengthTokens(pos.x), lengthTokens(pos.y)
+					if p.delim("/") {
+						start := p.i
+						if _, ok := bgSizeItem(p); !ok {
+							return nil, false
+						}
+						l.size = trimWS(p.v[start:p.i])
+					}
+					continue
+				}
+				p.i = save
+			}
+			if l.repeat == nil {
+				start := p.i
+				if _, ok := bgRepeatItem(p); ok {
+					l.repeat = trimWS(p.v[start:p.i])
+					continue
+				}
+				p.i = start
+			}
+			if gotBoxes < 2 {
+				if k, ok := p.keyword(boxes...); ok {
+					if gotBoxes == 0 {
+						l.origin = identCV(k)
+						l.clip = identCV(k)
+					} else {
+						l.clip = identCV(k)
+					}
+					gotBoxes++
+					continue
+				}
+				if k, ok := p.keyword("no-clip"); ok {
+					l.clip = identCV(k)
+					gotBoxes = 2
+					continue
+				}
+			}
+			if l.comp == nil {
+				if k, ok := p.keyword("add", "subtract", "intersect", "exclude"); ok {
+					l.comp = identCV(k)
+					continue
+				}
+			}
+			if l.mode == nil {
+				if k, ok := p.keyword("alpha", "luminance", "match-source"); ok {
+					l.mode = identCV(k)
+					continue
+				}
+			}
+			return nil, false
+		}
+		layers = append(layers, l)
+		if !p.comma() {
+			break
+		}
+	}
+	if !p.done() {
+		return nil, false
+	}
+	m := tokMap{}
+	collect := func(name string, get func(l layer) []ComponentValue) {
+		var parts [][]ComponentValue
+		for _, l := range layers {
+			t := get(l)
+			if t == nil {
+				t = propByName[name].initialTokens
+			}
+			parts = append(parts, t)
+		}
+		m[pid(name)] = joinLayers(parts)
+	}
+	collect("mask-image", func(l layer) []ComponentValue { return l.img })
+	collect("mask-position-x", func(l layer) []ComponentValue { return l.posx })
+	collect("mask-position-y", func(l layer) []ComponentValue { return l.posy })
+	collect("mask-size", func(l layer) []ComponentValue { return l.size })
+	collect("mask-repeat", func(l layer) []ComponentValue { return l.repeat })
+	collect("mask-origin", func(l layer) []ComponentValue { return l.origin })
+	collect("mask-clip", func(l layer) []ComponentValue { return l.clip })
+	collect("mask-composite", func(l layer) []ComponentValue { return l.comp })
+	collect("mask-mode", func(l layer) []ComponentValue { return l.mode })
 	return m, true
 }
 
@@ -1351,9 +1483,9 @@ func serializeShorthand(name string, v map[string]string) string {
 	case "border", "border-block", "border-inline":
 		ss := []string{"top", "right", "bottom", "left"}
 		if name == "border-block" {
-			ss = []string{"top", "bottom"}
+			ss = []string{"block-start", "block-end"}
 		} else if name == "border-inline" {
-			ss = []string{"left", "right"}
+			ss = []string{"inline-start", "inline-end"}
 		}
 		var side string
 		for i, s := range ss {
@@ -1506,6 +1638,16 @@ func serializeShorthand(name string, v map[string]string) string {
 		return s
 	case "background-position":
 		xs, ys := splitTop(g("background-position-x")), splitTop(g("background-position-y"))
+		if len(xs) != len(ys) {
+			return ""
+		}
+		var parts []string
+		for i := range xs {
+			parts = append(parts, xs[i]+" "+ys[i])
+		}
+		return strings.Join(parts, ", ")
+	case "mask-position":
+		xs, ys := splitTop(g("mask-position-x")), splitTop(g("mask-position-y"))
 		if len(xs) != len(ys) {
 			return ""
 		}

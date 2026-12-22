@@ -2,22 +2,6 @@
 
 ## Bugs and API gaps found in other packages (worked around in webapi)
 
-1. **dom: attribute and character-data mutation records arrive before the
-   change.** See `dom/attr.go:333` (`changeAttr`), `:340` (`appendAttr`),
-   `:348` (`removeAttrAt`) and `dom/chardata.go:113`. Synchronous
-   `Document.AddObserver` callbacks that read the new value see the old one.
-   Repro: `d.AddObserver(func(r dom.MutationRecord){ v := r.Target.GetAttr(r.AttributeName) })`
-   followed by `el.SetAttribute("x", "new")` gives `v == ""` (or the old
-   value). Workaround: webapi defers its attribute handling (`flushAttrs`)
-   until the native call returns, the JS entry ends, or trusted dispatch
-   starts.
-2. **dom: `Document.BaseURL()` rescans the whole tree for `<base>` after
-   every mutation** (`dom/document.go:521`, cache keyed on `Version`).
-   Any loop that mutates the DOM and resolves URLs (`a.href`,
-   `img.src`, `node.baseURI`) becomes quadratic. Repro: 5000 iterations of
-   `createElement` + `appendChild` + reading `href` took over 1s.
-   Workaround: webapi caches the base URL and invalidates it only when a
-   `<base>` element or the document URL changes (`Window.baseURL`).
 3. **css: rule declarations cannot be changed in place.** The compiled
    declarations are private (`StyleRule.parsed`, `css/stylesheet.go:108`).
    CSSOM writes (`rule.style.x = ...`, `selectorText = ...`) re-parse the
@@ -37,43 +21,41 @@
    `ImageData`, Blob).
 7. **dom: no shadow DOM.** `attachShadow` is left undefined on purpose,
    so libraries fall back to light DOM. `Element.shadowRoot` is `null`.
-8. **dom: range sanitization ignores min/max/step** (`dom/forms.go:96`). It
-   clamps to 0–100, so `n.Value()` is wrong for `<input type=range min=10
-   max=20>`. Date/time sanitization and `email multiple` are missing too.
-   The webapi getters re-sanitize (`forms_input.go`).
-9. **dom: `SelectedIndex()` falls back to the first enabled option even
-   when nothing is selected** (`dom/forms.go:443`, display size 1). Spec:
-   the selectedness setting algorithm runs only on insertion/reset, so
-   after `select.value = 'nomatch'` the `selectedIndex` must be -1. Repro:
-   `<select><option>a</select>` then `s.value = 'x'; s.selectedIndex`
-   gives 0 (should be -1).
-10. **canvas: `Encode` accepts `image/jpg` as JPEG** (browsers fall back to
-    PNG).
+8. **dom: date/time sanitization and `email multiple` are missing**
+   (`dom/forms.go`). Range min/max/step is done in dom now.
+9. **canvas: `Encode` accepts `image/jpg` as JPEG** (browsers fall back to
+   PNG).
+10. **js: no native constructors in the Go API.** `rt.NewFunction` makes
+    non-constructible functions, and `Class` is the only way to get a
+    constructor. The cross-window membrane (`frames.go`) proxies functions
+    with NewFunction, so `new otherWindow.CustomEvent(...)` throws "is not
+    a constructor". Same-origin access to other windows' plain functions,
+    objects and DOM works. A `rt.NewConstructor(name, length, fn func(rt,
+    newTarget, args))` would fix it.
 
 ## Requests for the engine
 
-- Call `Window.UpdateRenderingObservers()` once per frame after layout
-  (ResizeObserver, IntersectionObserver, `matchMedia` change events).
-- Call `Window.ImplicitSubmission(field)` on Enter in a text field. The
-  engine's own ActivationHook may call `Window.FormActivation(target, ev)`
-  to get webapi's form submission (`requestSubmit` semantics, formdata
-  event).
-- Dispatch `load`/`error` on `<img>` through `Window.DispatchEvent` after
-  `OnImageRequest` (`img.complete`/`decode()` rely on them). Exposing the
-  "broken" image state (for example an optional host method) would let
-  `drawImage` throw InvalidStateError for broken images.
 - Provide the canvas bitmap to the layout resource provider through
   `Window.CanvasBitmap` (webapitest does so via `SetCanvasSource`).
 
 ## Known gaps in webapi
 
-- No `storage` event (it needs other windows of the same origin), no
-  BroadcastChannel, no MessageChannel or workers (`postMessage` to self
-  works).
+- No `storage` event, no BroadcastChannel, no MessageChannel or workers.
+  `postMessage` works to self, to frames, and to parent/top.
 - `customElements` is a registry only: no upgrades, lifecycle callbacks or
   `is=`.
-- Selection: ranges only, nothing rendered. `execCommand` and
-  `designMode` are stubs.
+- Selection: a single range (dom.Selection). The engine renders it and
+  copies it. `Selection.modify` is a no-op, `execCommand` and `designMode`
+  are stubs, and selections inside text controls are not reflected in
+  `getSelection()`.
+- Frames: WindowProxy objects for other windows are per-runtime proxies.
+  Same-origin access goes through a membrane (frames.go): functions and
+  objects are forwarded, DOM nodes are wrapped by the accessing window, and
+  identity holds per accessing window only (`frames[0].Object !==
+  Object`, as in browsers). Cross-origin access allows only the
+  cross-origin properties. Exceptions are copied as values. `window.open`
+  and `opener` are not supported. `storage` events still don't cross
+  windows.
 - `innerText` is an approximation from computed styles; it ignores CSS
   `text-transform` and table layout rules.
 - The CSSOM has no `CSSStyleValue`/Typed OM, no `CSSCounterStyleRule` and
@@ -99,6 +81,5 @@
   an input's `type` does not carry the value across value modes. Media
   elements cannot play: `play()` rejects with NotSupportedError.
 - Canvas: no `transferControlToOffscreen`/`captureStream`, video frames draw
-  nothing, `premultiplyAlpha`/`colorSpaceConversion` are ignored, and a
-  broken image draws nothing instead of throwing.
+  nothing, and `premultiplyAlpha`/`colorSpaceConversion` are ignored.
 - `<dialog>` has no top layer or inertness.

@@ -7,6 +7,7 @@ package layout
 
 import (
 	"fmt"
+	"image"
 	"math"
 	"runtime/debug"
 
@@ -43,6 +44,19 @@ type Tree struct {
 	lc       *lctx // fonts for painting
 	paintGen int
 	err      error // internal error recovered during layout/paint (for tests)
+
+	vsb     float64             // width reserved for the viewport's vertical scrollbar
+	gutters map[*dom.Node]uint8 // overflow:auto boxes that need scrollbar gutters (1: vertical, 2: horizontal)
+
+	svgCache      map[svgRasterKey]*image.RGBA // rasterized SVG CSS images
+	svgCacheBytes int
+
+	// Selection, when set, is highlighted by Paint (::selection colors).
+	Selection *Selection
+
+	textMaps map[*Box]*textMap // text offset maps (selection queries)
+	order    map[*dom.Node]int // DOM preorder index (selection queries)
+	orderVer uint64
 }
 
 // lctx carries per-layout state.
@@ -96,15 +110,67 @@ func Layout(doc *dom.Document, r *style.Resolver, res resource.Provider, vp View
 			}
 		}
 	}()
-	bd := &builder{t: t, r: r}
-	root := bd.buildTree(doc)
+	// Classic (space-reserving) scrollbars need a second pass when an
+	// overflow: auto container turns out to overflow, or when the guess
+	// for the viewport scrollbar was wrong.
+	t.gutters = map[*dom.Node]uint8{}
+	vsbKnown := false
+	for pass := 0; pass < 3; pass++ {
+		t.layoutPass(vsbKnown)
+		if t.Root == nil {
+			return t
+		}
+		redo := false
+		if sb := t.viewportScrollbarSize(); sb > 0 {
+			need := t.docH > vp.H+0.5 && t.Root.Style.OverflowY != css.OverflowHidden && t.Root.Style.OverflowY != css.OverflowClip
+			if t.Root.Style.OverflowY == css.OverflowScroll {
+				need = true
+			}
+			if need != (t.vsb > 0) && !vsbKnown {
+				if need {
+					t.vsb = sb
+				} else {
+					t.vsb = 0
+				}
+				vsbKnown = true
+				redo = true
+			}
+		}
+		if t.collectGutters() {
+			redo = true
+		}
+		if !redo {
+			break
+		}
+	}
+	t.buildDisplayList()
+	return t
+}
+
+// layoutPass builds the box tree and lays it out once. When the viewport
+// scrollbar is not known yet, it is guessed from the document size.
+func (t *Tree) layoutPass(vsbKnown bool) {
+	t.Root, t.boxOf, t.dl, t.textMaps = nil, map[*dom.Node]*Box{}, nil, nil
+	vp := t.vp
+	bd := &builder{t: t, r: t.r}
+	root := bd.buildTree(t.doc)
 	t.Root = root
 	if root == nil {
 		t.docW, t.docH = vp.W, vp.H
-		return t
+		return
+	}
+	t.logicalizeVertical(root)
+	if !vsbKnown {
+		t.vsb = 0
+		if bd.nboxes > 400 || root.Style.OverflowY == css.OverflowScroll {
+			t.vsb = t.viewportScrollbarSize() // most large documents overflow
+		}
 	}
 	t.indexBoxes()
-	l := &lctx{t: t, r: r, res: res, fonts: res.Fonts(), vp: vp, fontLocal: map[fontKey]*fontInfo{}, gen: 1, absq: map[*Box][]*Box{}, icb: root}
+	t.prefetchImages()
+	lvp := vp
+	lvp.W = math.Max(0, vp.W-t.vsb)
+	l := &lctx{t: t, r: t.r, res: t.res, fonts: t.res.Fonts(), vp: lvp, fontLocal: map[fontKey]*fontInfo{}, gen: 1, absq: map[*Box][]*Box{}, icb: root}
 	l.budget = 64*bd.nboxes + 100000
 	if l.fonts == nil {
 		l.fonts = resource.Null{}.Fonts()
@@ -112,8 +178,6 @@ func Layout(doc *dom.Document, r *style.Resolver, res resource.Provider, vp View
 	t.lc = l
 	l.layoutRoot(root)
 	t.computeOverflow()
-	t.buildDisplayList()
-	return t
 }
 
 func clampVP(v, def float64) float64 {

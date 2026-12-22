@@ -160,7 +160,7 @@ func formsSanitize(n *dom.Node, t, v string) string {
 		}
 		return v
 	case "range":
-		return formsSanitizeRange(n, v)
+		return n.SanitizeValue("range", v)
 	case "color":
 		if len(v) == 7 && v[0] == '#' {
 			for i := 1; i < 7; i++ {
@@ -185,40 +185,6 @@ func formsSanitize(n *dom.Node, t, v string) string {
 		return formsSerialize(t, f)
 	}
 	return v
-}
-
-// formsSanitizeRange clamps a range input value to [min, max] and the
-// step, defaulting to the midpoint.
-func formsSanitizeRange(n *dom.Node, v string) string {
-	si := formsStepInfoOf(n, "range")
-	lo, hi := si.min, si.max
-	if hi < lo {
-		hi = lo
-	}
-	f, ok := formsParseFloat(v)
-	if !ok {
-		f = lo + (hi-lo)/2
-	}
-	if f < lo {
-		f = lo
-	}
-	if f > hi {
-		f = hi
-	}
-	if si.hasStep && si.step > 0 {
-		k := math.Floor((f-si.base)/si.step + 0.5)
-		cand := si.base + k*si.step
-		if cand > hi+1e-9 {
-			cand -= si.step
-		}
-		if cand < lo-1e-9 {
-			cand += si.step
-		}
-		if cand >= lo-1e-9 && cand <= hi+1e-9 {
-			f = cand
-		}
-	}
-	return formsNum(f)
 }
 
 // formsNum formats a number like Number.prototype.toString.

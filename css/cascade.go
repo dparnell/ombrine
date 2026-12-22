@@ -913,8 +913,15 @@ func (e *Engine) build(el Element, parent *ComputedStyle, pseudo PseudoElement, 
 		}
 	}
 	budget := maxVarBudget
+	mapped := false
 	for _, d := range propsByPriority() {
 		if d.priority > 1 {
+			if !mapped {
+				// direction and writing-mode are known: resolve logical
+				// properties to physical ones
+				mapped = true
+				e.mapLogical(cs)
+			}
 			advance(uint8(minInt(int(d.priority), 4)))
 		}
 		w := &e.winners[d.id]
@@ -957,7 +964,7 @@ func (e *Engine) apply(d *propDef, decl *propDecl, cs, parent *ComputedStyle, cx
 				if g2 := parseGlobal(toks); g2 != gNone {
 					g = g2
 				} else if vals, ok2 := expandShorthand(sd, toks, decl.base); ok2 {
-					val = vals[d.id]
+					val = vals[decl.id] // decl.id may be a logical longhand mapped onto d
 				} else {
 					ok = false
 				}

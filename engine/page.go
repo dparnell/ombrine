@@ -89,6 +89,8 @@ type Page struct {
 
 	// loop-goroutine state
 	cur       *docState
+	docs      map[uint64]*docState // live documents (top-level and frames) by generation
+	focusDoc  *docState            // frame with keyboard focus (nil: top-level)
 	gen       uint64
 	hist      []*histEntry
 	histIdx   int
@@ -107,6 +109,7 @@ type Page struct {
 	frames    uint64
 	panics    int
 	busyUntil time.Time // last time a task ran (idle detection)
+	hidden    bool      // page not visible (tab in background): animations pause
 
 	storage map[string]*memStorage // per-origin localStorage (page lifetime)
 	session map[string]*memStorage
@@ -265,6 +268,30 @@ func (p *Page) SetZoom(dpr float64) {
 	})
 }
 
+// SetVisible tells the page whether it is visible (the UI calls it when
+// its tab is shown or hidden). Hidden pages pause image animations and
+// report document.visibilityState "hidden".
+func (p *Page) SetVisible(visible bool) {
+	p.post("rendering", func() {
+		if p.hidden == !visible {
+			return
+		}
+		p.hidden = !visible
+		for _, ds := range p.allDocs() {
+			if sh, ok := ds.win.(interface{ SetHidden(bool) }); ok {
+				p.safely("visibility", func() { sh.SetHidden(!visible) })
+				ds.checkpoint()
+			}
+			if visible {
+				ds.resumeAnimations()
+			}
+		}
+		if visible {
+			p.dirty = true
+		}
+	})
+}
+
 // SendInput delivers a platform event (mouse, wheel, key, resize, focus).
 func (p *Page) SendInput(ev platform.Event) {
 	p.post("user-interaction", func() { p.handleInput(ev) })
@@ -360,12 +387,15 @@ func (p *Page) iterate(timer *time.Timer) bool {
 		p.maybeRender(false)
 		return false
 	}
+	for _, ds := range p.allDocs() {
+		ds.advanceAnimations(now)
+	}
 	if p.maybeRender(false) {
 		return false
 	}
 	// sleep until the next timer, the next frame or new work
 	wait := time.Hour
-	if ds := p.cur; ds != nil {
+	for _, ds := range p.allDocs() {
 		if dl, ok := ds.win.NextTimerDeadline(); ok {
 			if d := time.Until(dl); d < wait {
 				wait = d
@@ -373,6 +403,11 @@ func (p *Page) iterate(timer *time.Timer) bool {
 		}
 		if d, ok := ds.nextWake(); ok && d < wait {
 			wait = d
+		}
+		if t, ok := ds.nextAnimation(); ok {
+			if d := time.Until(t); d < wait {
+				wait = d
+			}
 		}
 	}
 	if p.wantsFrame() {
@@ -405,8 +440,12 @@ const frameInterval = 16 * time.Millisecond
 // an unloaded document are dropped. A panic is contained: the page keeps
 // running.
 func (p *Page) runTask(t task) {
-	if t.gen != 0 && (p.cur == nil || p.cur.gen != t.gen) {
-		return
+	ds := p.cur
+	if t.gen != 0 {
+		ds = p.docs[t.gen]
+		if ds == nil || ds.unloaded || !ds.current() {
+			return
+		}
 	}
 	if t.source != "probe" {
 		p.busyUntil = time.Now()
@@ -414,25 +453,32 @@ func (p *Page) runTask(t task) {
 	p.safely("task "+t.source, func() {
 		t.fn()
 	})
-	if ds := p.cur; ds != nil {
+	if ds != nil && !ds.unloaded {
 		p.safely("microtasks", ds.checkpoint)
+	}
+	if cur := p.cur; cur != nil && cur != ds {
+		p.safely("microtasks", cur.checkpoint)
 	}
 }
 
+// runTimers runs the due timers of every document of the page.
 func (p *Page) runTimers(now time.Time) bool {
-	ds := p.cur
-	if ds == nil {
-		return false
+	ran := false
+	for _, ds := range p.allDocs() {
+		if ds.unloaded {
+			continue
+		}
+		dl, ok := ds.win.NextTimerDeadline()
+		if !ok || dl.After(now) {
+			continue
+		}
+		ran = true
+		p.safely("timers", func() { ds.win.RunDueTimers(now) })
+		if !ds.unloaded {
+			p.safely("microtasks", ds.checkpoint)
+		}
 	}
-	dl, ok := ds.win.NextTimerDeadline()
-	if !ok || dl.After(now) {
-		return false
-	}
-	p.safely("timers", func() { ds.win.RunDueTimers(now) })
-	if p.cur == ds {
-		p.safely("microtasks", ds.checkpoint)
-	}
-	return true
+	return ran
 }
 
 // safely runs fn, converting a panic into a logged error.

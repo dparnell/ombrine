@@ -1,0 +1,35 @@
+<!doctype html>
+<html><head><style>
+body { font: 14px sans-serif; margin: 10px; }
+.row { display: flex; gap: 16px; align-items: center; margin-bottom: 14px; }
+.box { width: 80px; height: 80px; background: linear-gradient(45deg, #c00, #00c); }
+.icon { width: 20px; height: 20px; display: inline-block; background-color: #36c;
+  -webkit-mask-image: url(star.svg); mask-image: url(star.svg); mask-size: contain; mask-repeat: no-repeat; mask-position: center; }
+.icon.big { width: 60px; height: 60px; background-color: #202122; }
+.menu { width: 40px; height: 40px; background-color: green; -webkit-mask: url(menu.svg) no-repeat center / 24px; }
+.grad { mask-image: linear-gradient(to right, black, transparent); }
+.radial { mask-image: radial-gradient(circle, black 50%, transparent 51%); }
+.repeat { mask-image: url(star.svg); mask-size: 20px 20px; }
+.lum { mask-image: linear-gradient(to bottom, white, black); mask-mode: luminance; }
+.comp { mask-image: radial-gradient(circle, black 60%, transparent 61%), linear-gradient(black, black);
+  mask-composite: exclude; -webkit-mask-composite: xor; mask-composite: exclude; }
+.svgmask { mask: url(#m); }
+.missing { mask-image: url(missing.svg); }
+.text { mask-image: linear-gradient(to bottom, black 40%, transparent); font-size: 20px; width: 200px; }
+.pad { padding: 10px; border: 10px solid orange; mask-image: linear-gradient(black, black); mask-clip: content-box; }
+</style></head><body>
+<div class=row>
+ <span class=icon></span> <span class="icon big"></span> <span class=menu></span>
+ <span>icons via mask-image: url(svg) with background-color</span>
+</div>
+<div class=row>
+ <div class="box grad"></div><div class="box radial"></div><div class="box repeat"></div><div class="box lum"></div><div class="box comp"></div>
+</div>
+<div class=row>
+ <div class="box svgmask"></div><div class="box missing">hidden</div><div class="box pad"></div>
+ <div class=text>Fading text masked by a gradient, line after line after line.</div>
+</div>
+<svg width="0" height="0" style="position:absolute">
+ <mask id="m" maskContentUnits="objectBoundingBox"><rect x="0" y="0" width="1" height="1" fill="white"/><circle cx=".5" cy=".5" r=".3" fill="black"/></mask>
+</svg>
+</body></html>

@@ -550,6 +550,9 @@ func (w *Window) imageSource(c *Call, i int) imgSrc {
 		case h.IsHTMLElement("img") || (h.IsSVG() && h.LocalName == "image"):
 			img := w.host.ImageFor(h)
 			if img == nil || img.Bounds().Empty() {
+				if w.imageState(h) == ImageBroken {
+					c.DOMError("InvalidStateError", "The HTMLImageElement provided is in the 'broken' state.")
+				}
 				return imgSrc{}
 			}
 			return imgSrc{img: img, clean: w.imageClean(h)}

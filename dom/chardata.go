@@ -110,7 +110,6 @@ func (n *Node) ReplaceData(offset, count int, data string) error {
 	}
 	doc := n.OwnerDocument
 	old := n.Data
-	doc.queueCharData(n, old)
 	b := utf16ByteOffset(old, offset)
 	e := utf16ByteOffset(old, offset+count)
 	if b == len(old) {
@@ -122,6 +121,8 @@ func (n *Node) ReplaceData(offset, count int, data string) error {
 		doc.rangesReplaceData(n, offset, count, utf16Len(data))
 	}
 	doc.bump()
+	// delivered after the change so synchronous observers see the new data
+	doc.queueCharData(n, old)
 	return nil
 }
 

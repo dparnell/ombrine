@@ -114,6 +114,25 @@ func offsetTo(p, a *Box) (float64, float64) {
 // layoutAbs lays out absolutely positioned box c (CSS 2.1 §10.3.7, §10.6.4).
 func (l *lctx) layoutAbs(c *Box, cb *Box) {
 	rx, ry, cbW, cbH := l.cbRect(cb)
+	if cb != nil && cb.kind == kindGrid && c.Parent == cb && cb.gridAbs != nil {
+		// the grid area named by the child's placement is its containing block
+		a := cb.gridAbs(c.Style)
+		x0, y0, x1, y1 := rx, ry, rx+cbW, ry+cbH
+		cx, cy := cb.contentX(), cb.contentY()
+		if a.HasX0 {
+			x0 = cx + a.X0
+		}
+		if a.HasX1 {
+			x1 = cx + a.X1
+		}
+		if a.HasY0 {
+			y0 = cy + a.Y0
+		}
+		if a.HasY1 {
+			y1 = cy + a.Y1
+		}
+		rx, ry, cbW, cbH = x0, y0, math.Max(0, x1-x0), math.Max(0, y1-y0)
+	}
 	px, py := offsetTo(c.Parent, cb)
 	sx := px + c.staticX - rx // static position relative to the CB padding box
 	sy := py + c.staticY - ry

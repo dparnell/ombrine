@@ -171,6 +171,7 @@ func ensureInit() { initOnce.Do(initProperties) }
 
 func initProperties() {
 	defineProperties()
+	defineLogical()
 	defineShorthands()
 	// initial tokens and initial style
 	for _, d := range propTable[1:] {
@@ -492,6 +493,12 @@ func (cs *ComputedStyle) GetPropertyValue(name string) string {
 			vals[ld.name] = cs.GetPropertyValue(ld.name)
 		}
 		return serializeShorthand(d.name, vals)
+	}
+	if ld := logicalDefs[d.id]; ld != nil {
+		wm, dir := int(cs.WritingMode), int(cs.Direction)
+		if wm < 5 && dir < 2 {
+			return cs.GetPropertyValue(PropertyName(ld.phys[wm*2+dir]))
+		}
 	}
 	if d.ignored {
 		return d.initial

@@ -117,9 +117,6 @@ func (h *host) DocumentWrite(s string) bool { return h.ds.documentWrite(s) }
 func (h *host) DocumentOpen()               { h.ds.documentOpen() }
 func (h *host) DocumentClose()              { h.ds.documentClose() }
 
-// SubmitForm submits form (form.submit() / requestSubmit()).
-func (h *host) SubmitForm(form, submitter *dom.Node) { h.ds.submitForm(form, submitter, false) }
-
 func (h *host) Storage(session bool) *memStorage {
 	p := h.ds.p
 	origin := netload.Origin(h.ds.url)
@@ -150,9 +147,35 @@ func (h *host) Dialog(kind, msg, def string) (string, bool) {
 	return "", true
 }
 
-func (h *host) Console(level, msg string) { h.ds.p.console(level, msg) }
+// Console delivers script console output, capped per top-level document
+// (frames included): webapi caps each window, the engine caps the page so
+// many frames cannot multiply the flood.
+func (h *host) Console(level, msg string) {
+	top := h.ds.top()
+	if top.consoleCount >= maxConsolePerDoc {
+		if !top.consoleDropped {
+			top.consoleDropped = true
+			h.ds.p.console("warn", "console output truncated: too many messages from this page")
+		}
+		return
+	}
+	top.consoleCount++
+	h.ds.p.console(level, msg)
+}
+
+const (
+	maxConsolePerDoc   = 20000
+	maxConsoleMsgBytes = 64 << 10
+)
 
 func (p *Page) console(level, msg string) {
+	if len(msg) > maxConsoleMsgBytes {
+		cut := maxConsoleMsgBytes - len("…")
+		for cut > 0 && msg[cut]&0xC0 == 0x80 {
+			cut--
+		}
+		msg = msg[:cut] + "…"
+	}
 	if p.cfg.OnConsole != nil {
 		p.cfg.OnConsole(level, msg)
 		return

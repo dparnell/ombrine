@@ -205,12 +205,21 @@ func isJSType(t string) bool {
 	return false
 }
 
-// scriptKind returns "classic", "module" or "" (not executable).
+// importMapper is implemented by script windows that support import maps.
+type importMapper interface {
+	AddImportMap(src string, base *url.URL) error
+}
+
+// scriptKind returns "classic", "module", "importmap" or "" (not
+// executable).
 func scriptKind(el *dom.Node) string {
 	if t, ok := el.GetAttribute("type"); ok {
 		tt := strings.ToLower(strings.TrimSpace(t))
 		if tt == "module" {
 			return "module"
+		}
+		if tt == "importmap" {
+			return "importmap"
 		}
 		if tt == "" || isJSType(tt) {
 			return "classic"
@@ -265,6 +274,15 @@ func (ds *docState) prepareScript(el *dom.Node, parserInserted bool) {
 		return
 	}
 	el.SetScriptAlreadyStarted(true)
+	if kind == "importmap" {
+		// inline only; external import maps are not supported by browsers
+		if im, ok := ds.win.(importMapper); ok && !hasSrc {
+			im.AddImportMap(el.TextContent(), ds.baseURL())
+		} else if hasSrc {
+			ds.post("dom-manipulation", func() { ds.fireSimple(el, "error") })
+		}
+		return
+	}
 	async := el.HasAttribute("async")
 	deferAttr := el.HasAttribute("defer")
 	module := kind == "module"

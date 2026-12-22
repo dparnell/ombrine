@@ -337,13 +337,6 @@ func defineProperties() {
 	ignoredProp("offset-rotate", reset, "auto", nil)
 	ignoredProp("offset-anchor", reset, "auto", nil)
 	ignoredProp("offset-position", reset, "normal", nil)
-	ignoredProp("mask-mode", reset, "match-source", nil)
-	ignoredProp("mask-repeat", reset, "repeat", nil)
-	ignoredProp("mask-position", reset, "0% 0%", nil)
-	ignoredProp("mask-clip", reset, "border-box", nil)
-	ignoredProp("mask-origin", reset, "border-box", nil)
-	ignoredProp("mask-size", reset, "auto", nil)
-	ignoredProp("mask-composite", reset, "add", nil)
 	ignoredProp("mask-border-source", reset, "none", nil)
 	ignoredProp("math-style", inh, "normal", nil)
 	ignoredProp("math-depth", inh, "0", nil)
@@ -458,32 +451,19 @@ func defineProperties() {
 		longhand("border-"+c.name+"-radius", reset, "0", "Border"+c.field+"Radius", radiusP, computeRadius).animatable = true
 		alias("-webkit-border-"+c.name+"-radius", "border-"+c.name+"-radius")
 	}
-	// logical properties map to physical ones (horizontal-tb, ltr assumption)
-	for logical, physical := range map[string]string{
-		"margin-block-start": "margin-top", "margin-block-end": "margin-bottom",
-		"margin-inline-start": "margin-left", "margin-inline-end": "margin-right",
-		"padding-block-start": "padding-top", "padding-block-end": "padding-bottom",
-		"padding-inline-start": "padding-left", "padding-inline-end": "padding-right",
-		"border-block-start-width": "border-top-width", "border-block-end-width": "border-bottom-width",
-		"border-inline-start-width": "border-left-width", "border-inline-end-width": "border-right-width",
-		"border-block-start-style": "border-top-style", "border-block-end-style": "border-bottom-style",
-		"border-inline-start-style": "border-left-style", "border-inline-end-style": "border-right-style",
-		"border-block-start-color": "border-top-color", "border-block-end-color": "border-bottom-color",
-		"border-inline-start-color": "border-left-color", "border-inline-end-color": "border-right-color",
-		"inset-block-start": "top", "inset-block-end": "bottom", "inset-inline-start": "left", "inset-inline-end": "right",
-		"inline-size": "width", "block-size": "height", "min-inline-size": "min-width", "min-block-size": "min-height",
-		"max-inline-size": "max-width", "max-block-size": "max-height",
-		"border-start-start-radius": "border-top-left-radius", "border-start-end-radius": "border-top-right-radius",
-		"border-end-start-radius": "border-bottom-left-radius", "border-end-end-radius": "border-bottom-right-radius",
-		"-webkit-margin-start": "margin-left", "-webkit-margin-end": "margin-right",
-		"-webkit-margin-before": "margin-top", "-webkit-margin-after": "margin-bottom",
-		"-webkit-padding-start": "padding-left", "-webkit-padding-end": "padding-right",
-		"-webkit-padding-before": "padding-top", "-webkit-padding-after": "padding-bottom",
-		"-moz-margin-start": "margin-left", "-moz-margin-end": "margin-right",
-		"-moz-padding-start": "padding-left", "-moz-padding-end": "padding-right",
-		"overflow-inline": "overflow-x", "overflow-block": "overflow-y",
+	// Logical properties are longhands of their own (registered at the end
+	// of defineProperties); the cascade maps their winners onto the
+	// physical property chosen by the element's direction and
+	// writing-mode (see logical.go).
+	for a, logical := range map[string]string{
+		"-webkit-margin-start": "margin-inline-start", "-webkit-margin-end": "margin-inline-end",
+		"-webkit-margin-before": "margin-block-start", "-webkit-margin-after": "margin-block-end",
+		"-webkit-padding-start": "padding-inline-start", "-webkit-padding-end": "padding-inline-end",
+		"-webkit-padding-before": "padding-block-start", "-webkit-padding-after": "padding-block-end",
+		"-moz-margin-start": "margin-inline-start", "-moz-margin-end": "margin-inline-end",
+		"-moz-padding-start": "padding-inline-start", "-moz-padding-end": "padding-inline-end",
 	} {
-		alias(logical, physical)
+		alias(a, logical)
 	}
 	longhand("border-image-source", reset, "none", "BorderImageSource", imageOrNoneP, computeImage)
 	longhand("border-image-slice", reset, "100%", "BorderImageSlice", func(p *vcur) (any, bool) {
@@ -656,6 +636,25 @@ func defineProperties() {
 	ignoredProp("shape-image-threshold", reset, "0", nil)
 	longhand("mask-image", reset, "none", "MaskImage", listP(imageOrNoneItem), computeImageList)
 	alias("-webkit-mask-image", "mask-image")
+	maskBoxAliases := map[string]string{"border": "border-box", "padding": "padding-box", "content": "content-box"}
+	en("mask-mode", reset, "match-source", "MaskMode", listP(enumItem[MaskMode](maskModeNames, nil)))
+	alias("-webkit-mask-mode", "mask-mode")
+	en("mask-repeat", reset, "repeat", "MaskRepeat", listP(bgRepeatItem))
+	alias("-webkit-mask-repeat", "mask-repeat")
+	longhand("mask-position-x", reset, "0%", "MaskPositionX", listP(bgPositionAxisItem(true)), computeLengthsList).animatable = true
+	longhand("mask-position-y", reset, "0%", "MaskPositionY", listP(bgPositionAxisItem(false)), computeLengthsList).animatable = true
+	alias("-webkit-mask-position-x", "mask-position-x")
+	alias("-webkit-mask-position-y", "mask-position-y")
+	longhand("mask-size", reset, "auto", "MaskSize", listP(bgSizeItem), computeBgSizes).animatable = true
+	alias("-webkit-mask-size", "mask-size")
+	en("mask-clip", reset, "border-box", "MaskClip", listP(enumItem[BoxArea](boxAreaNames, maskBoxAliases, "text", "margin-box")))
+	alias("-webkit-mask-clip", "mask-clip")
+	en("mask-origin", reset, "border-box", "MaskOrigin", listP(enumItem[BoxArea](boxAreaNames, maskBoxAliases, "text", "no-clip", "margin-box")))
+	alias("-webkit-mask-origin", "mask-origin")
+	// -webkit-mask-composite takes the legacy compositing keywords.
+	en("mask-composite", reset, "add", "MaskComposite", listP(enumItem[CompositeOp](compositeOpNames, map[string]string{
+		"source-over": "add", "source-in": "intersect", "source-out": "subtract", "xor": "exclude", "destination-in": "intersect"})))
+	alias("-webkit-mask-composite", "mask-composite")
 	en("mix-blend-mode", reset, "normal", "MixBlendMode", enumP[BlendMode](blendModeNames, nil))
 	en("isolation", reset, "auto", "Isolation", enumP[Isolation](isolationNames, nil))
 

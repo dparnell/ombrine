@@ -6,7 +6,9 @@ import (
 	"image"
 
 	"browser/dom"
+	"browser/gfx"
 	"browser/gfx/text"
+	"browser/internal/geom"
 )
 
 // Provider is implemented by the engine. All methods must be cheap and
@@ -24,11 +26,25 @@ type Provider interface {
 	Fonts() *text.FontDB
 }
 
+// FrameProvider is optionally implemented by a Provider whose documents
+// can contain nested browsing contexts (<iframe>, <frame>). Layout checks
+// for it with a type assertion when painting a frame element.
+type FrameProvider interface {
+	// PaintFrame paints the document shown by frame element n into
+	// content, the frame's content box in the canvas' current user space
+	// (the caller's transform, clip, opacity layers and so on apply). The
+	// provider clips to content and paints the frame's background, so
+	// layout must not paint its placeholder when PaintFrame returns true.
+	// It returns false if n has no nested document; layout then paints
+	// its placeholder. The content size becomes the frame's viewport.
+	PaintFrame(c *gfx.Canvas, n *dom.Node, content geom.Rect) bool
+}
+
 // Null is a Provider with no resources (fonts: a default FontDB).
 type Null struct{ DB *text.FontDB }
 
 func (Null) Image(*dom.Node, string) (image.Image, bool) { return nil, false }
-func (Null) SVGImage(string) (*dom.Document, bool)      { return nil, false }
+func (Null) SVGImage(string) (*dom.Document, bool)       { return nil, false }
 func (Null) Canvas(*dom.Node) *image.RGBA                { return nil }
 func (n Null) Fonts() *text.FontDB {
 	if n.DB == nil {

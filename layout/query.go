@@ -298,6 +298,9 @@ func (t *Tree) inClipChain(c *clipNode, pt geom.Point, gen int) bool {
 		if !c.radii.IsZero() && !inRoundRect(c.rect, c.radii, lp) {
 			return false
 		}
+		if c.path != nil && !c.path.Contains(lp, c.rule) {
+			return false
+		}
 	}
 	return true
 }
@@ -355,3 +358,43 @@ func (t *Tree) LinkAt(x, y float64) *dom.Node {
 
 // ensure math is used
 var _ = math.Abs
+
+// FrameAt hit-tests document point (x, y) and, when the topmost box there
+// is a frame element (<iframe>/<frame>), returns it with the point in the
+// coordinates of its content box (the child document's viewport, before
+// the child's scroll offset). Transforms, clips, pointer-events and
+// occluding content are honored as for HitTest. ok is false when the
+// point is not inside a frame's content box.
+func (t *Tree) FrameAt(x, y float64) (frame *dom.Node, fx, fy float64, ok bool) {
+	if t == nil {
+		return nil, 0, 0, false
+	}
+	b, lp, inner := t.hitBox(x, y)
+	if b == nil || inner != nil || b.repl == nil || b.repl.kind != replIframe || b.Node == nil {
+		return nil, 0, 0, false
+	}
+	fx = lp.X - b.border.Left - b.padding.Left
+	fy = lp.Y - b.border.Top - b.padding.Top
+	cw := b.W - b.border.H() - b.padding.H()
+	ch := b.H - b.border.V() - b.padding.V()
+	if fx < 0 || fy < 0 || fx >= cw || fy >= ch {
+		return nil, 0, 0, false
+	}
+	return b.Node, fx, fy, true
+}
+
+// ContentBox returns the content box of n's first box in document
+// coordinates (its bounding box when transformed).
+func (t *Tree) ContentBox(n *dom.Node) (geom.Rect, bool) {
+	if t == nil || n == nil {
+		return geom.Rect{}, false
+	}
+	b := t.boxOf[n]
+	if b == nil {
+		return geom.Rect{}, false
+	}
+	br := borderRect(b)
+	r := geom.RectXYWH(br.Min.X+b.border.Left+b.padding.Left, br.Min.Y+b.border.Top+b.padding.Top,
+		math.Max(0, b.W-b.border.H()-b.padding.H()), math.Max(0, b.H-b.border.V()-b.padding.V()))
+	return t.docRectOf(b, r, t.queryGen()), true
+}

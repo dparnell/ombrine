@@ -56,24 +56,9 @@ func (w *Window) onMutation(d *dom.Document, rec dom.MutationRecord) {
 			w.sheetsChanged()
 		}
 	case dom.MutationAttributes:
-		// dom delivers attribute records before the value changes; handle
-		// them once the mutation completed (see flushAttrs).
-		if len(w.pendingAttrs) < 100000 {
-			w.pendingAttrs = append(w.pendingAttrs, rec)
-		}
-	}
-}
-
-// flushAttrs processes attribute mutation records whose mutation has
-// completed. Called when a native binding returns, when a JS entry ends
-// and before trusted event dispatch.
-func (w *Window) flushAttrs() {
-	for len(w.pendingAttrs) > 0 {
-		rec := w.pendingAttrs[0]
-		w.pendingAttrs = w.pendingAttrs[1:]
+		// dom delivers attribute records after the value changed
 		w.attrChanged(rec)
 	}
-	w.pendingAttrs = nil
 }
 
 func (w *Window) attrChanged(rec dom.MutationRecord) {

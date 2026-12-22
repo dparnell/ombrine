@@ -76,7 +76,8 @@ type grid struct {
 	colGap     float64
 	rowGap     float64
 
-	cols, rows []track
+	cols, rows       []track
+	colBase, rowBase int // explicit-relative line index of track 0
 }
 
 func finiteOr(v, def float64) float64 {
@@ -205,6 +206,7 @@ func newGrid(c fc.Container, items []fc.Item, intrinsic bool) *grid {
 		it.c0 -= colBase
 		it.c1 -= colBase
 	}
+	g.colBase, g.rowBase = colBase, rowBase
 	g.collapse(g.cols, g.colT, colBase, true)
 	g.collapse(g.rows, g.rowT, rowBase, false)
 
@@ -382,7 +384,65 @@ func (g *grid) layout() fc.ContainerResult {
 		it.it.SetPosition(fc.Clamp(c.OffsetX+it.x), fc.Clamp(c.OffsetY+it.y))
 	}
 	first, last := g.containerBaselines()
-	return fc.ContainerResult{ContentH: contentH, Baseline: first, LastBaseline: last}
+	return fc.ContainerResult{ContentH: contentH, Baseline: first, LastBaseline: last, AbsArea: g.absAreaFunc(colPos, rowPos)}
+}
+
+// absAreaFunc returns the resolver of grid areas for absolutely positioned
+// children (§9.1): auto lines, spans against auto lines and lines outside
+// the grid resolve to the padding edge.
+func (g *grid) absAreaFunc(colPos, rowPos []float64) func(cs *css.ComputedStyle) fc.AbsArea {
+	edges := func(t *axisTemplate, base int, tr []track, pos []float64, sl, el css.GridLine) (lo, hi float64, hasLo, hasHi bool) {
+		sk, ek := classify(sl), classify(el)
+		if (sk != lkLine && ek != lkLine) || len(tr) == 0 || len(pos) != len(tr) {
+			return
+		}
+		p := t.resolveAxis(sl, el)
+		if !p.def {
+			return
+		}
+		startEdge := func(line int) (float64, bool) {
+			i := line - base
+			if i < 0 || i > len(tr) {
+				return 0, false
+			}
+			if i == len(tr) {
+				return pos[i-1] + tr[i-1].base, true
+			}
+			return pos[i], true
+		}
+		endEdge := func(line int) (float64, bool) {
+			i := line - base
+			if i < 0 || i > len(tr) {
+				return 0, false
+			}
+			if i == 0 {
+				return pos[0], true
+			}
+			return pos[i-1] + tr[i-1].base, true
+		}
+		if sk != lkAuto {
+			lo, hasLo = startEdge(p.s)
+		}
+		if ek != lkAuto {
+			hi, hasHi = endEdge(p.e)
+		}
+		if hasLo && hasHi && hi < lo {
+			lo, hi = hi, lo // RTL track positions
+		}
+		return
+	}
+	cols, rows := g.cols, g.rows
+	colT, rowT := g.colT, g.rowT
+	cb, rb := g.colBase, g.rowBase
+	return func(cs *css.ComputedStyle) fc.AbsArea {
+		var a fc.AbsArea
+		if cs == nil {
+			return a
+		}
+		a.X0, a.X1, a.HasX0, a.HasX1 = edges(colT, cb, cols, colPos, cs.GridColumnStart, cs.GridColumnEnd)
+		a.Y0, a.Y1, a.HasY0, a.HasY1 = edges(rowT, rb, rows, rowPos, cs.GridRowStart, cs.GridRowEnd)
+		return a
+	}
 }
 
 // shim records an item's measured block-axis metrics for baseline shims.

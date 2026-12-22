@@ -51,6 +51,13 @@ type inputState struct {
 	drag         *scrollDrag
 	scrollEvents map[*dom.Node]bool
 	popup        *selectPopup
+
+	captureFrame *docState // frame receiving the pointer while a button is held
+	hoverFrame   *docState // frame under the pointer
+
+	// text selection in page content
+	selDragging bool
+	selAnchor   textPos
 }
 
 func (in *inputState) blinkPhase() int {
@@ -98,11 +105,14 @@ func (p *Page) handleInput(ev platform.Event) {
 		ds.in.mods = e.Mods
 		ds.handleWheel(e)
 	case platform.KeyEvent:
-		ds.in.mods = e.Mods
-		ds.handleKey(e)
+		kd := p.keyTarget()
+		kd.in.mods = e.Mods
+		kd.handleKey(e)
 	case platform.FocusEvent:
-		ds.in.winFocused = e.Focused
-		ds.in.blinkStart = time.Now()
+		for _, d := range p.allDocs() {
+			d.in.winFocused = e.Focused
+			d.in.blinkStart = time.Now()
+		}
 		p.dirty = true
 	}
 }
@@ -254,6 +264,12 @@ func (ds *docState) handleMouse(e platform.MouseEvent) {
 	if e.Kind == platform.MouseDown && e.Button == platform.ButtonLeft && ds.startScrollbarDrag() {
 		return
 	}
+	if ds.routeMouseToFrame(e) {
+		return
+	}
+	if e.Kind == platform.MouseDown && ds.parent == nil {
+		p.focusDoc = nil
+	}
 
 	target, local := ds.hit(in.mx, in.my)
 	d := ds.mouseDetail(e.Button, local)
@@ -269,6 +285,8 @@ func (ds *docState) handleMouse(e platform.MouseEvent) {
 				in.blinkStart = time.Now()
 				p.dirty = true
 			}
+		} else if in.selDragging && e.Buttons&1 != 0 {
+			ds.selectionMouseMove()
 		}
 		ds.updateCursorStatus()
 	case platform.MouseDown:
@@ -289,6 +307,9 @@ func (ds *docState) handleMouse(e platform.MouseEvent) {
 		}
 		if ok && ok2 && e.Button == platform.ButtonLeft {
 			ds.mouseDownDefault(target)
+			if ds.current() {
+				ds.selectionMouseDown(target)
+			}
 		}
 		if target != nil && target.IsConnected() && e.Button == platform.ButtonLeft {
 			ds.doc.SetActive(target)
@@ -301,6 +322,7 @@ func (ds *docState) handleMouse(e platform.MouseEvent) {
 			return
 		}
 		in.selecting = false
+		in.selDragging = false
 		pressed := in.pressed
 		in.pressed = nil
 		ds.doc.SetActive(nil)
@@ -338,7 +360,9 @@ func (ds *docState) handleMouse(e platform.MouseEvent) {
 // checkboxes, submit buttons, labels, summary) through ActivationHook.
 func (ds *docState) click(target *dom.Node, d *MouseDetail) {
 	cp := *d
-	ev := mouseEvent("click", true, true, &cp, "MouseEvent")
+	// click is a PointerEvent (UI Events); dom runs activation behavior
+	// for every MouseEvent subclass
+	ev := mouseEvent("click", true, true, &cp, "PointerEvent")
 	ok := ds.dispatch(target, ev)
 	if ok && ds.current() {
 		if sel := selectAncestor(target); sel != nil && !sel.IsDisabled() {
@@ -724,6 +748,16 @@ func (ds *docState) keyDefault(f *dom.Node, k platform.KeyEvent) {
 		}
 	case "Escape":
 		return
+	case "c", "C", "Insert":
+		if k.Mods.Ctrl() && !k.Mods.Alt() && (f == nil || !isTextControl(f)) {
+			ds.copySelection()
+			return
+		}
+	case "a", "A":
+		if k.Mods.Ctrl() && !k.Mods.Alt() && (f == nil || !isTextControl(f)) {
+			ds.selectAll()
+			return
+		}
 	}
 	if f != nil && (f.IsHTMLElement("select") || isTextControl(f)) {
 		if k.Key != "PageUp" && k.Key != "PageDown" {

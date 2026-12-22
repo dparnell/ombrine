@@ -157,6 +157,9 @@ func (l *lctx) ifcMinMax(root *Box, cbW float64) (float64, float64) {
 		root.ifc = l.collectInline(root)
 	}
 	d := root.ifc
+	if d.base != nil {
+		d.items = d.base // intrinsic sizes ignore ::first-line styling
+	}
 	para := d.para
 	var mn, mx float64
 	seg, line := 0.0, 0.0

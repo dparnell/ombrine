@@ -33,7 +33,42 @@ func newWebWindow(h *host) scriptWindow {
 	w.OnScriptInserted = func(el *dom.Node) { ds.prepareScript(el, false) }
 	w.OnImageRequest = func(el *dom.Node) { ds.updateImage(el) }
 	w.OnStylesheetChange = func(el *dom.Node) { ds.linkChanged(el) }
+	if ds.parent != nil {
+		var pw *webapi.Window
+		if x, ok := ds.parent.win.(*webWindow); ok {
+			pw = x.Window
+		}
+		w.SetFrameParent(pw, ds.frameEl)
+	}
+	if ds.originStr != "" || ds.opaque {
+		w.SetOrigin(ds.origin(), ds.originKey())
+	}
 	return &webWindow{Window: w, h: h}
+}
+
+// FrameWindow, FrameDocument and FrameOriginKey implement
+// webapi.FrameHost (iframe.contentWindow/contentDocument, window.frames).
+func (h webHost) FrameWindow(el *dom.Node) *webapi.Window {
+	if c := h.ds.frames[el]; c != nil && !c.unloaded {
+		if w, ok := c.win.(*webWindow); ok {
+			return w.Window
+		}
+	}
+	return nil
+}
+
+func (h webHost) FrameDocument(el *dom.Node) *dom.Document {
+	if c := h.ds.frames[el]; c != nil && !c.unloaded {
+		return c.doc
+	}
+	return nil
+}
+
+func (h webHost) FrameOriginKey(el *dom.Node) string {
+	if c := h.ds.frames[el]; c != nil && !c.unloaded {
+		return c.originKey()
+	}
+	return ""
 }
 
 func (w *webWindow) CanvasBitmap(n *dom.Node) *image.RGBA {
@@ -71,6 +106,20 @@ func (h webHost) SubmitForm(s webapi.FormSubmission) {
 }
 
 func (h webHost) FocusChanged(el *dom.Node) { h.ds.focusChangedByScript(el) }
+
+// ImageState reports the request state of an <img> (img.complete,
+// decode(), drawImage of broken images).
+func (h webHost) ImageState(n *dom.Node) webapi.ImageState {
+	switch h.ds.imageState(n) {
+	case imgLoading:
+		return webapi.ImageLoading
+	case imgOK:
+		return webapi.ImageAvailable
+	case imgBroken:
+		return webapi.ImageBroken
+	}
+	return webapi.ImageUnknown
+}
 
 // adaptEvent converts the engine's event details to webapi.EventData.
 func adaptEvent(ev *dom.Event) {

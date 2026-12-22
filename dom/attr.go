@@ -327,28 +327,34 @@ func (n *Node) InitAttrs(attrs []Attr) {
 // (used by the parser when merging attributes onto <html>/<body>).
 func (n *Node) AppendAttrUnchecked(a Attr) { n.appendAttr(a) }
 
+// changeAttr, appendAttr and removeAttrAt follow the DOM "change",
+// "append" and "remove an attribute" algorithms: the attribute list is
+// updated first, then the attribute change steps run and the mutation
+// record (carrying the old value) is delivered, so synchronous observers
+// see the new value.
 func (n *Node) changeAttr(i int, value string) {
 	a := &n.Attrs[i]
 	old := a.Value
-	n.OwnerDocument.queueAttr(n, a.Name, a.Namespace, old, true)
+	name, ns := a.Name, a.Namespace
 	a.Value = value
 	n.OwnerDocument.bump()
-	n.attributeChanged(a.Name, a.Namespace, value, false)
+	n.attributeChanged(name, ns, value, false)
+	n.OwnerDocument.queueAttr(n, name, ns, old, true)
 }
 
 func (n *Node) appendAttr(a Attr) {
-	n.OwnerDocument.queueAttr(n, a.Name, a.Namespace, "", false)
 	n.Attrs = append(n.Attrs, a)
 	n.OwnerDocument.bump()
 	n.attributeChanged(a.Name, a.Namespace, a.Value, false)
+	n.OwnerDocument.queueAttr(n, a.Name, a.Namespace, "", false)
 }
 
 func (n *Node) removeAttrAt(i int) {
 	a := n.Attrs[i]
-	n.OwnerDocument.queueAttr(n, a.Name, a.Namespace, a.Value, true)
 	n.Attrs = append(n.Attrs[:i:i], n.Attrs[i+1:]...)
 	n.OwnerDocument.bump()
 	n.attributeChanged(a.Name, a.Namespace, "", true)
+	n.OwnerDocument.queueAttr(n, a.Name, a.Namespace, a.Value, true)
 }
 
 // attributeChanged runs the "attribute change steps".
@@ -375,6 +381,22 @@ func (n *Node) attributeChanged(local, ns, value string, removed bool) {
 		f := n.formData()
 		if !f.selectedDirty {
 			f.selected = !removed
+			if sel := n.OwnerSelect(); sel != nil {
+				if !removed && !sel.IsMultipleSelect() {
+					for _, o := range sel.Options() {
+						if o != n {
+							o.formData().selected = false
+						}
+					}
+				}
+				sel.formData().needsSelectedness = true
+			}
+		}
+	case (local == "multiple" || local == "size") && n.LocalName == "select":
+		n.formData().needsSelectedness = true
+	case local == "href" && n.LocalName == "base":
+		if d := n.OwnerDocument; d != nil {
+			d.baseGen++
 		}
 	}
 }

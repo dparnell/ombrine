@@ -14,6 +14,12 @@ import (
 
 const renderBlockLimit = 3 * time.Second
 
+// renderingObserver is implemented by script windows with ResizeObserver,
+// IntersectionObserver and matchMedia listeners (webapi).
+type renderingObserver interface {
+	UpdateRenderingObservers()
+}
+
 // layoutTree brings style and layout up to date and returns the tree.
 func (ds *docState) layoutTree() *layout.Tree {
 	if ds.unloaded {
@@ -32,18 +38,19 @@ func (ds *docState) layoutTree() *layout.Tree {
 		ds.res.SetMedia(ds.mediaEnv())
 	}
 	ver, res := ds.doc.Version, ds.resGen
-	ds.harvestScroll()
 	var t *layout.Tree
 	ds.p.safely("layout", func() { t = layout.Layout(ds.doc, ds.res, provider{ds}, vp) })
 	if t == nil {
 		return ds.tree
 	}
+	// element scroll offsets live in the engine (user scrolling and the
+	// webapi ElementScroller hook both go through setElementScroll)
 	for n, s := range ds.elemScroll {
-		if n.IsConnected() {
-			t.SetScroll(n, s[0], s[1])
-		} else {
+		if !n.IsConnected() {
 			delete(ds.elemScroll, n)
+			continue
 		}
+		t.SetScroll(n, s[0], s[1])
 	}
 	t.SetScroll(nil, ds.scrollX, ds.scrollY)
 	if ds.parseDone || ds.loadFired {
@@ -51,31 +58,6 @@ func (ds *docState) layoutTree() *layout.Tree {
 	}
 	ds.tree, ds.treeVer, ds.treeRes, ds.treeVP = t, ver, res, vp
 	return t
-}
-
-// harvestScroll records element scroll offsets of the current tree (also
-// those set directly by script through the tree) so they survive relayout.
-func (ds *docState) harvestScroll() {
-	old := ds.tree
-	if old == nil || old.Root == nil {
-		return
-	}
-	stack := []*layout.Box{old.Root}
-	seen := 0
-	root, body := ds.doc.DocumentElement(), ds.doc.Body()
-	for len(stack) > 0 && seen < 500000 {
-		b := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		seen++
-		if n := b.Node; n != nil && n.Type == dom.ElementNode && len(b.Kids) > 0 && n != root && n != body {
-			if x, y := old.ScrollPosition(n); x != 0 || y != 0 {
-				ds.elemScroll[n] = [2]float64{x, y}
-			} else if _, ok := ds.elemScroll[n]; ok {
-				delete(ds.elemScroll, n)
-			}
-		}
-		stack = append(stack, b.Kids...)
-	}
 }
 
 // renderBlocked reports whether painting waits for stylesheets.
@@ -92,15 +74,22 @@ func (ds *docState) renderBlocked() bool {
 }
 
 func (p *Page) wantsFrame() bool {
-	ds := p.cur
-	if ds == nil {
+	if p.cur == nil {
 		return false
 	}
-	if ds.in.caretVisible() && ds.in.blinkPhase() != ds.in.paintedPhase {
+	if p.dirty {
 		return true
 	}
-	return p.dirty || ds.win.HasAnimationFrameCallbacks() || ds.doc.Version != ds.frameVer || ds.resGen != ds.frameRes ||
-		len(ds.in.scrollEvents) > 0
+	for _, ds := range p.allDocs() {
+		if ds.in.caretVisible() && ds.in.blinkPhase() != ds.in.paintedPhase {
+			return true
+		}
+		if ds.win.HasAnimationFrameCallbacks() || ds.doc.Version != ds.frameVer || ds.resGen != ds.frameRes ||
+			len(ds.in.scrollEvents) > 0 || ds.animPending || ds.animFull {
+			return true
+		}
+	}
+	return false
 }
 
 // maybeRender runs a rendering step if one is due.
@@ -113,16 +102,25 @@ func (p *Page) maybeRender(force bool) bool {
 	return true
 }
 
+// renderStep is "update the rendering" for the page and its frames:
+// scroll events, animation frame callbacks, layout, rendering observers
+// and painting (only the animated image boxes when nothing else changed).
 func (p *Page) renderStep() {
 	ds := p.cur
 	if ds == nil {
 		return
 	}
-	ds.fireScrollEvents()
-	if ds.win.HasAnimationFrameCallbacks() {
-		ts := float64(time.Since(ds.start).Microseconds()) / 1000
-		ds.win.RunAnimationFrameCallbacks(ts)
-		ds.checkpoint()
+	docs := p.allDocs()
+	for _, d := range docs {
+		if d.unloaded {
+			continue
+		}
+		d.fireScrollEvents()
+		if d.win.HasAnimationFrameCallbacks() {
+			ts := float64(time.Since(d.start).Microseconds()) / 1000
+			d.win.RunAnimationFrameCallbacks(ts)
+			d.checkpoint()
+		}
 		if p.cur != ds {
 			return
 		}
@@ -141,10 +139,53 @@ func (p *Page) renderStep() {
 		return
 	}
 	tree := ds.layoutTree()
+	if tree != nil {
+		ds.updateFrameSizes()
+	}
+	for _, d := range p.allDocs() {
+		if ro, ok := d.win.(renderingObserver); ok && !d.unloaded && d.tree != nil {
+			// ResizeObserver, IntersectionObserver and matchMedia change
+			// events, once per rendering step after layout; callbacks may
+			// change the DOM, so layout is brought up to date again
+			p.safely("rendering observers", ro.UpdateRenderingObservers)
+			d.checkpoint()
+			if p.cur != ds {
+				return
+			}
+		}
+	}
+	tree = ds.layoutTree()
+	if tree != nil {
+		ds.updateFrameSizes()
+	}
+	// animation-only frames repaint just the animated boxes
+	animOnly := !p.dirty && ds.animPending && !ds.animFull
+	docs = p.allDocs()
+	for _, d := range docs {
+		if d.doc.Version != d.frameVer || d.resGen != d.frameRes || d.in.caretVisible() && d.in.blinkPhase() != d.in.paintedPhase {
+			animOnly = false
+		}
+		if d != ds && (d.animPending || d.animFull) {
+			animOnly = false
+		}
+	}
+	animRect, _, _ := ds.takeAnimDirty()
+	for _, d := range docs {
+		if d != ds {
+			d.takeAnimDirty()
+		}
+		d.frameVer, d.frameRes = d.doc.Version, d.resGen
+		d.in.paintedPhase = d.in.blinkPhase()
+	}
 	p.dirty = false
-	ds.frameVer, ds.frameRes = ds.doc.Version, ds.resGen
-	ds.in.paintedPhase = ds.in.blinkPhase()
 	if p.cfg.OnFrame == nil || tree == nil {
+		return
+	}
+	if animOnly && p.frame != nil && p.frame.Rect.Dx() == p.devW && p.frame.Rect.Dy() == p.devH {
+		if dirty, ok := p.paintRegion(ds, tree, animRect); ok {
+			p.frames++
+			p.cfg.OnFrame(p.frame, dirty)
+		}
 		return
 	}
 	img := p.paintFrame(ds, tree)
@@ -162,17 +203,59 @@ func (p *Page) paintFrame(ds *docState, tree *layout.Tree) *image.RGBA {
 	return p.frame
 }
 
+// paintRegion repaints the document region r (document coordinates) into
+// the existing frame buffer and returns the changed device rectangle.
+func (p *Page) paintRegion(ds *docState, tree *layout.Tree, r geom.Rect) (image.Rectangle, bool) {
+	dpr := p.dpr
+	sx, sy := ds.scrollX, ds.scrollY
+	dev := image.Rect(int(math.Floor((r.Min.X-sx)*dpr))-1, int(math.Floor((r.Min.Y-sy)*dpr))-1,
+		int(math.Ceil((r.Max.X-sx)*dpr))+1, int(math.Ceil((r.Max.Y-sy)*dpr))+1).Intersect(p.frame.Rect)
+	if dev.Empty() {
+		return dev, false
+	}
+	img := p.frame
+	for y := dev.Min.Y; y < dev.Max.Y; y++ {
+		row := img.Pix[img.PixOffset(dev.Min.X, y):img.PixOffset(dev.Max.X, y)]
+		for i := range row {
+			row[i] = 0xff
+		}
+	}
+	ds.syncAnimBuffers()
+	c := gfx.NewCanvas(img)
+	c.ClipRect(geom.Rect{Min: geom.Pt(float64(dev.Min.X), float64(dev.Min.Y)), Max: geom.Pt(float64(dev.Max.X), float64(dev.Max.Y))})
+	c.SetTransform(geom.Scale(dpr, dpr).Mul(geom.Translate(-sx, -sy)))
+	docR := geom.Rect{Min: geom.Pt(float64(dev.Min.X)/dpr+sx, float64(dev.Min.Y)/dpr+sy), Max: geom.Pt(float64(dev.Max.X)/dpr+sx, float64(dev.Max.Y)/dpr+sy)}
+	ds.framesPainted = map[*dom.Node]bool{}
+	ds.syncSelection(tree)
+	c.Save()
+	tree.Paint(c, docR)
+	c.Restore()
+	ds.paintFrames(c)
+	ds.paintEditing(c)
+	c.SetTransform(geom.Scale(dpr, dpr))
+	ds.paintPopup(c)
+	return dev, true
+}
+
 // paintInto paints the document with the given scroll offset; overlays
 // adds caret, selection and popups.
 func (ds *docState) paintInto(img *image.RGBA, tree *layout.Tree, sx, sy float64, overlays bool) {
 	fillWhite(img)
+	ds.syncAnimBuffers()
 	dpr := ds.p.dpr
 	vw, vh := float64(img.Rect.Dx())/dpr, float64(img.Rect.Dy())/dpr
 	c := gfx.NewCanvas(img)
 	c.SetTransform(geom.Scale(dpr, dpr).Mul(geom.Translate(-sx, -sy)))
+	ds.framesPainted = map[*dom.Node]bool{}
+	if overlays {
+		ds.syncSelection(tree)
+	} else {
+		tree.Selection = nil
+	}
 	c.Save()
 	tree.Paint(c, geom.RectXYWH(sx, sy, vw, vh))
 	c.Restore()
+	ds.paintFrames(c)
 	if !overlays {
 		return
 	}

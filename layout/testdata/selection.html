@@ -1,0 +1,11 @@
+<!doctype html>
+<html><head><style>
+body { font: 16px/1.5 sans-serif; margin: 20px; width: 460px; }
+#custom::selection, #custom *::selection { background: #fd0; color: #800; }
+</style></head><body>
+<div id=sel>
+<p>The default selection highlight covers this paragraph, including <b>bold</b>, <i>italic</i> and <a href="#">link</a> text that wraps across several lines of the paragraph.</p>
+<p id=custom>This paragraph uses a <code>::selection</code> rule with a yellow background and dark red text.</p>
+</div>
+<p>Unselected text after the selection.</p>
+</body></html>

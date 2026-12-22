@@ -30,7 +30,9 @@
 - Range: Ranges work within one document. Ranges whose boundary points move
   across documents through adopt are not updated. Recursion in
   Extract/CloneContents is capped at depth 4096: deeper partially-contained
-  subtrees are truncated. Selection APIs are not implemented.
+  subtrees are truncated.
+- Selection (`Document.Selection()`) holds at most one range, as in
+  browsers. Selection painting and mouse selection are in the engine.
 - NodeIterator/TreeWalker are complete, but filter exceptions are only
   propagated as Go errors.
 - `HasClass` in quirks mode uses an ASCII case-insensitive comparison, as

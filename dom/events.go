@@ -32,6 +32,10 @@ type Listener struct {
 	Passive  bool
 	// Signal-style removal: set Removed to true to drop the listener.
 	Removed bool
+	// Owner identifies the script context that added the listener
+	// (webapi: its Window), so listeners added by another window run in
+	// their own runtime. nil = the dispatching context.
+	Owner any
 }
 
 // ListenerList is an ordered list of listeners; embed it to make a type an
@@ -257,6 +261,19 @@ func Dispatch(target *Node, ev *Event, invoke InvokeFunc) bool {
 	return DispatchTo(target, ev, invoke)
 }
 
+// IsMouseEventInterface reports whether an event with the given
+// Interface is a MouseEvent object (MouseEvent or one of its subclasses
+// PointerEvent, WheelEvent and DragEvent). Per the DOM dispatch algorithm
+// only such "click" events trigger activation behavior; el.click()
+// dispatches a PointerEvent.
+func IsMouseEventInterface(iface string) bool {
+	switch iface {
+	case "MouseEvent", "PointerEvent", "WheelEvent", "DragEvent":
+		return true
+	}
+	return false
+}
+
 type pathEntry struct {
 	t        EventTarget
 	isTarget bool
@@ -273,7 +290,7 @@ func DispatchTo(target EventTarget, ev *Event, invoke InvokeFunc) bool {
 	var path []pathEntry
 	path = append(path, pathEntry{target, true})
 
-	isActivation := ev.Interface == "MouseEvent" && ev.Type == "click"
+	isActivation := ev.Type == "click" && IsMouseEventInterface(ev.Interface)
 	var activationTarget *Node
 	if tn, ok := target.(*Node); ok && isActivation && tn.hasActivationBehavior() {
 		activationTarget = tn

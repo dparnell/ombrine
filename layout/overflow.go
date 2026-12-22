@@ -18,8 +18,9 @@ func (t *Tree) computeOverflow() {
 		return
 	}
 	ov := overflowOf(root, 0)
-	t.docW = math.Max(t.vp.W, root.X+ov.x1)
-	t.docH = math.Max(t.vp.H, root.Y+ov.y1)
+	cvw, cvh := t.clientVP()
+	t.docW = math.Max(cvw, root.X+ov.x1)
+	t.docH = math.Max(cvh, root.Y+ov.y1)
 	t.docW = math.Min(t.docW, fc.MaxSize)
 	t.docH = math.Min(t.docH, fc.MaxSize)
 	t.clampViewportScroll()
@@ -39,7 +40,10 @@ func overflowOf(b *Box, depth int) geom4 {
 	var content geom4
 	for _, c := range b.Kids {
 		if c.fixed && absCB(c) == nil {
-			continue // fixed boxes scroll with the viewport, not the document
+			// fixed boxes scroll with the viewport, not the document, but
+			// their own (scroll) overflow is still needed
+			overflowOf(c, depth+1)
+			continue
 		}
 		co := overflowOf(c, depth+1)
 		if co.empty() {
@@ -63,16 +67,19 @@ func overflowOf(b *Box, depth int) geom4 {
 			}
 		}
 	}
+	if b.vert != vertNone && !content.empty() {
+		r := b.vmat.TransformRect(geom.Rect{Min: geom.Pt(content.x0, content.y0), Max: geom.Pt(content.x1, content.y1)})
+		content = geom4{r.Min.X, r.Min.Y, r.Max.X, r.Max.Y}
+	}
 	if b.isScrollContainer() && b.Parent != nil {
 		// scrollable area: content plus the end padding, from the padding
 		// box origin
 		px, py := b.border.Left, b.border.Top
-		cw := math.Max(0, b.W-b.border.H())
-		ch := math.Max(0, b.H-b.border.V())
+		cw, ch := b.clientSize()
 		sw, sh := cw, ch
 		if !content.empty() {
-			sw = math.Max(sw, content.x1-px+b.padding.Right)
-			sh = math.Max(sh, content.y1-py+b.padding.Bottom)
+			sw = math.Max(sw, content.x1-px+b.padding.Right-b.sbW)
+			sh = math.Max(sh, content.y1-py+b.padding.Bottom-b.sbH)
 		}
 		b.scrollW, b.scrollH = clampf(sw), clampf(sh)
 		b.clampScroll()
@@ -105,8 +112,14 @@ func localTransform(c *Box) geom.Matrix {
 	return geom.Translate(ox, oy).Mul(m).Mul(geom.Translate(-ox, -oy))
 }
 
+// clientSize returns the padding box size without scrollbar gutters.
 func (b *Box) clientSize() (float64, float64) {
-	return math.Max(0, b.W-b.border.H()), math.Max(0, b.H-b.border.V())
+	return math.Max(0, b.W-b.border.H()-b.sbW), math.Max(0, b.H-b.border.V()-b.sbH)
+}
+
+// clientVP returns the viewport size without the viewport scrollbar.
+func (t *Tree) clientVP() (float64, float64) {
+	return math.Max(0, t.vp.W-t.vsb), t.vp.H
 }
 
 func (b *Box) clampScroll() {
@@ -134,8 +147,9 @@ func clampRange(v, lo, hi float64) float64 {
 }
 
 func (t *Tree) clampViewportScroll() {
-	t.scrollX = clampRange(t.scrollX, 0, math.Max(0, t.docW-t.vp.W))
-	t.scrollY = clampRange(t.scrollY, 0, math.Max(0, t.docH-t.vp.H))
+	cvw, cvh := t.clientVP()
+	t.scrollX = clampRange(t.scrollX, 0, math.Max(0, t.docW-cvw))
+	t.scrollY = clampRange(t.scrollY, 0, math.Max(0, t.docH-cvh))
 }
 
 // SetScroll sets the scroll offset of element n's scroll container (nil:
@@ -182,7 +196,8 @@ func (t *Tree) ScrollInfo(n *dom.Node) (scrollW, scrollH, clientW, clientH float
 		return
 	}
 	if n == nil || (t.doc != nil && n == t.doc.DocumentElement()) {
-		return t.docW, t.docH, t.vp.W, t.vp.H
+		cvw, cvh := t.clientVP()
+		return t.docW, t.docH, cvw, cvh
 	}
 	b := t.boxOf[n]
 	if b == nil || b.kind == kindInline || b.kind == kindText {
@@ -214,7 +229,8 @@ func (t *Tree) stickyOffset(b *Box) (float64, float64) {
 	}
 	var vx, vy, vw, vh float64
 	if sc == nil {
-		vx, vy, vw, vh = t.scrollX, t.scrollY, t.vp.W, t.vp.H
+		cvw, cvh := t.clientVP()
+		vx, vy, vw, vh = t.scrollX, t.scrollY, cvw, cvh
 	} else {
 		cw, ch := sc.clientSize()
 		vx, vy, vw, vh = sc.ax+sc.border.Left+sc.scrollX, sc.ay+sc.border.Top+sc.scrollY, cw, ch

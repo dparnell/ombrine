@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html><head><style>
+body { font: 16px/1.5 sans-serif; margin: 10px; }
+.row { display: flex; gap: 20px; align-items: flex-start; }
+.v { writing-mode: vertical-rl; height: 220px; background: #eef; border: 2px solid #446; padding: 6px; }
+.lr { writing-mode: vertical-lr; height: 220px; background: #efe; border: 2px solid #464; padding: 6px; }
+.slr { writing-mode: sideways-lr; height: 220px; background: #fee; border: 2px solid #644; padding: 6px; }
+.v p, .lr p { margin: 0 0 0 0; }
+.v p + p { margin-right: 10px; }
+.lr p + p { margin-left: 10px; }
+.mark { background: #fc6; border-top: 3px solid #c60; }
+h3 { font-size: 15px; margin: 0 0 6px; }
+</style></head><body>
+<h3>vertical-rl (blocks right to left), vertical-lr, sideways-lr, horizontal neighbour</h3>
+<div class=row>
+ <div class=v><p>First paragraph flows top to bottom.</p><p>Second <span class=mark>marked</span> paragraph is to the left.</p></div>
+ <div class=lr><p>First paragraph on the left.</p><p>Second paragraph to its right.</p></div>
+ <div class=slr>Sideways-lr reads bottom to top.</div>
+ <div style="width:150px;background:#eee">A horizontal box for comparison.</div>
+</div>
+<div class=v style="height:auto;margin-top:10px">Auto height: fits the content up to the viewport height.</div>
+</body></html>

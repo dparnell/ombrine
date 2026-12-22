@@ -1,0 +1,639 @@
+package webapi
+
+import (
+	"strings"
+
+	"browser/dom"
+	"browser/js"
+	"browser/netload"
+)
+
+// Nested browsing contexts: WindowProxy objects for other windows
+// (iframe.contentWindow, window.parent/top/frames[i]), cross-window
+// postMessage and same-origin script access.
+//
+// Every window has its own js.Runtime, so objects never cross runtimes.
+// A window sees another window through a proxy object created in its own
+// runtime. For cross-origin windows the proxy only exposes the
+// cross-origin properties (postMessage, window/self/frames, parent, top,
+// length, closed, location assignment, focus/blur/close) and throws a
+// SecurityError for everything else. For same-origin windows property
+// access is forwarded through a membrane: primitives are copied, DOM
+// nodes are wrapped by the accessing window, functions become native
+// functions that call into the other runtime, and other objects become
+// forwarding proxies. Event listeners remember the window that added them
+// (dom.Listener.Owner) and run in that window's runtime.
+
+// FrameHost is implemented by hosts whose documents contain frames.
+type FrameHost interface {
+	// FrameWindow returns the script window of the browsing context
+	// nested in frame element el (nil if none or without scripting).
+	FrameWindow(el *dom.Node) *Window
+	// FrameDocument returns the active document of that browsing context
+	// (nil if el has none).
+	FrameDocument(el *dom.Node) *dom.Document
+	// FrameOriginKey identifies the origin of that document for
+	// same-origin checks ("" if el has no nested document).
+	FrameOriginKey(el *dom.Node) string
+}
+
+// frameState is the window's place in the frame tree.
+type frameState struct {
+	parent    *Window
+	el        *dom.Node // frame element in the parent document
+	origin    string    // serialized origin override ("" = from the URL)
+	originKey string    // same-origin comparison key override
+	proxies   map[*Window]*js.Object
+	membrane  map[*js.Object]*js.Object // foreign object -> local proxy
+	proxied   map[*js.Object]proxyInfo  // local proxy -> foreign object
+	noScript  map[*dom.Node]*js.Object  // proxies of script-less frames
+}
+
+type proxyInfo struct {
+	owner *Window
+	orig  *js.Object
+}
+
+// windowProxyHost is the host value of a WindowProxy object.
+type windowProxyHost struct {
+	w      *Window // accessing window (owner of the proxy object)
+	target *Window // nil for frames without a script window
+	el     *dom.Node
+}
+
+func (w *Window) frames() *frameState {
+	if w.fr == nil {
+		w.fr = &frameState{
+			proxies:  map[*Window]*js.Object{},
+			membrane: map[*js.Object]*js.Object{},
+			proxied:  map[*js.Object]proxyInfo{},
+			noScript: map[*dom.Node]*js.Object{},
+		}
+	}
+	return w.fr
+}
+
+// SetFrameParent places the window in a frame tree: parent is the window
+// of the containing document (nil if it has no scripting) and el the
+// frame element.
+func (w *Window) SetFrameParent(parent *Window, el *dom.Node) {
+	f := w.frames()
+	f.parent, f.el = parent, el
+}
+
+// SetOrigin overrides the window's origin (about:srcdoc and about:blank
+// documents inherit their creator's origin; sandboxed frames are opaque).
+// key is the same-origin comparison key (unique for opaque origins).
+func (w *Window) SetOrigin(serialized, key string) {
+	f := w.frames()
+	f.origin, f.originKey = serialized, key
+}
+
+// originKey returns the key used for same-origin checks between windows.
+func (w *Window) originKey() string {
+	if w.fr != nil && w.fr.originKey != "" {
+		return w.fr.originKey
+	}
+	return w.origin()
+}
+
+func (w *Window) parentWindow() *Window {
+	if w.fr == nil {
+		return nil
+	}
+	return w.fr.parent
+}
+
+func (w *Window) topWindow() *Window {
+	t := w
+	for i := 0; i < 32; i++ {
+		p := t.parentWindow()
+		if p == nil {
+			break
+		}
+		t = p
+	}
+	return t
+}
+
+// sameOriginWith reports whether w may script t.
+func (w *Window) sameOriginWith(t *Window) bool {
+	return t != nil && !t.closed && w.originKey() == t.originKey()
+}
+
+// windowValue returns how window t appears to scripts of w.
+func (w *Window) windowValue(t *Window) js.Value {
+	if t == nil {
+		return js.Null
+	}
+	if t == w {
+		return w.global.Value()
+	}
+	f := w.frames()
+	if o := f.proxies[t]; o != nil {
+		return o.Value()
+	}
+	h := &windowProxyHost{w: w, target: t}
+	o := w.rt.NewExoticObject(nil, h, &windowProxyHooks{h: h})
+	f.proxies[t] = o
+	return o.Value()
+}
+
+// frameWindowValue returns the WindowProxy of the browsing context nested
+// in frame element el (iframe.contentWindow, window[i]).
+func (w *Window) frameWindowValue(el *dom.Node) js.Value {
+	fh, ok := w.host.(FrameHost)
+	if !ok {
+		return js.Null
+	}
+	if t := fh.FrameWindow(el); t != nil {
+		return w.windowValue(t)
+	}
+	if fh.FrameDocument(el) == nil {
+		return js.Null
+	}
+	f := w.frames()
+	if o := f.noScript[el]; o != nil {
+		return o.Value()
+	}
+	h := &windowProxyHost{w: w, el: el}
+	o := w.rt.NewExoticObject(nil, h, &windowProxyHooks{h: h})
+	f.noScript[el] = o
+	return o.Value()
+}
+
+// frameDocumentValue implements iframe.contentDocument (same origin only).
+func (w *Window) frameDocumentValue(el *dom.Node) js.Value {
+	fh, ok := w.host.(FrameHost)
+	if !ok {
+		return js.Null
+	}
+	d := fh.FrameDocument(el)
+	if d == nil || fh.FrameOriginKey(el) != w.originKey() {
+		return js.Null
+	}
+	return w.Wrap(&d.Node)
+}
+
+// frameElements returns the iframe/frame elements of the document in tree
+// order (window.length, window[i]).
+func (w *Window) frameElements() []*dom.Node {
+	if w.doc == nil {
+		return nil
+	}
+	if _, ok := w.host.(FrameHost); !ok {
+		return nil
+	}
+	var out []*dom.Node
+	w.doc.Walk(func(n *dom.Node) bool {
+		if len(out) >= 1000 {
+			return false
+		}
+		if n.IsHTMLElement("iframe") || n.IsHTMLElement("frame") {
+			out = append(out, n)
+		}
+		return n.Type != dom.ElementNode || !n.IsHTMLElement("template")
+	})
+	return out
+}
+
+// frameElementValue implements window.frameElement.
+func (w *Window) frameElementValue() js.Value {
+	p := w.parentWindow()
+	if w.fr == nil || w.fr.el == nil || p == nil || !w.sameOriginWith(p) {
+		return js.Null
+	}
+	return w.Wrap(w.fr.el)
+}
+
+// ---------------------------------------------------------------------------
+// WindowProxy hooks
+
+type windowProxyHooks struct{ h *windowProxyHost }
+
+var crossOriginKeys = map[string]bool{
+	"window": true, "self": true, "frames": true, "parent": true, "top": true, "length": true,
+	"closed": true, "location": true, "postMessage": true, "focus": true, "blur": true, "close": true,
+	"opener": true, "then": true,
+}
+
+func (hk *windowProxyHooks) securityError(key string) error {
+	w := hk.h.w
+	return w.toJSError(DOMErr("SecurityError", "Blocked a frame with origin \""+w.origin()+"\" from accessing a cross-origin frame (property '"+key+"')."))
+}
+
+func (hk *windowProxyHooks) sameOrigin() bool {
+	h := hk.h
+	if h.target != nil {
+		return h.w.sameOriginWith(h.target)
+	}
+	fh, ok := h.w.host.(FrameHost)
+	return ok && fh.FrameOriginKey(h.el) == h.w.originKey()
+}
+
+func (hk *windowProxyHooks) GetOwn(rt *js.Runtime, key js.PropertyKey) (js.Value, bool, error) {
+	h := hk.h
+	w, t := h.w, h.target
+	if key.IsSymbol() {
+		return js.Undefined, false, nil
+	}
+	k := key.String()
+	closed := t == nil && h.el == nil || t != nil && t.closed
+	if closed {
+		if k == "closed" {
+			return Bool(true), true, nil
+		}
+		return js.Undefined, false, nil
+	}
+	same := hk.sameOrigin()
+	if idx, ok := key.Index(); ok {
+		if t == nil {
+			return js.Undefined, false, nil
+		}
+		els := t.frameElements()
+		if int(idx) < len(els) {
+			return t.frameValueFor(w, els[idx]), true, nil
+		}
+		return js.Undefined, false, nil
+	}
+	switch k {
+	case "window", "self", "frames":
+		return w.proxyValue(h), true, nil
+	case "closed":
+		return Bool(false), true, nil
+	case "length":
+		if t == nil {
+			return Int(0), true, nil
+		}
+		return Int(len(t.frameElements())), true, nil
+	case "parent":
+		if t == nil {
+			return w.global.Value(), true, nil
+		}
+		if p := t.parentWindow(); p != nil {
+			return w.windowValue(p), true, nil
+		}
+		return w.proxyValue(h), true, nil
+	case "top":
+		if t == nil {
+			return w.windowValue(w.topWindow()), true, nil
+		}
+		return w.windowValue(t.topWindow()), true, nil
+	case "opener":
+		return js.Null, true, nil
+	case "postMessage":
+		return w.Func("postMessage", 1, func(c *Call) js.Value {
+			c.Need(1)
+			w.postMessageTo(c, t)
+			return js.Undefined
+		}).Value(), true, nil
+	case "focus", "blur", "close":
+		return w.Func(k, 0, func(c *Call) js.Value { return js.Undefined }).Value(), true, nil
+	case "then":
+		if !same {
+			return js.Undefined, true, nil
+		}
+	case "location":
+		if !same {
+			return hk.crossOriginLocation(), true, nil
+		}
+	case "document":
+		if same {
+			if t != nil && t.doc != nil {
+				return w.Wrap(&t.doc.Node), true, nil
+			}
+			if fh, ok := w.host.(FrameHost); ok && h.el != nil {
+				if d := fh.FrameDocument(h.el); d != nil {
+					return w.Wrap(&d.Node), true, nil
+				}
+			}
+			return js.Null, true, nil
+		}
+	case "frameElement":
+		if same && t != nil {
+			if p := t.parentWindow(); p != nil && w.sameOriginWith(p) && t.fr != nil && t.fr.el != nil {
+				return w.Wrap(t.fr.el), true, nil
+			}
+			return js.Null, true, nil
+		}
+	}
+	if !same {
+		return js.Undefined, false, hk.securityError(k)
+	}
+	if t == nil {
+		return js.Undefined, false, nil
+	}
+	has, err := t.global.Has(t.rt, k)
+	if err != nil || !has {
+		return js.Undefined, false, nil
+	}
+	v, err := t.global.Get(t.rt, k)
+	if err != nil {
+		return js.Undefined, false, w.foreignError(t, err)
+	}
+	return w.importValue(t, v), true, nil
+}
+
+func (hk *windowProxyHooks) SetOwn(rt *js.Runtime, key js.PropertyKey, v js.Value) (bool, error) {
+	h := hk.h
+	w, t := h.w, h.target
+	if key.IsSymbol() {
+		return true, nil
+	}
+	k := key.String()
+	if !hk.sameOrigin() {
+		if k == "location" && t != nil {
+			s, err := rt.ToString(v)
+			if err != nil {
+				return true, err
+			}
+			t.navigateFrom(w, s)
+			return true, nil
+		}
+		return true, hk.securityError(k)
+	}
+	if t == nil {
+		return true, nil
+	}
+	if err := t.global.Set(t.rt, k, t.importValue(w, v)); err != nil {
+		return true, w.foreignError(t, err)
+	}
+	return true, nil
+}
+
+func (hk *windowProxyHooks) Delete(rt *js.Runtime, key js.PropertyKey) (bool, error) {
+	h := hk.h
+	if !hk.sameOrigin() {
+		return true, hk.securityError(key.String())
+	}
+	if h.target != nil && !key.IsSymbol() {
+		_, err := h.target.global.Delete(h.target.rt, key.String())
+		return true, err
+	}
+	return true, nil
+}
+
+func (hk *windowProxyHooks) OwnKeys(rt *js.Runtime) []js.PropertyKey {
+	h := hk.h
+	if h.target == nil || !hk.sameOrigin() {
+		return nil
+	}
+	keys, err := h.target.global.Keys(h.target.rt)
+	if err != nil {
+		return nil
+	}
+	out := make([]js.PropertyKey, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, js.StrKey(k))
+	}
+	return out
+}
+
+// proxyValue returns the proxy object of h itself.
+func (w *Window) proxyValue(h *windowProxyHost) js.Value {
+	if h.target != nil {
+		return w.windowValue(h.target)
+	}
+	return w.frameWindowValue(h.el)
+}
+
+// frameValueFor returns how the frame nested in el (an element of t's
+// document) appears to window viewer.
+func (t *Window) frameValueFor(viewer *Window, el *dom.Node) js.Value {
+	fh, ok := t.host.(FrameHost)
+	if !ok {
+		return js.Undefined
+	}
+	if cw := fh.FrameWindow(el); cw != nil {
+		return viewer.windowValue(cw)
+	}
+	if t == viewer {
+		return viewer.frameWindowValue(el)
+	}
+	return js.Null
+}
+
+// crossOriginLocation is the Location object exposed cross-origin: only
+// assignment (href setter, replace, assign) is allowed.
+func (hk *windowProxyHooks) crossOriginLocation() js.Value {
+	h := hk.h
+	w, t := h.w, h.target
+	o := w.rt.NewObject()
+	nav := func(c *Call) js.Value {
+		if t != nil {
+			t.navigateFrom(w, c.Str(0))
+		}
+		return js.Undefined
+	}
+	o.DefineDataProperty("replace", w.Func("replace", 1, nav).Value(), false, false, false)
+	o.DefineDataProperty("assign", w.Func("assign", 1, nav).Value(), false, false, false)
+	o.DefineAccessor("href", w.Func("get href", 0, func(c *Call) js.Value {
+		c.DOMError("SecurityError", "Blocked a frame from accessing a cross-origin frame (property 'href').")
+		return js.Undefined
+	}), w.Func("set href", 1, nav), false, false)
+	return o.Value()
+}
+
+// navigateFrom navigates window t on behalf of a script of window from.
+func (t *Window) navigateFrom(from *Window, rawURL string) {
+	u, err := netload.Resolve(from.baseURL(), rawURL)
+	if err != nil {
+		return
+	}
+	t.host.Navigate(u.String(), false)
+}
+
+// ---------------------------------------------------------------------------
+// postMessage
+
+// postMessageTo implements targetWindow.postMessage(message, targetOrigin
+// | {targetOrigin}) called by a script of w; t is the target window (nil
+// for frames without scripting: the message is dropped).
+func (w *Window) postMessageTo(c *Call, t *Window) {
+	target := "/"
+	if o := c.Obj(1); o != nil && !c.Arg(1).IsString() {
+		if v := c.Get(o, "targetOrigin"); !v.IsUndefined() {
+			target = w.toStr(v)
+		}
+	} else if c.Has(1) {
+		target = c.Str(1)
+	}
+	if target != "*" && target != "/" {
+		u, err := netload.ParseURL(target)
+		if err != nil {
+			c.DOMError("SyntaxError", "Invalid target origin '"+target+"' in a call to 'postMessage'.")
+		}
+		target = netload.Origin(u)
+	} else if target == "/" {
+		target = w.origin()
+	}
+	data, err := w.serialize(c.Arg(0))
+	c.Check(err)
+	if t == nil || t.closed {
+		return
+	}
+	srcOrigin := w.origin()
+	src := w
+	t.Post("postMessage", func() {
+		if t.closed {
+			return
+		}
+		// the target origin is checked when the message is delivered;
+		// opaque origins match only "*"
+		if target != "*" && (t.origin() != target || t.originKey() != t.origin()) {
+			return
+		}
+		d := &EventData{Origin: srcOrigin, Values: map[string]js.Value{
+			"data": t.deserialize(data), "source": t.windowValue(src), "ports": t.NewArray()}}
+		t.FireEventData(t, "message", "MessageEvent", false, false, d)
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Membrane (same-origin access across runtimes)
+
+// importValue converts v, a value of window from's runtime, into a value
+// of w's runtime.
+func (w *Window) importValue(from *Window, v js.Value) js.Value {
+	if from == w || !v.IsObject() {
+		if v.Symbol() != nil && from != w {
+			return js.Undefined
+		}
+		return v
+	}
+	o := v.Object()
+	switch h := o.Host().(type) {
+	case *dom.Node:
+		if h != nil {
+			return w.Wrap(h)
+		}
+	case *Window:
+		return w.windowValue(h)
+	case *windowProxyHost:
+		// a proxy of from's runtime naming another window
+		if h.target != nil {
+			return w.windowValue(h.target)
+		}
+		if h.el != nil {
+			return h.w.frameValueFor(w, h.el)
+		}
+		return js.Null
+	case *dom.Event:
+		return w.wrapEvent(h)
+	}
+	if from.fr != nil {
+		if pi, ok := from.fr.proxied[o]; ok && pi.owner == w {
+			return pi.orig.Value() // a proxy of one of w's own objects
+		}
+	}
+	f := w.frames()
+	if p := f.membrane[o]; p != nil {
+		return p.Value()
+	}
+	if len(f.membrane) > 100000 {
+		return js.Undefined
+	}
+	var p *js.Object
+	if o.IsFunction() {
+		name := ""
+		if nv, err := o.Get(from.rt, "name"); err == nil && nv.IsString() {
+			name = from.rt.ToGoString(nv)
+		}
+		p = w.rt.NewFunction(name, 0, func(rt *js.Runtime, this js.Value, args []js.Value) (js.Value, error) {
+			if from.closed {
+				return js.Undefined, w.toJSError(TypeErr("the window of this function is closed"))
+			}
+			fthis := from.importValue(w, this)
+			fargs := make([]js.Value, len(args))
+			for i, a := range args {
+				fargs[i] = from.importValue(w, a)
+			}
+			from.enter()
+			res, err := from.rt.Call(o.Value(), fthis, fargs...)
+			from.exit()
+			if err != nil {
+				return js.Undefined, w.foreignError(from, err)
+			}
+			return w.importValue(from, res), nil
+		})
+	} else {
+		p = w.rt.NewExoticObject(nil, &membraneHost{from: from, orig: o}, &membraneHooks{w: w, from: from, orig: o})
+	}
+	f.membrane[o] = p
+	f.proxied[p] = proxyInfo{owner: from, orig: o}
+	return p.Value()
+}
+
+// foreignError converts an exception thrown in window from into an error
+// of w's runtime.
+func (w *Window) foreignError(from *Window, err error) error {
+	if ex, ok := err.(*js.Exception); ok {
+		if v := w.importValue(from, ex.Value); !v.IsUndefined() {
+			return w.rt.Throw(v)
+		}
+	}
+	msg := err.Error()
+	if i := strings.IndexByte(msg, '\n'); i >= 0 {
+		msg = msg[:i]
+	}
+	return w.toJSError(TypeErr("%s", msg))
+}
+
+type membraneHost struct {
+	from *Window
+	orig *js.Object
+}
+
+type membraneHooks struct {
+	w, from *Window
+	orig    *js.Object
+}
+
+func (m *membraneHooks) GetOwn(rt *js.Runtime, key js.PropertyKey) (js.Value, bool, error) {
+	if key.IsSymbol() || m.from.closed {
+		return js.Undefined, false, nil
+	}
+	k := key.String()
+	has, err := m.orig.Has(m.from.rt, k)
+	if err != nil || !has {
+		return js.Undefined, false, nil
+	}
+	v, err := m.orig.Get(m.from.rt, k)
+	if err != nil {
+		return js.Undefined, false, m.w.foreignError(m.from, err)
+	}
+	return m.w.importValue(m.from, v), true, nil
+}
+
+func (m *membraneHooks) SetOwn(rt *js.Runtime, key js.PropertyKey, v js.Value) (bool, error) {
+	if key.IsSymbol() || m.from.closed {
+		return true, nil
+	}
+	if err := m.orig.Set(m.from.rt, key.String(), m.from.importValue(m.w, v)); err != nil {
+		return true, m.w.foreignError(m.from, err)
+	}
+	return true, nil
+}
+
+func (m *membraneHooks) Delete(rt *js.Runtime, key js.PropertyKey) (bool, error) {
+	if key.IsSymbol() || m.from.closed {
+		return true, nil
+	}
+	_, err := m.orig.Delete(m.from.rt, key.String())
+	return true, err
+}
+
+func (m *membraneHooks) OwnKeys(rt *js.Runtime) []js.PropertyKey {
+	if m.from.closed {
+		return nil
+	}
+	keys, err := m.orig.Keys(m.from.rt)
+	if err != nil {
+		return nil
+	}
+	out := make([]js.PropertyKey, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, js.StrKey(k))
+	}
+	return out
+}

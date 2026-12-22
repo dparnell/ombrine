@@ -65,7 +65,8 @@ type EventData struct {
 	// Values holds any/object-typed members by attribute name.
 	Values map[string]js.Value
 
-	wrapper *js.Object
+	wrapper  *js.Object
+	wrapperW *Window // window owning wrapper (nil: the dispatching window)
 }
 
 func (d *EventData) value(name string) js.Value {
@@ -162,7 +163,7 @@ func (w *Window) TargetValue(t dom.EventTarget) js.Value {
 		}
 		return w.Wrap(x)
 	case *Window:
-		return x.global.Value()
+		return w.windowValue(x)
 	case interface{ JSObject() *js.Object }:
 		if o := x.JSObject(); o != nil {
 			return o.Value()
@@ -181,9 +182,6 @@ func (w *Window) TargetValue(t dom.EventTarget) js.Value {
 func (w *Window) DispatchEvent(target *dom.Node, ev *dom.Event) (notCanceled bool) {
 	notCanceled = true
 	defer w.guard("DispatchEvent", w.depth)
-	if len(w.pendingAttrs) > 0 {
-		w.flushAttrs()
-	}
 	ev.IsTrusted = true
 	if ev.TimeStamp == 0 {
 		ev.TimeStamp = w.nowMS()
@@ -237,6 +235,12 @@ func (w *Window) invoke(l *dom.Listener, ev *dom.Event) {
 	if w.closed {
 		return
 	}
+	if owner, ok := l.Owner.(*Window); ok && owner != w {
+		// a listener added by another (same-origin) window runs in that
+		// window's runtime
+		owner.invoke(l, ev)
+		return
+	}
 	evObj := w.wrapEvent(ev)
 	this := w.TargetValue(ev.CurrentTarget)
 	switch cb := l.Callback.(type) {
@@ -264,13 +268,15 @@ func (w *Window) invoke(l *dom.Listener, ev *dom.Event) {
 // wrapEvent returns the JS object for ev, creating it if needed.
 func (w *Window) wrapEvent(ev *dom.Event) js.Value {
 	d := eventData(ev)
-	if d != nil && d.wrapper != nil {
+	if d != nil && d.wrapper != nil && (d.wrapperW == nil || d.wrapperW == w) {
 		return d.wrapper.Value()
 	}
-	if d == nil {
-		if o := w.eventWrappers[ev]; o != nil {
-			return o.Value()
-		}
+	if o := w.eventWrappers[ev]; o != nil {
+		return o.Value()
+	}
+	foreign := d != nil && d.wrapper != nil
+	if foreign && len(w.eventWrappers) > 10000 {
+		w.eventWrappers = map[*dom.Event]*js.Object{}
 	}
 	cl := w.classes[ev.Interface]
 	if cl == nil || !cl.JS.InstanceOf(cl.Proto()) && false {
@@ -284,8 +290,8 @@ func (w *Window) wrapEvent(ev *dom.Event) js.Value {
 		d = &EventData{}
 		ev.Detail = d
 	}
-	if d != nil {
-		d.wrapper = o
+	if d != nil && !foreign {
+		d.wrapper, d.wrapperW = o, w
 	} else {
 		w.eventWrappers[ev] = o
 	}
@@ -348,7 +354,7 @@ func (w *Window) activateSlot(s *handlerSlot) {
 	if s.listener != nil {
 		return
 	}
-	s.listener = &dom.Listener{Type: s.typ, Callback: s}
+	s.listener = &dom.Listener{Type: s.typ, Callback: s, Owner: w}
 	s.target.Listeners().Add(s.listener)
 }
 
@@ -700,6 +706,7 @@ func (w *Window) installCore() {
 			return js.Undefined
 		}
 		l.Callback = cb.Object()
+		l.Owner = w
 		if signal != nil && signal.Aborted {
 			return js.Undefined
 		}
@@ -816,7 +823,7 @@ func (w *Window) installEventClasses() {
 		e := dom.NewEvent(c.Str(0), false, false)
 		w.initEventDict(c, e, c.Arg(1).Object())
 		e.TimeStamp = w.nowMS()
-		e.Detail = &EventData{wrapper: c.This.Object()}
+		e.Detail = &EventData{wrapper: c.This.Object(), wrapperW: w}
 		c.This.Object().SetHost(e)
 		return js.Undefined
 	}, 1)
@@ -871,7 +878,7 @@ func (w *Window) installEventClasses() {
 			e := dom.NewEvent(c.Str(0), false, false)
 			e.Interface = ec.name
 			e.TimeStamp = w.nowMS()
-			d := &EventData{wrapper: c.This.Object()}
+			d := &EventData{wrapper: c.This.Object(), wrapperW: w}
 			e.Detail = d
 			dict := c.Arg(1).Object()
 			if !c.Arg(1).IsNullish() && dict == nil {
@@ -1125,6 +1132,10 @@ func (w *Window) memberValue(e *dom.Event, d *EventData, m evMember) js.Value {
 	switch m.kind {
 	case 'v', 'n':
 		v := d.value(m.name)
+		if d.wrapperW != nil && d.wrapperW != w {
+			// an event created by another (same-origin) window
+			v = w.importValue(d.wrapperW, v)
+		}
 		if v.IsUndefined() {
 			if m.kind == 'n' {
 				if m.name == "data" && d.HasData {
@@ -1154,6 +1165,9 @@ func (w *Window) memberValue(e *dom.Event, d *EventData, m evMember) js.Value {
 			return w.global.Value()
 		}
 		v := d.value("view")
+		if d.wrapperW != nil && d.wrapperW != w {
+			v = w.importValue(d.wrapperW, v)
+		}
 		if v.IsUndefined() {
 			return js.Null
 		}

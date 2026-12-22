@@ -112,6 +112,17 @@ type ContainerResult struct {
 	// content box (NaN if none). Used when the container participates in
 	// baseline alignment (inline-flex in a line, nested flex/grid).
 	Baseline, LastBaseline float64
+	// AbsArea (grid containers) resolves the grid area of an absolutely
+	// positioned child from its grid-placement properties (CSS Grid §9.1).
+	AbsArea func(cs *css.ComputedStyle) AbsArea
+}
+
+// AbsArea is the containing block of an absolutely positioned grid child
+// in the container's content-box coordinates. Edges whose Has flag is
+// false are "auto": the container's padding edge.
+type AbsArea struct {
+	X0, X1, Y0, Y1             float64
+	HasX0, HasX1, HasY0, HasY1 bool
 }
 
 // ---------------------------------------------------------------------------

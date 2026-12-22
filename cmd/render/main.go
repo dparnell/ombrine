@@ -168,6 +168,7 @@ func main() {
 	full := flag.Bool("full", false, "render the full document height")
 	scrollY := flag.Float64("scroll", 0, "viewport scroll offset (y)")
 	timing := flag.Bool("t", false, "print timing")
+	selID := flag.String("select", "", "highlight the contents of the element with this id as the selection")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "usage: render [-w N] [-h N] [-scale S] [-full] -o out.png file.html\n")
 		flag.PrintDefaults()
@@ -206,6 +207,11 @@ func main() {
 		ph = min(dh, 16000)
 	}
 	tree.SetScroll(nil, 0, *scrollY)
+	if *selID != "" {
+		if n := doc.GetElementByID(*selID); n != nil {
+			tree.Selection = &layout.Selection{StartNode: n, StartOffset: 0, EndNode: n, EndOffset: n.ChildCount()}
+		}
+	}
 	sx, sy := tree.ScrollPosition(nil)
 	iw, ih := int(vw*dpr+0.5), int(ph*dpr+0.5)
 	img := image.NewRGBA(image.Rect(0, 0, iw, ih))

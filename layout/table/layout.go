@@ -8,16 +8,21 @@ import (
 	"browser/layout/fc"
 )
 
-// rowHeightSpec returns a row's specified height (px only).
-func rowHeightSpec(cs *css.ComputedStyle) float64 {
+// rowHeightSpec returns a row's specified height. Percentages resolve
+// against pctBase (the table's definite content height, or < 0).
+func rowHeightSpec(cs *css.ComputedStyle, pctBase float64) float64 {
 	if cs == nil {
 		return 0
 	}
-	v, ok := fc.Length(cs.Height, fc.Indefinite)
+	v, ok := fc.Length(cs.Height, pctBase)
 	if !ok {
 		return 0
 	}
 	return nonNeg(v)
+}
+
+func isAutoHeight(cs *css.ComputedStyle) bool {
+	return cs == nil || cs.Height.IsAuto()
 }
 
 // grow adds extra to the given rows proportionally to their heights (or
@@ -72,8 +77,14 @@ func (g *grid) layout(W float64, colW []float64, cbH float64) Result {
 	rowH := make([]float64, nrows)
 	rowBase := make([]float64, nrows)
 	hasBase := make([]bool, nrows)
+	// percentage row/cell heights resolve against the table's definite
+	// height (minus borders, padding and spacing), as in browsers
+	pctBase := fc.Indefinite
+	if sh, ok := fc.Height(g.cs, cbH, g.bp.V()); ok {
+		pctBase = nonNeg(sh - g.spacingV())
+	}
 	for r := range g.rows {
-		rowH[r] = rowHeightSpec(g.rows[r].style)
+		rowH[r] = rowHeightSpec(g.rows[r].style, pctBase)
 	}
 	for i := range g.cells {
 		c := &g.cells[i]
@@ -89,7 +100,7 @@ func (g *grid) layout(W float64, colW []float64, cbH float64) Result {
 		if c.valign == vaBaseline {
 			h = math.Max(h, rowBase[c.row]-c.base+c.natH)
 		}
-		if sh, ok := fc.Height(c.cs, fc.Indefinite, c.bpV); ok {
+		if sh, ok := fc.Height(c.cs, pctBase, c.bpV); ok {
 			h = math.Max(h, nonNeg(sh))
 		}
 		return h
@@ -156,22 +167,40 @@ func (g *grid) layout(W float64, colW []float64, cbH float64) Result {
 	}
 	if target > H {
 		if g.nVisRows > 0 {
-			if g.rowColl == nil {
-				grow(rowH, target-H, true)
-			} else {
-				vis = vis[:0]
-				for r := range rowH {
-					if !g.rowCollapsed(r) {
-						vis = append(vis, rowH[r])
-					}
+			// extra height goes to rows with an auto height when there
+			// are any (browsers keep fixed and percentage rows), else to
+			// all rows
+			rowAuto := make([]bool, nrows)
+			for r := range rowAuto {
+				rowAuto[r] = isAutoHeight(g.rows[r].style)
+			}
+			for i := range g.cells {
+				if c := &g.cells[i]; c.rspan == 1 && !isAutoHeight(c.cs) {
+					rowAuto[c.row] = false
 				}
-				grow(vis, target-H, true)
-				k := 0
-				for r := range rowH {
-					if !g.rowCollapsed(r) {
-						rowH[r] = vis[k]
-						k++
-					}
+			}
+			autoRows := false
+			for r := range rowH {
+				if !g.rowCollapsed(r) && rowAuto[r] {
+					autoRows = true
+					break
+				}
+			}
+			take := func(r int) bool {
+				return !g.rowCollapsed(r) && (!autoRows || rowAuto[r])
+			}
+			vis = vis[:0]
+			for r := range rowH {
+				if take(r) {
+					vis = append(vis, rowH[r])
+				}
+			}
+			grow(vis, target-H, true)
+			k := 0
+			for r := range rowH {
+				if take(r) {
+					rowH[r] = vis[k]
+					k++
 				}
 			}
 		}

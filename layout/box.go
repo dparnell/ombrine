@@ -6,6 +6,7 @@ import (
 	"browser/css"
 	"browser/dom"
 	"browser/gfx/text"
+	"browser/internal/geom"
 	"browser/layout/fc"
 )
 
@@ -60,7 +61,8 @@ type Box struct {
 	padding    fc.Edges
 
 	// text boxes
-	text string
+	text   string
+	domOff int // byte offset of text in the DOM text node's data (::first-letter splits)
 
 	// IFC root data
 	lines    []*lineBox
@@ -75,6 +77,17 @@ type Box struct {
 	// replaced content
 	repl *replaced
 
+	// multi-column containers
+	mc *multicol
+
+	// vertical writing-mode roots: content laid out in a logical space
+	// mapped to the box by vmat (border-box relative)
+	vert uint8
+	vmat geom.Matrix
+
+	// grid containers: grid areas of abspos children
+	gridAbs func(cs *css.ComputedStyle) fc.AbsArea
+
 	// table data
 	colSpan, rowSpan int
 	tableRes         *tableResult
@@ -86,6 +99,7 @@ type Box struct {
 	relX, relY       float64 // relative positioning offset applied
 
 	// scrolling (scroll containers)
+	sbW, sbH         float64 // classic scrollbar gutters (included in padding.Right / padding.Bottom)
 	scrollX, scrollY float64
 	scrollW, scrollH float64 // scrollable overflow size (padding box based)
 	ovfl             geom4   // ink/scrollable overflow rect relative to border-box origin
@@ -143,6 +157,9 @@ func (b *Box) establishesBFC() bool {
 	if cs.Display.Inner == css.DisplayInnerFlowRoot {
 		return true
 	}
+	if isMulticol(b) || (cs.ColumnSpan == css.ColumnSpanAll && b.Parent.mc != nil) {
+		return true // multicol containers and spanners
+	}
 	if cs.OverflowX != css.OverflowVisible && cs.OverflowX != css.OverflowClip {
 		return true
 	}
@@ -182,6 +199,13 @@ func (b *Box) isPositioned() bool { return b.Style.Position != css.PositionStati
 
 // inFlow reports in-flow boxes (not floated, not absolutely positioned).
 func (b *Box) inFlow() bool { return b.float == css.FloatNone && !b.abspos }
+
+// contentBoxGutterW returns the vertical scrollbar gutter, which is taken
+// out of the content box of a sized box (as in browsers, whatever the
+// box-sizing): specified sizes exclude it.
+func (b *Box) contentBoxGutterW() float64 { return b.sbW }
+
+func (b *Box) contentBoxGutterH() float64 { return b.sbH }
 
 func (b *Box) contentX() float64 { return b.border.Left + b.padding.Left }
 func (b *Box) contentY() float64 { return b.border.Top + b.padding.Top }
@@ -240,6 +264,10 @@ type frag struct {
 	level uint8
 	// ellipsis / generated text
 	gen string
+	// text: byte range in the IFC paragraph (ifcData.para) and item index
+	start, end int
+	item       int
+	cbase      int // paragraph offset of glyph clusters (Cluster is relative to it)
 }
 
 type decoration struct {

@@ -91,11 +91,7 @@ func (w *Window) wrapFn(name string, fn Fn) js.NativeFunc {
 			}
 		}()
 		c := Call{W: w, RT: rt, This: this, Args: args, Name: name}
-		v := fn(&c)
-		if len(w.pendingAttrs) > 0 {
-			w.flushAttrs()
-		}
-		return v, nil
+		return fn(&c), nil
 	}
 }
 

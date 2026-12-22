@@ -8,6 +8,7 @@ import (
 	"runtime/debug"
 
 	"browser/css"
+	"browser/dom"
 	"browser/gfx"
 	"browser/gfx/filter"
 	"browser/internal/geom"
@@ -27,6 +28,9 @@ type painter struct {
 	curClip  *clipNode
 	effects  []effect
 	skipping int // depth of culled effect groups
+
+	sel      selRange // Tree.Selection resolved for this paint
+	selCache map[*dom.Node]selColors
 }
 
 type effect struct {
@@ -51,6 +55,9 @@ func (t *Tree) Paint(c *gfx.Canvas, dirty geom.Rect) {
 	}()
 	t.paintGen++
 	p := &painter{t: t, c: c, base: c.Transform(), gen: t.paintGen, dirty: dirty}
+	if s := t.Selection; s != nil {
+		p.sel = t.resolveRange(s.StartNode, s.StartOffset, s.EndNode, s.EndOffset)
+	}
 	if !finiteRect(dirty) || dirty.Empty() {
 		p.dirty = geom.Rect{Min: geom.Pt(-1e7, -1e7), Max: geom.Pt(1e7, 1e7)}
 	}
@@ -187,7 +194,9 @@ func (p *painter) applyClipChain(clip, floor *clipNode) {
 	for i := len(chain) - 1; i >= 0; i-- {
 		cn := chain[i]
 		p.c.SetTransform(p.world(cn.sp))
-		if cn.radii.IsZero() {
+		if cn.path != nil {
+			p.c.ClipPath(cn.path, cn.rule)
+		} else if cn.radii.IsZero() {
 			p.c.ClipRect(cn.rect)
 		} else {
 			path := gfx.NewPath()
@@ -226,7 +235,19 @@ func (p *painter) push(it *ditem) {
 		// filters may paint outside the clip of the content (blur,
 		// drop-shadow): the layer covers the current clip region.
 	}
-	p.c.PushLayerWith(gfx.LayerOptions{Opacity: it.opacity, Op: it.blend})
+	var mask *image.Alpha
+	if it.mask {
+		var hidden bool
+		mask, hidden = p.groupMask(it)
+		if hidden {
+			p.c.Restore()
+			e.clipped = false
+			p.skipping = 1
+			p.effects = append(p.effects, e)
+			return
+		}
+	}
+	p.c.PushLayerWith(gfx.LayerOptions{Opacity: it.opacity, Op: it.blend, Mask: mask})
 	e.pushed = true
 	p.effects = append(p.effects, e)
 }

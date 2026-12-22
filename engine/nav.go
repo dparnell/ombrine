@@ -27,6 +27,7 @@ type navRequest struct {
 	traversal   bool // history traversal to entry histIdx
 	histIdx     int
 	initiator   *url.URL
+	srcdoc      *string // iframe srcdoc navigation
 	userTyped   bool
 	reload      bool
 	viewSource  bool

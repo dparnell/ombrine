@@ -8,27 +8,28 @@
   `<div style="position:fixed;top:0;overflow:auto;height:100px"><div style="height:1000px"></div></div>`
   → ScrollInfo = (w, 100, w, 100). Effect: wheel/scrollbar scrolling of
   fixed scroll containers does nothing.
-- dom/events.go:380 activation behaviour runs only when `Event.Interface ==
-  "MouseEvent"`; per UI Events `click` is a `PointerEvent`. The engine
-  dispatches click with Interface "MouseEvent" to get activation.
-
-## Notes for webapi
-
-- Element scroll offsets set by script go straight to the layout tree
-  (`webapi/element.go` setElementScroll → `Tree.SetScroll`). The engine
-  harvests them from the old tree before every relayout, so they survive;
-  an optional host hook (`SetElementScroll(n, x, y)`) would be cleaner.
+- layout paints `<iframe>` as a white box and does not call
+  `resource.FrameProvider` yet (layout/TODO.md "Requests from
+  integration" 1). The engine paints frame documents as an overlay after
+  `Tree.Paint`, so they are drawn above content that should cover them.
 
 ## Engine gaps
 
-- No iframes (rendered as empty boxes), no bfcache, no downloads.
-- Text selection in page content (outside form fields) is not implemented;
-  form fields support caret, Shift-selection, double/triple click, and
-  clipboard.
+- Frames: no `<frameset>` layout, `sandbox` handles scripts, origin
+  (`allow-same-origin`) and nothing else (forms, popups, top navigation
+  are not restricted). Frame navigations add no session history entries.
+  `loading=lazy` is ignored. Cross-window `new otherWindow.Ctor()` does not
+  work (see webapi/TODO.md).
+- Animated images are fully decoded up front within a pixel budget
+  (40M px per image, 100M px per document); larger animations show their
+  first frame only. CSS background animations repaint the whole viewport.
+- Selection: no keyboard selection in page content (Shift+arrows), no
+  drag-and-drop of selected text, and triple-click selects the nearest
+  block-level ancestor by tag name, not by computed display.
+- No bfcache, no downloads.
 - contenteditable editing is not implemented.
 - Text fields do not scroll horizontally when the value is wider than the
   field (layout paints the value from the left edge, clipped).
 - `<select multiple>` list boxes cannot be changed with the mouse.
-- Animated images show their first frame only.
 - beforeunload cannot cancel a navigation (no prompt).
 - Favicons are not loaded.

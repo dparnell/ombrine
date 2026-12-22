@@ -13,8 +13,11 @@ func (w *Window) Wrap(n *dom.Node) js.Value {
 	if n == nil {
 		return js.Null
 	}
-	if wr, ok := n.Wrapper.(*nodeWrapper); ok && wr.w == w {
-		return wr.obj.Value()
+	prev, _ := n.Wrapper.(*nodeWrapper)
+	for wr, i := prev, 0; wr != nil && i < 8; wr, i = wr.next, i+1 {
+		if wr.w == w {
+			return wr.obj.Value()
+		}
 	}
 	cl := w.classForNode(n)
 	var o *js.Object
@@ -23,20 +26,40 @@ func (w *Window) Wrap(n *dom.Node) js.Value {
 	} else {
 		o = w.rt.NewHostObject(cl.JS, n)
 	}
-	n.Wrapper = &nodeWrapper{w: w, obj: o}
+	n.Wrapper = &nodeWrapper{w: w, obj: o, next: livePrev(prev)}
 	return o.Value()
 }
 
-// nodeWrapper is stored in dom.Node.Wrapper.
+// nodeWrapper is stored in dom.Node.Wrapper. A node accessed by several
+// windows (same-origin frames) has one wrapper per window in a list.
 type nodeWrapper struct {
-	w   *Window
-	obj *js.Object
+	w    *Window
+	obj  *js.Object
+	next *nodeWrapper
+}
+
+// livePrev drops wrappers of closed windows from a wrapper list.
+func livePrev(l *nodeWrapper) *nodeWrapper {
+	var out *nodeWrapper
+	for i := 0; l != nil && i < 8; l, i = l.next, i+1 {
+		if !l.w.closed {
+			out = &nodeWrapper{w: l.w, obj: l.obj, next: out}
+		}
+	}
+	return out
 }
 
 // setWrapper records o as n's wrapper (constructors such as new Text()).
 func (w *Window) setWrapper(n *dom.Node, o *js.Object) {
 	o.SetHost(n)
-	n.Wrapper = &nodeWrapper{w: w, obj: o}
+	prev, _ := n.Wrapper.(*nodeWrapper)
+	var rest *nodeWrapper
+	for wr, i := prev, 0; wr != nil && i < 8; wr, i = wr.next, i+1 {
+		if wr.w != w && !wr.w.closed {
+			rest = &nodeWrapper{w: wr.w, obj: wr.obj, next: rest}
+		}
+	}
+	n.Wrapper = &nodeWrapper{w: w, obj: o, next: rest}
 }
 
 // nodeOf returns the dom.Node behind a JS value (nil if none).
@@ -309,9 +332,6 @@ func isNamedCandidate(n *dom.Node) bool {
 // noteNamedMutation marks the named-property index dirty when a mutation
 // may affect it.
 func (w *Window) noteNamedMutation(rec dom.MutationRecord) {
-	if !w.baseDirty {
-		w.noteBaseMutation(rec)
-	}
 	if w.namedDirty {
 		return
 	}
@@ -449,11 +469,22 @@ func (h *windowPropertiesHooks) GetOwn(rt *js.Runtime, key js.PropertyKey) (js.V
 			return js.Undefined, false, nil
 		}
 	}
+	if idx, ok := key.Index(); ok {
+		if els := h.w.frameElements(); int(idx) < len(els) {
+			return h.w.frameWindowValue(els[idx]), true, nil
+		}
+		return js.Undefined, false, nil
+	}
 	ns := h.w.namedIndex().win[name]
 	switch len(ns) {
 	case 0:
 		return js.Undefined, false, nil
 	case 1:
+		if ns[0].IsHTMLElement("iframe") || ns[0].IsHTMLElement("frame") {
+			if v := h.w.frameWindowValue(ns[0]); !v.IsNull() {
+				return v, true, nil
+			}
+		}
 		return h.w.Wrap(ns[0]), true, nil
 	}
 	return h.w.staticNodeList(ns), true, nil
@@ -468,28 +499,3 @@ func (h *windowPropertiesHooks) Delete(rt *js.Runtime, key js.PropertyKey) (bool
 }
 
 func (h *windowPropertiesHooks) OwnKeys(rt *js.Runtime) []js.PropertyKey { return nil }
-
-// noteBaseMutation invalidates the cached base URL when <base> elements
-// may have changed.
-func (w *Window) noteBaseMutation(rec dom.MutationRecord) {
-	switch rec.Type {
-	case dom.MutationAttributes:
-		if rec.AttributeName == "href" && rec.Target.IsHTMLElement("base") {
-			w.baseDirty = true
-		}
-	case dom.MutationChildList:
-		for _, list := range [][]*dom.Node{rec.AddedNodes, rec.RemovedNodes} {
-			for _, r := range list {
-				if r.Type != dom.ElementNode && r.Type != dom.DocumentFragmentNode {
-					continue
-				}
-				r.Walk(func(n *dom.Node) bool {
-					if n.IsHTMLElement("base") {
-						w.baseDirty = true
-					}
-					return !w.baseDirty
-				})
-			}
-		}
-	}
-}

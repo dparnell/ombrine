@@ -343,7 +343,11 @@ func (e *Engine) ApplyKeyframe(base, parent *ComputedStyle, k *Keyframe) *Comput
 		if len(name) > 10 && name[:10] == "animation-" {
 			continue
 		}
-		wins[d.id] = d
+		id := d.id
+		if ld := logicalDefs[id]; ld != nil && int(base.WritingMode) < 5 && int(base.Direction) < 2 {
+			id = ld.phys[int(base.WritingMode)*2+int(base.Direction)]
+		}
+		wins[id] = d
 	}
 	if customs != nil {
 		cs.Custom = e.computeCustom(cs.Custom, parent, customs)

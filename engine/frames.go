@@ -1,0 +1,600 @@
+package engine
+
+import (
+	"context"
+	"math"
+	"net/url"
+	"sort"
+	"strings"
+
+	"browser/dom"
+	"browser/gfx"
+	"browser/internal/geom"
+	"browser/netload"
+	"browser/platform"
+)
+
+// Nested browsing contexts (<iframe>, <frame>).
+//
+// A frame is a child docState of the document that contains the frame
+// element. It has its own DOM, style resolver, layout tree, script window
+// (its own js.Runtime) and input state, but shares the Page: its tasks are
+// queued on the page's event loop (tagged with the child's generation),
+// its timers and rendering run in the page's loop iterations, and it uses
+// the page's loader, fonts and device pixel ratio. Frame navigations do
+// not create session history entries.
+
+const (
+	maxFrameDepth    = 6
+	maxFramesPerPage = 64
+)
+
+// sandboxFlags is the parsed sandbox attribute of a frame element.
+type sandboxFlags struct {
+	on                              bool
+	scripts, sameOrigin, forms, top bool
+}
+
+func parseSandbox(el *dom.Node) sandboxFlags {
+	v, ok := el.GetAttribute("sandbox")
+	if !ok {
+		return sandboxFlags{}
+	}
+	f := sandboxFlags{on: true}
+	for _, tok := range strings.Fields(strings.ToLower(v)) {
+		switch tok {
+		case "allow-scripts":
+			f.scripts = true
+		case "allow-same-origin":
+			f.sameOrigin = true
+		case "allow-forms":
+			f.forms = true
+		case "allow-top-navigation", "allow-top-navigation-by-user-activation":
+			f.top = true
+		}
+	}
+	return f
+}
+
+// frameNav is a pending navigation of a frame element.
+type frameNav struct {
+	cancel   context.CancelFunc
+	blocking bool // holds a load blocker of the parent document
+}
+
+func isFrameElement(n *dom.Node) bool {
+	return n != nil && (n.IsHTMLElement("iframe") || n.IsHTMLElement("frame"))
+}
+
+// top returns the top-level document of ds.
+func (ds *docState) top() *docState {
+	t := ds
+	for t.parent != nil {
+		t = t.parent
+	}
+	return t
+}
+
+func (ds *docState) depth() int {
+	d := 0
+	for x := ds.parent; x != nil; x = x.parent {
+		d++
+	}
+	return d
+}
+
+// allDocs returns the current top-level document followed by its frames
+// (depth first, in creation order).
+func (p *Page) allDocs() []*docState {
+	if p.cur == nil {
+		return nil
+	}
+	out := []*docState{p.cur}
+	for i := 0; i < len(out) && len(out) < 4*maxFramesPerPage; i++ {
+		out = append(out, out[i].childFrames()...)
+	}
+	return out
+}
+
+// childFrames returns the live child frames of ds ordered by creation.
+func (ds *docState) childFrames() []*docState {
+	if len(ds.frames) == 0 {
+		return nil
+	}
+	out := make([]*docState, 0, len(ds.frames))
+	for _, c := range ds.frames {
+		if c != nil && !c.unloaded {
+			out = append(out, c)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].gen < out[j].gen })
+	return out
+}
+
+func (p *Page) frameCount() int { return len(p.allDocs()) - 1 }
+
+// origin returns the serialized origin of the document.
+func (ds *docState) origin() string {
+	if ds.originStr != "" {
+		return ds.originStr
+	}
+	return netload.Origin(ds.url)
+}
+
+// originKey identifies the origin for same-origin checks (opaque origins
+// are unique per document).
+func (ds *docState) originKey() string {
+	if ds.opaque {
+		return "opaque:" + itoa(int(ds.gen))
+	}
+	return ds.origin()
+}
+
+// sameOrigin reports whether two documents may access each other.
+func sameOriginDocs(a, b *docState) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return a.originKey() == b.originKey()
+}
+
+// ---------------------------------------------------------------------------
+// Frame element lifecycle (called on the parent document)
+
+// frameInserted creates the nested browsing context of a connected frame
+// element and navigates it to its src/srcdoc.
+func (ds *docState) frameInserted(el *dom.Node) {
+	if ds.unloaded || !el.IsConnected() || ds.frames[el] != nil {
+		return
+	}
+	if ds.depth()+1 > maxFrameDepth || ds.p.frameCount() >= maxFramesPerPage {
+		return
+	}
+	// the initial about:blank document exists synchronously
+	blank, _ := url.Parse("about:blank")
+	child := ds.p.newChildDoc(blank, ds, el, parseSandbox(el))
+	ds.frames[el] = child
+	// start the src/srcdoc navigation first: the initial document's load
+	// event then does not fire at the frame element
+	ds.frameNavigateFromAttrs(el, true)
+	child.loadString("", blank)
+}
+
+// frameRemoved destroys the nested browsing context of a removed frame
+// element.
+func (ds *docState) frameRemoved(el *dom.Node) {
+	if nav := ds.frameNavs[el]; nav != nil {
+		ds.dropFrameNav(el, nav)
+	}
+	if child := ds.frames[el]; child != nil {
+		delete(ds.frames, el)
+		child.unload()
+		if child.blockingParent {
+			child.blockingParent = false
+			ds.removeBlocker()
+		}
+	}
+	if ds.p.focusDoc != nil && ds.p.focusDoc.unloaded {
+		ds.p.focusDoc = nil
+	}
+}
+
+func (ds *docState) dropFrameNav(el *dom.Node, nav *frameNav) {
+	nav.cancel()
+	delete(ds.frameNavs, el)
+	if nav.blocking {
+		ds.removeBlocker()
+	}
+}
+
+// frameNavigateFromAttrs navigates a frame element's browsing context to
+// its srcdoc or src (process the iframe attributes).
+func (ds *docState) frameNavigateFromAttrs(el *dom.Node, initial bool) {
+	if ds.frames[el] == nil {
+		return
+	}
+	if el.IsHTMLElement("iframe") {
+		if s, ok := el.GetAttribute("srcdoc"); ok {
+			ds.navigateFrame(el, navRequest{url: "about:srcdoc", srcdoc: &s})
+			return
+		}
+	}
+	src := strings.TrimSpace(el.GetAttr("src"))
+	if src == "" || strings.EqualFold(src, "about:blank") {
+		if initial {
+			// no navigation: the initial about:blank document loads
+			// (its load event fires on the frame element)
+			return
+		}
+		src = "about:blank"
+	}
+	u, err := netload.Resolve(ds.baseURL(), src)
+	if err != nil {
+		return
+	}
+	ds.navigateFrame(el, navRequest{url: u.String(), initiator: ds.url})
+}
+
+// navigate starts a navigation of ds's browsing context: the page's for a
+// top-level document, the frame's otherwise.
+func (ds *docState) navigate(req navRequest) {
+	if ds.parent == nil {
+		ds.p.navigate(req)
+		return
+	}
+	if !ds.current() {
+		return
+	}
+	if req.reload {
+		req.url = ds.url.String()
+		if ds.srcdocText != nil {
+			req.srcdoc = ds.srcdocText
+		}
+	}
+	ds.parent.navigateFrame(ds.frameEl, req)
+}
+
+// navigateFrame navigates the browsing context of frame element el.
+func (ds *docState) navigateFrame(el *dom.Node, req navRequest) {
+	child := ds.frames[el]
+	if child == nil || ds.unloaded {
+		return
+	}
+	var u *url.URL
+	var err error
+	if req.srcdoc != nil {
+		u, _ = url.Parse("about:srcdoc")
+	} else {
+		u, err = netload.Resolve(child.baseURL(), req.url)
+		if err != nil {
+			return
+		}
+	}
+	switch u.Scheme {
+	case "javascript":
+		if child.scripting {
+			src, _ := url.PathUnescape(strings.TrimPrefix(u.String(), "javascript:"))
+			child.runScript(nil, src, "javascript:", false)
+		}
+		return
+	case "http", "https", "file", "data", "about", "blob":
+	default:
+		return
+	}
+	// same-document fragment navigation
+	if req.srcdoc == nil && req.method == "" && !req.reload && u.Fragment != "" && sameDocURL(child.url, u) {
+		child.setURL(u)
+		child.scrollToFragment()
+		return
+	}
+	// a frame may not load a document of one of its ancestors (recursion)
+	if req.srcdoc == nil && u.Scheme != "about" {
+		for a := ds; a != nil; a = a.parent {
+			if sameDocURL(a.url, u) {
+				u, _ = url.Parse("about:blank")
+				break
+			}
+		}
+	}
+	if old := ds.frameNavs[el]; old != nil {
+		ds.dropFrameNav(el, old)
+	}
+	ctx, cancel := context.WithCancel(ds.ctx)
+	nav := &frameNav{cancel: cancel}
+	if !ds.loadFired {
+		ds.addBlocker()
+		nav.blocking = true
+	}
+	ds.frameNavs[el] = nav
+	sb := parseSandbox(el)
+	if u.Scheme == "about" {
+		resp := &netload.Response{URL: u, Status: 200, ContentType: "text/html"}
+		ds.post("navigation", func() { ds.commitFrame(el, nav, sb, req, resp, nil) })
+		return
+	}
+	nreq := netload.Request{URL: u, Method: req.method, Body: req.body, Dest: netload.DestIframe, Initiator: req.initiator}
+	if req.contentType != "" {
+		nreq.Header = map[string][]string{"Content-Type": {req.contentType}}
+	}
+	fut := ds.p.fetch.start(ctx, nreq, nil)
+	ds.onDone(fut, "networking", func() { ds.commitFrame(el, nav, sb, req, fut.resp, fut.err) })
+}
+
+// commitFrame replaces the frame's document with the navigation response.
+func (ds *docState) commitFrame(el *dom.Node, nav *frameNav, sb sandboxFlags, req navRequest, resp *netload.Response, err error) {
+	if ds.frameNavs[el] != nav || ds.unloaded {
+		return
+	}
+	delete(ds.frameNavs, el)
+	defer nav.cancel()
+	if err != nil && ds.ctx.Err() != nil {
+		if nav.blocking {
+			ds.removeBlocker()
+		}
+		return
+	}
+	old := ds.frames[el]
+	if old == nil || !el.IsConnected() {
+		if nav.blocking {
+			ds.removeBlocker()
+		}
+		return
+	}
+	u, _ := url.Parse("about:blank")
+	if req.srcdoc != nil {
+		u, _ = url.Parse("about:srcdoc")
+	} else if resp != nil && resp.URL != nil {
+		u = resp.URL
+	}
+	if err == nil && resp != nil && !frameAllowed(resp, ds, u) {
+		err = errFrameRefused
+	}
+	focused := ds.p.focusDoc == old
+	old.unload()
+	if old.blockingParent {
+		old.blockingParent = false
+		ds.removeBlocker()
+	}
+	child := ds.p.newChildDoc(u, ds, el, sb)
+	child.blockingParent = nav.blocking
+	ds.frames[el] = child
+	if focused {
+		ds.p.focusDoc = child
+	}
+	switch {
+	case req.srcdoc != nil:
+		child.srcdocText = req.srcdoc
+		child.loadString(*req.srcdoc, u)
+	case err != nil:
+		child.loadString(errorPageHTML(u.String(), err), u)
+	default:
+		child.loadResponse(resp)
+	}
+	ds.p.dirty = true
+}
+
+type frameError string
+
+func (e frameError) Error() string { return string(e) }
+
+const errFrameRefused = frameError("this page refused to be shown in a frame (X-Frame-Options / CSP frame-ancestors)")
+
+// frameAllowed applies X-Frame-Options and CSP frame-ancestors 'none' /
+// 'self' of a framed response.
+func frameAllowed(resp *netload.Response, parent *docState, u *url.URL) bool {
+	if resp.Header == nil {
+		return true
+	}
+	sameAsAll := func() bool {
+		o := netload.Origin(u)
+		for a := parent; a != nil; a = a.parent {
+			if a.origin() != o {
+				return false
+			}
+		}
+		return true
+	}
+	for _, csp := range resp.Header.Values("Content-Security-Policy") {
+		for _, dir := range strings.Split(csp, ";") {
+			f := strings.Fields(strings.ToLower(dir))
+			if len(f) == 0 || f[0] != "frame-ancestors" {
+				continue
+			}
+			srcs := f[1:]
+			if len(srcs) == 1 && srcs[0] == "'none'" {
+				return false
+			}
+			if len(srcs) == 1 && srcs[0] == "'self'" {
+				return sameAsAll()
+			}
+			return true // host sources: not enforced
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(resp.Header.Get("X-Frame-Options"))) {
+	case "deny":
+		return false
+	case "sameorigin":
+		return sameAsAll()
+	}
+	return true
+}
+
+// frameLoaded runs the iframe load event steps when a child document
+// fired its load event.
+func (ds *docState) frameLoaded(child *docState) {
+	el := child.frameEl
+	if ds.unloaded || ds.frames[el] != child {
+		return
+	}
+	if ds.frameNavs[el] == nil {
+		// not for an initial about:blank that a navigation replaces
+		ds.fireSimple(el, "load")
+		ds.checkpoint()
+	}
+	if child.blockingParent {
+		child.blockingParent = false
+		ds.removeBlocker()
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Geometry, rendering and input
+
+// frameContentRect returns the content box of frame element el in ds's
+// document coordinates.
+func (ds *docState) frameContentRect(el *dom.Node) (geom.Rect, bool) {
+	t := ds.layoutTree()
+	if t == nil {
+		return geom.Rect{}, false
+	}
+	bb, ok := t.BorderBox(el)
+	if !ok {
+		return geom.Rect{}, false
+	}
+	cs := ds.res.Style(el)
+	if cs == nil {
+		return geom.Rect{}, false
+	}
+	w := bb.W()
+	r := bb.Inset(
+		cs.BorderTopWidth+cs.PaddingTop.ResolvePx(w),
+		cs.BorderRightWidth+cs.PaddingRight.ResolvePx(w),
+		cs.BorderBottomWidth+cs.PaddingBottom.ResolvePx(w),
+		cs.BorderLeftWidth+cs.PaddingLeft.ResolvePx(w))
+	if r.W() <= 0 || r.H() <= 0 {
+		return geom.Rect{}, false
+	}
+	return r, true
+}
+
+// updateFrameSizes gives every child frame the size of its frame
+// element's content box (the child's viewport), recursively.
+func (ds *docState) updateFrameSizes() {
+	for _, child := range ds.childFrames() {
+		if r, ok := ds.frameContentRect(child.frameEl); ok {
+			child.setFrameSize(r.W(), r.H())
+		}
+		if child.parseDone || child.doc.Body() != nil {
+			child.layoutTree()
+			child.updateFrameSizes()
+		}
+	}
+}
+
+func (ds *docState) setFrameSize(w, h float64) {
+	w, h = math.Min(math.Max(w, 1), 16384), math.Min(math.Max(h, 1), 16384)
+	if math.Abs(w-ds.frameW) < 0.01 && math.Abs(h-ds.frameH) < 0.01 {
+		return
+	}
+	ds.frameW, ds.frameH = w, h
+	ds.viewportChanged()
+}
+
+// paintFrames paints child frames that layout did not paint itself
+// (layout without resource.FrameProvider support): each child document is
+// painted into its frame element's content box on top of ds's content.
+func (ds *docState) paintFrames(c *gfx.Canvas) {
+	for _, child := range ds.childFrames() {
+		if ds.framesPainted[child.frameEl] {
+			continue
+		}
+		if r, ok := ds.frameContentRect(child.frameEl); ok {
+			child.paintInFrame(c, r)
+		}
+	}
+}
+
+// paintInFrame paints the document into content (the frame element's
+// content box in the canvas' current user space).
+func (ds *docState) paintInFrame(c *gfx.Canvas, content geom.Rect) bool {
+	if ds.unloaded || ds.renderBlocked() {
+		return ds.doc != nil
+	}
+	ds.setFrameSize(content.W(), content.H())
+	t := ds.layoutTree()
+	if t == nil {
+		return true
+	}
+	ds.syncAnimBuffers()
+	ds.framesPainted = map[*dom.Node]bool{}
+	c.Save()
+	c.ClipRect(content)
+	m := c.Transform()
+	c.SetTransform(m.Mul(geom.Translate(content.Min.X-ds.scrollX, content.Min.Y-ds.scrollY)))
+	ds.syncSelection(t)
+	c.Save()
+	t.Paint(c, geom.RectXYWH(ds.scrollX, ds.scrollY, content.W(), content.H()))
+	c.Restore()
+	ds.paintFrames(c)
+	ds.paintEditing(c)
+	c.Restore()
+	ds.frameVer, ds.frameRes = ds.doc.Version, ds.resGen
+	return true
+}
+
+// frameAt returns the child frame whose content box contains the viewport
+// point (vx, vy) of ds, and that content box in ds's viewport coordinates.
+func (ds *docState) frameAt(vx, vy float64) (*docState, geom.Rect) {
+	if len(ds.frames) == 0 {
+		return nil, geom.Rect{}
+	}
+	t := ds.layoutTree()
+	if t == nil {
+		return nil, geom.Rect{}
+	}
+	n, _ := t.HitTest(vx+ds.scrollX, vy+ds.scrollY)
+	for n != nil && n.Type != dom.ElementNode {
+		n = n.Parent
+	}
+	if !isFrameElement(n) {
+		return nil, geom.Rect{}
+	}
+	child := ds.frames[n]
+	if child == nil || child.unloaded {
+		return nil, geom.Rect{}
+	}
+	r, ok := ds.frameContentRect(n)
+	if !ok {
+		return nil, geom.Rect{}
+	}
+	r = r.Translate(-ds.scrollX, -ds.scrollY)
+	if vx < r.Min.X || vy < r.Min.Y || vx >= r.Max.X || vy >= r.Max.Y {
+		return nil, geom.Rect{}
+	}
+	return child, r
+}
+
+// routeMouseToFrame forwards a mouse event over a frame (or captured by a
+// frame during a drag) to the child document. It returns true if the
+// event was consumed.
+func (ds *docState) routeMouseToFrame(e platform.MouseEvent) bool {
+	in := &ds.in
+	var child *docState
+	var r geom.Rect
+	if c := in.captureFrame; c != nil && !c.unloaded && ds.frames[c.frameEl] == c && (e.Kind == platform.MouseMove || e.Kind == platform.MouseUp) {
+		child = c
+		if cr, ok := ds.frameContentRect(c.frameEl); ok {
+			r = cr.Translate(-ds.scrollX, -ds.scrollY)
+		}
+	} else {
+		child, r = ds.frameAt(in.mx, in.my)
+	}
+	if old := in.hoverFrame; old != nil && old != child && !old.unloaded {
+		old.handleMouse(platform.MouseEvent{Kind: platform.MouseLeave, Mods: e.Mods})
+	}
+	in.hoverFrame = child
+	if child == nil {
+		in.captureFrame = nil
+		return false
+	}
+	dpr := ds.p.dpr
+	ce := e
+	ce.X = e.X - int(math.Round(r.Min.X*dpr))
+	ce.Y = e.Y - int(math.Round(r.Min.Y*dpr))
+	switch e.Kind {
+	case platform.MouseDown:
+		in.captureFrame = child
+		ds.p.focusDoc = child
+		if ds.doc.Focused() != child.frameEl {
+			ds.focus(nil, false)
+		}
+		ds.updateHover(child.frameEl, ds.mouseDetail(e.Button, geom.Point{}))
+	case platform.MouseUp:
+		in.captureFrame = nil
+	case platform.MouseMove:
+		ds.updateHover(child.frameEl, ds.mouseDetail(0, geom.Point{}))
+	}
+	child.in.mods = e.Mods
+	child.handleMouse(ce)
+	return true
+}
+
+// keyTarget returns the document that receives keyboard input: the
+// focused frame if it is still alive, else the top-level document.
+func (p *Page) keyTarget() *docState {
+	if f := p.focusDoc; f != nil && f.current() {
+		return f
+	}
+	p.focusDoc = nil
+	return p.cur
+}

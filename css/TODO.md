@@ -90,3 +90,15 @@
   `font-tech()` is always false.
 - The ancestor bloom filter is disabled in quirks mode.
 - System colors use fixed Chrome-like light/dark palettes.
+
+## Site-compat findings
+
+1. **`<table border="0">` gets borders.** `css/ua.css:196-200`
+   (`table[border] { border-style: outset }` and
+   `table[border] > ... > :is(td, th) { border-width: 1px; border-style: inset }`)
+   apply for any `border` attribute. The HTML standard marks these rules
+   "only if border is not equivalent to zero". Repro:
+   `<table border="0"><tr><td>x</td></tr></table>` draws a 1px inset border
+   around the cell. A fix is `table[border]:not([border="0"])` (or handling
+   it in the presentational hints instead). Seen on Hacker News: every
+   story cell is boxed.

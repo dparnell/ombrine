@@ -107,7 +107,7 @@ func supportsInParens(sp *mqParser, depth int) (*SupportsCondition, bool) {
 			a := trimWS(c.Children)
 			if len(a) == 1 && a[0].Type == IdentToken {
 				switch asciiLower(a[0].Value) {
-				case "truetype", "opentype", "woff", "collection":
+				case "truetype", "opentype", "woff", "woff2", "collection":
 					return &SupportsCondition{Kind: SupportsTrue}, true
 				}
 			}

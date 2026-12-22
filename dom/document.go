@@ -59,6 +59,12 @@ type Document struct {
 	// data or element state change. Read-only for other packages.
 	Version uint64
 
+	// FallbackBaseURL is the base URL of the document's creator, used
+	// instead of an about:blank or about:srcdoc document URL when there is
+	// no <base> element (iframe srcdoc documents use their container
+	// document's base URL).
+	FallbackBaseURL string
+
 	observers  []observerEntry
 	nextObsID  int
 	firingRecs int
@@ -72,15 +78,28 @@ type Document struct {
 	idCacheVersion uint64
 	idCacheValid   bool
 
-	baseURLCache        *url.URL
-	baseURLCacheVersion uint64
-	baseURLCacheValid   bool
+	// Base URL cache: valid while the document URL and baseGen are
+	// unchanged. baseGen is bumped when a <base> element is inserted or
+	// removed or its href changes; hasBase records whether this document
+	// ever owned a <base> element (until then no tree scan is needed).
+	baseURLCache    *url.URL
+	baseURLCacheGen uint64
+	baseURLCacheDoc string
+	baseURLCacheFB  string
+	baseURLCacheOK  bool
+	baseGen         uint64
+	hasBase         bool
 
 	ranges    []weak.Pointer[Range]
 	iterators []weak.Pointer[NodeIterator]
 
 	inert   *Document
 	isInert bool
+
+	selection *Selection
+	// OnSelectionChange, if set, is called after every change of the
+	// document's selection (engine repaint, webapi selectionchange).
+	OnSelectionChange func()
 }
 
 // NewDocument returns a new, empty HTML document (as created by
@@ -149,6 +168,9 @@ func (d *Document) NewElementPrefix(ns, prefix, local string) *Node {
 	n.Namespace = ns
 	n.Prefix = prefix
 	n.LocalName = local
+	if ns == NamespaceHTML && local == "base" {
+		d.hasBase = true
+	}
 	if ns == NamespaceHTML && local == "template" {
 		owner := d.templateContentsOwner()
 		frag := owner.newNode(DocumentFragmentNode)
@@ -518,30 +540,66 @@ func (d *Document) documentURL() *url.URL {
 }
 
 // BaseURL returns the document base URL: the frozen base URL of the first
-// <base href> element in tree order, else the document URL.
+// <base href> element in tree order, else the document URL. The result is
+// cached until a <base> element is inserted or removed, a <base> href
+// changes, or the document URL changes.
 func (d *Document) BaseURL() *url.URL {
-	if d.baseURLCacheValid && d.baseURLCacheVersion == d.Version {
+	if d.baseURLCacheOK && d.baseURLCacheGen == d.baseGen && d.baseURLCacheDoc == d.URL && d.baseURLCacheFB == d.FallbackBaseURL {
 		u := *d.baseURLCache
 		return &u
 	}
 	docURL := d.documentURL()
+	if d.FallbackBaseURL != "" && (d.URL == "about:srcdoc" || d.URL == "about:blank" || d.URL == "") {
+		if fb, err := url.Parse(d.FallbackBaseURL); err == nil {
+			docURL = fb
+		}
+	}
 	base := docURL
-	d.Descendants(func(x *Node) bool {
-		if x.IsHTMLElement("base") {
-			if href, ok := x.getAttrNoNS("href"); ok {
-				if r, err := docURL.Parse(TrimASCIIWhitespace(href)); err == nil {
-					base = r
+	if d.hasBase {
+		d.Descendants(func(x *Node) bool {
+			if x.IsHTMLElement("base") {
+				if href, ok := x.getAttrNoNS("href"); ok {
+					if r, err := docURL.Parse(TrimASCIIWhitespace(href)); err == nil {
+						base = r
+					}
+					return false
 				}
-				return false
 			}
+			return true
+		})
+	}
+	d.baseURLCache = base
+	d.baseURLCacheGen = d.baseGen
+	d.baseURLCacheDoc = d.URL
+	d.baseURLCacheFB = d.FallbackBaseURL
+	d.baseURLCacheOK = true
+	u := *base
+	return &u
+}
+
+// baseTreeChanged invalidates the base URL cache if n (being inserted or
+// removed) is or contains a <base> element.
+func (d *Document) baseTreeChanged(n *Node) {
+	if d == nil || !d.hasBase || n == nil {
+		return
+	}
+	if n.Type != ElementNode && n.Type != DocumentFragmentNode {
+		return
+	}
+	found := false
+	n.Walk(func(x *Node) bool {
+		if found {
+			return false
+		}
+		if x.IsHTMLElement("base") {
+			found = true
+			return false
 		}
 		return true
 	})
-	d.baseURLCache = base
-	d.baseURLCacheVersion = d.Version
-	d.baseURLCacheValid = true
-	u := *base
-	return &u
+	if found {
+		d.baseGen++
+	}
 }
 
 // BaseURI implements Node.baseURI.

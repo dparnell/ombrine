@@ -45,6 +45,7 @@ type inlineItem struct {
 
 type ifcData struct {
 	items   []inlineItem
+	base    []inlineItem // items without ::first-line styling (nil until first layout)
 	para    string
 	breaks  []text.Break
 	allowed []bool // per break: soft wrap allowed
@@ -434,21 +435,23 @@ type part struct {
 }
 
 type lineBreaker struct {
-	l        *lctx
-	root     *Box
-	d        *ifcData
-	f        *bfc
-	bx, by   float64
-	cx, cy   float64
-	cw       float64
-	cbH      float64
-	y        float64 // content-box coordinates
-	strut    *fontInfo
-	strutH   float64
-	first    bool
-	open     []int // item indices of inline boxes open at the current line start
-	deferred []int
-	lines    []*lineBox
+	l      *lctx
+	root   *Box
+	d      *ifcData
+	f      *bfc
+	bx, by float64
+	cx, cy float64
+	cw     float64
+	cbH    float64
+	y      float64 // content-box coordinates
+	strut  *fontInfo
+	strutH float64
+	// firstStyle is the root style derived for ::first-line (nil: none)
+	firstStyle *css.ComputedStyle
+	first      bool
+	open       []int // item indices of inline boxes open at the current line start
+	deferred   []int
+	lines      []*lineBox
 }
 
 // layoutInlineContent lays out the inline-level content of block container
@@ -458,9 +461,156 @@ func (l *lctx) layoutInlineContent(root *Box, f *bfc, bx, by, cbH float64) float
 		root.ifc = l.collectInline(root)
 	}
 	d := root.ifc
+	if d.base == nil {
+		d.base = d.items
+	} else {
+		d.items = d.base
+	}
+	nfl := len(f.floats)
+	lb := l.runLines(root, f, bx, by, cbH)
+	if fl, bs := l.firstLineStyle(root); fl != nil && len(lb.lines) > 0 {
+		cache := map[*css.ComputedStyle]*css.ComputedStyle{}
+		derive := func(s *css.ComputedStyle) *css.ComputedStyle {
+			if s == nil {
+				return nil
+			}
+			if ds, ok := cache[s]; ok {
+				return ds
+			}
+			ds := firstLineDerived(s, fl, bs)
+			cache[s] = ds
+			return ds
+		}
+		var flDecos []decoration
+		if fl.TextDecorationLine != 0 && fl.TextDecorationLine != bs.TextDecorationLine {
+			flDecos = []decoration{l.decoFor(fl)}
+		}
+		addDecos := func(ds []decoration) []decoration {
+			if flDecos == nil {
+				return ds
+			}
+			return append(ds[:len(ds):len(ds)], flDecos...)
+		}
+		if firstLineChangesMetrics(fl, bs) {
+			end := firstLineEnd(lb.lines[0])
+			shrunk := false
+			for iter := 0; iter < 8 && end > 0; iter++ {
+				if len(f.floats) > nfl {
+					f.floats = f.floats[:nfl]
+				}
+				d.items = d.withFirstLine(end, derive, addDecos)
+				lb = l.runLines(root, f, bx, by, cbH, derive(root.Style))
+				if len(lb.lines) == 0 {
+					break
+				}
+				ne := firstLineEnd(lb.lines[0])
+				if ne == end {
+					break
+				}
+				if ne < end {
+					// the styled text no longer fits: shrink
+					end, shrunk = ne, true
+					continue
+				}
+				if !shrunk && iter < 7 {
+					end = ne // the styled text is narrower: grow
+					continue
+				}
+				// unstyled text joined a line that only fits the styled
+				// text: end the first line at end
+				if len(f.floats) > nfl {
+					f.floats = f.floats[:nfl]
+				}
+				lb = l.runLinesBreakAt(root, f, bx, by, cbH, end, derive(root.Style))
+				break
+			}
+		} else {
+			for _, fr := range lb.lines[0].frags {
+				if fr.kind == fragText {
+					fr.style = derive(fr.style)
+					fr.decos = addDecos(fr.decos)
+				}
+			}
+		}
+	}
+	root.lines = lb.lines
+	l.processInlineCBs(root)
+	h := lb.y
+	if len(lb.lines) > 0 {
+		root.baseline = lb.lines[0].baseline
+	}
+	return math.Max(0, h)
+}
+
+// firstLineEnd returns the paragraph offset where line ln's text ends.
+func firstLineEnd(ln *lineBox) int {
+	end := 0
+	for _, fr := range ln.frags {
+		if fr.kind == fragText && fr.end > end && fr.gen == "" {
+			end = fr.end
+		}
+	}
+	return end
+}
+
+// withFirstLine returns the base items with text before paragraph offset
+// end restyled for ::first-line (items crossing end are split).
+func (d *ifcData) withFirstLine(end int, derive func(*css.ComputedStyle) *css.ComputedStyle, decos func([]decoration) []decoration) []inlineItem {
+	out := make([]inlineItem, 0, len(d.base)+1)
+	reset := func(it inlineItem) inlineItem {
+		it.shaped, it.glyphs, it.cum, it.font = false, nil, nil, nil
+		return it
+	}
+	for _, it := range d.base {
+		if it.kind != itText || it.start >= end {
+			out = append(out, it)
+			continue
+		}
+		a := reset(it)
+		a.style = derive(it.style)
+		a.decos = decos(it.decos)
+		if it.end <= end {
+			out = append(out, a)
+			continue
+		}
+		a.end = end
+		b := reset(it)
+		b.start = end
+		out = append(out, a, b)
+	}
+	return out
+}
+
+// runLinesBreakAt is runLines with a forced line break at paragraph
+// offset pos (when pos is a break opportunity).
+func (l *lctx) runLinesBreakAt(root *Box, f *bfc, bx, by, cbH float64, pos int, first *css.ComputedStyle) *lineBreaker {
+	d := root.ifc
+	for pos < len(d.para) && (d.para[pos] == ' ' || d.para[pos] == '\t') {
+		pos++ // break opportunities follow the spaces
+	}
+	k := sort.Search(len(d.breaks), func(i int) bool { return d.breaks[i].Pos >= pos })
+	if k >= len(d.breaks) || d.breaks[k].Pos != pos || d.breaks[k].Mandatory {
+		return l.runLines(root, f, bx, by, cbH, first)
+	}
+	saved, savedAllowed := d.breaks, d.allowed
+	d.breaks = append([]text.Break(nil), d.breaks...)
+	d.allowed = append([]bool(nil), d.allowed...)
+	d.breaks[k].Mandatory = true
+	d.allowed[k] = true
+	lb := l.runLines(root, f, bx, by, cbH, first)
+	d.breaks, d.allowed = saved, savedAllowed
+	return lb
+}
+
+// runLines shapes the items and breaks them into lines.
+func (l *lctx) runLines(root *Box, f *bfc, bx, by, cbH float64, first ...*css.ComputedStyle) *lineBreaker {
+	d := root.ifc
 	lb := &lineBreaker{l: l, root: root, d: d, f: f, bx: bx, by: by, cx: root.contentX(), cy: root.contentY(), cw: root.contentW(), cbH: cbH, first: true}
 	lb.strut = l.font(root.Style)
 	lb.strutH = l.lineHeight(root.Style, lb.strut)
+	if len(first) > 0 {
+		lb.firstStyle = first[0]
+	}
 	// prepare items
 	for i := range d.items {
 		it := &d.items[i]
@@ -494,13 +644,7 @@ func (l *lctx) layoutInlineContent(root *Box, f *bfc, bx, by, cbH float64) float
 		}
 	}
 	lb.run()
-	root.lines = lb.lines
-	l.processInlineCBs(root)
-	h := lb.y
-	if len(lb.lines) > 0 {
-		root.baseline = lb.lines[0].baseline
-	}
-	return math.Max(0, h)
+	return lb
 }
 
 // layoutAtomic lays out an atomic inline box.

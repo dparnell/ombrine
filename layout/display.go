@@ -70,6 +70,8 @@ type clipNode struct {
 	rect   geom.Rect
 	radii  gfx.CornerRadii
 	depth  int
+	path   *gfx.Path // clip-path shape (absolute layout coords); rect is its bounds
+	rule   gfx.FillRule
 }
 
 func newClip(parent *clipNode, sp *spatial, r geom.Rect, radii gfx.CornerRadii) *clipNode {
@@ -111,6 +113,7 @@ type ditem struct {
 	opacity float64
 	blend   gfx.CompositeOp
 	filters []css.FilterFunc
+	mask    bool // dPush: apply mask-image / clip-path: url() at the group
 	bgBox   *Box // dCanvas: box whose background is painted
 }
 
@@ -283,6 +286,12 @@ func (db *dlBuilder) assign() {
 			b.clip = newClip(b.clip, b.sp, clipRectProp(b), gfx.CornerRadii{})
 			b.cclip = b.clip
 		}
+		if b.Style.ClipPath.Kind != css.ShapeNone {
+			if cn := clipPathNode(b, b.clip, b.sp); cn != nil {
+				b.clip = cn
+				b.cclip = cn
+			}
+		}
 		if b.Parent != nil && b.clipsOverflow() && b.kind != kindTableWrapper {
 			r, radii := paddingBoxClip(b)
 			cs := b.Style
@@ -301,6 +310,11 @@ func (db *dlBuilder) assign() {
 		}
 		if b.Parent != nil && b.isScrollContainer() {
 			b.csp = &spatial{kind: spScroll, parent: b.sp, box: b, t: t}
+		}
+		if b.vert != vertNone {
+			// vertical writing mode: the logical content space rotates
+			m := geom.Translate(b.ax, b.ay).Mul(b.vmat).Mul(geom.Translate(-b.ax, -b.ay))
+			b.csp = &spatial{kind: spTransform, parent: b.csp, m: m, t: t}
 		}
 		for i := len(b.Kids) - 1; i >= 0; i-- {
 			stack = append(stack, b.Kids[i])
@@ -464,10 +478,12 @@ func (db *dlBuilder) pushEffects(b *Box) bool {
 		op = 0
 	}
 	blend := blendOp(cs.MixBlendMode)
-	if op >= 1 && blend == gfx.SourceOver && len(cs.Filter) == 0 && cs.Isolation != css.IsolationIsolate {
+	masked := b.kind != kindInline && b.kind != kindText && (cs.ClipPath.Kind == css.ShapeURL || cs.MaskLayers() != nil)
+	clipped := cs.ClipPath.Kind != css.ShapeNone && b.kind != kindInline && b.kind != kindText
+	if op >= 1 && blend == gfx.SourceOver && len(cs.Filter) == 0 && cs.Isolation != css.IsolationIsolate && !masked && !clipped {
 		return false
 	}
-	db.emit(ditem{kind: dPush, box: b, sp: b.sp, clip: b.clip, opacity: math.Min(op, 1), blend: blend, filters: cs.Filter, rect: borderRect(b)})
+	db.emit(ditem{kind: dPush, box: b, sp: b.sp, clip: b.clip, opacity: math.Min(op, 1), blend: blend, filters: cs.Filter, rect: borderRect(b), mask: masked})
 	return true
 }
 
@@ -530,6 +546,11 @@ func (db *dlBuilder) content(root *Box) {
 	// step 4: floats
 	db.walkFloats(root)
 	// step 5: inline content and replaced content
+	if root.kind == kindReplaced && root.inline {
+		// an atomic inline painted as its own layer (positioned or
+		// transformed img/iframe/canvas): its content is not in a line
+		db.replacedItem(root)
+	}
 	db.inlineContent(root)
 	db.walk(root, func(x *Box) bool {
 		if x.kind == kindInline || x.kind == kindText || x.inline {

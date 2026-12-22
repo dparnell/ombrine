@@ -585,8 +585,6 @@ func (w *Window) Click(n *dom.Node, trusted bool) {
 	ev.Interface = "PointerEvent"
 	ev.TimeStamp = w.nowMS()
 	ev.Detail = &EventData{PointerID: -1, Width: 1, Height: 1}
-	// activation behavior in dom runs only for Interface "MouseEvent"
-	ev.Interface = "MouseEvent"
 	ev.IsTrusted = trusted
 	if trusted {
 		w.DispatchEvent(n, ev)
@@ -721,6 +719,9 @@ func (w *Window) elementScroll(n *dom.Node) (float64, float64) {
 	if w.isViewportScroller(n) {
 		return w.host.Scroll()
 	}
+	if es, ok := w.host.(ElementScroller); ok {
+		return es.ElementScroll(n)
+	}
 	t := w.layoutTree()
 	if t == nil {
 		return 0, 0
@@ -731,6 +732,10 @@ func (w *Window) elementScroll(n *dom.Node) (float64, float64) {
 func (w *Window) setElementScroll(n *dom.Node, x, y float64) {
 	if w.isViewportScroller(n) {
 		w.host.ScrollTo(x, y)
+		return
+	}
+	if es, ok := w.host.(ElementScroller); ok {
+		es.SetElementScroll(n, x, y)
 		return
 	}
 	t := w.layoutTree()

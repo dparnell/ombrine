@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html><head><style>
+body { font: 14px sans-serif; margin: 10px; }
+h3 { margin: 12px 0 4px; font-size: 14px; }
+.row { display: flex; gap: 12px; align-items: flex-start; }
+.sc { width: 160px; height: 90px; border: 2px solid #446; background: #eef; }
+.sc p { margin: 0; background: #fda; }
+.grid { position: relative; display: grid; grid-template-columns: 80px 120px 60px; grid-template-rows: 40px 50px; gap: 6px; padding: 6px; background: #ddd; width: 280px; }
+.grid > div { background: #9bd; }
+.grid .abs { position: absolute; inset: 0; background: rgba(220,40,40,.55); }
+table { border: 2px solid #333; height: 160px; width: 200px; border-collapse: collapse; }
+td { border: 1px solid #888; }
+</style></head><body>
+<h3>Classic scrollbars: scroll / auto (overflowing) / auto (fits) / thin / none / both axes</h3>
+<div class=row>
+ <div class=sc style="overflow:scroll"><p>overflow: scroll reserves 15px for both bars.</p></div>
+ <div class=sc style="overflow:auto"><p style="height:200px">overflow: auto with overflowing content gets a gutter.</p></div>
+ <div class=sc style="overflow:auto"><p>auto, fits: no gutter</p></div>
+ <div class=sc style="overflow-y:scroll;scrollbar-width:thin"><p style="height:200px">thin</p></div>
+ <div class=sc style="overflow:scroll;scrollbar-width:none"><p>none: no bars</p></div>
+ <div class=sc style="overflow:auto"><p style="width:300px;height:200px">both axes overflow</p></div>
+</div>
+<h3>Abspos grid children use their grid area (red)</h3>
+<div class=row>
+ <div class=grid><div></div><div></div><div></div><div></div><div></div><div></div>
+  <div class=abs style="grid-column:2/4;grid-row:2/3"></div></div>
+ <div class=grid><div></div><div></div><div></div><div></div><div></div><div></div>
+  <div class=abs style="grid-column:2;"></div></div>
+ <div class=grid><div></div><div></div><div></div><div></div><div></div><div></div>
+  <div class=abs style="grid-row:1/2;left:auto;width:30px"></div></div>
+</div>
+<h3>Percentage heights on table rows and cells (table height 160px)</h3>
+<div class=row>
+ <table><tr style="height:25%;background:#fdb"><td>25% row</td></tr><tr><td>auto row</td></tr></table>
+ <table><tr><td style="height:75%;background:#bdf">75% cell</td></tr><tr><td>auto</td></tr></table>
+ <table><tr style="height:50%;background:#dfb"><td>50%</td></tr><tr style="height:50%;background:#fbd"><td>50%</td></tr></table>
+</div>
+</body></html>

@@ -158,6 +158,14 @@ func (ds *docState) handleWheel(e platform.WheelEvent) {
 		in.popup = nil
 		ds.p.dirty = true
 	}
+	if child, r := ds.frameAt(in.mx, in.my); child != nil {
+		ce := e
+		ce.X = e.X - int(math.Round(r.Min.X*dpr))
+		ce.Y = e.Y - int(math.Round(r.Min.Y*dpr))
+		child.in.mods = e.Mods
+		child.handleWheel(ce)
+		return
+	}
 	target, local := ds.hit(in.mx, in.my)
 	dx, dy := e.DX, e.DY
 	switch e.DeltaMode {

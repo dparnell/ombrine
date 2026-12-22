@@ -11,6 +11,7 @@ import (
 	"browser/css"
 	"browser/dom"
 	htmlp "browser/html"
+	"browser/internal/geom"
 	"browser/layout"
 	"browser/netload"
 	"browser/style"
@@ -18,12 +19,14 @@ import (
 
 // docState is everything the engine keeps for one loaded document.
 type docState struct {
-	p     *Page
-	gen   uint64
-	ctx   context.Context
-	stopC context.CancelFunc // cancels ctx
-	url   *url.URL
-	start time.Time
+	consoleCount   int // console messages delivered (top-level document: page-wide)
+	consoleDropped bool
+	p              *Page
+	gen            uint64
+	ctx            context.Context
+	stopC          context.CancelFunc // cancels ctx
+	url            *url.URL
+	start          time.Time
 
 	doc       *dom.Document
 	res       *style.Resolver
@@ -65,6 +68,13 @@ type docState struct {
 	resBytes   int64
 	resGen     uint64
 
+	// animated images
+	anims       []*imgEntry
+	animPixels  atomic.Int64 // decoded frame pixels (budget, worker goroutines)
+	animRect    geom.Rect    // pending repaint region (document coordinates)
+	animFull    bool         // pending full repaint
+	animPending bool
+
 	// layout cache
 	tree       *layout.Tree
 	treeVer    uint64
@@ -85,14 +95,45 @@ type docState struct {
 
 	refreshScheduled bool
 	titleVer         uint64
+
+	// nested browsing contexts
+	parent         *docState               // containing document (frames only)
+	frameEl        *dom.Node               // frame element in parent (frames only)
+	frames         map[*dom.Node]*docState // child frames by frame element
+	frameNavs      map[*dom.Node]*frameNav // pending frame navigations
+	framesPainted  map[*dom.Node]bool      // frames painted by layout this paint
+	frameW, frameH float64                 // viewport of a frame (CSS px)
+	blockingParent bool                    // holds a load blocker of parent
+	srcdocText     *string                 // srcdoc source (reload)
+	sandbox        sandboxFlags            // frame sandbox flags at creation
+	originStr      string                  // origin override (srcdoc, about:blank, sandbox)
+	opaque         bool                    // opaque origin (sandboxed)
 }
 
-func (p *Page) newDoc(u *url.URL) *docState {
+func (p *Page) newDoc(u *url.URL) *docState { return p.newDocIn(u, nil, nil, sandboxFlags{}) }
+
+// newChildDoc creates the document of a frame element el of parent.
+func (p *Page) newChildDoc(u *url.URL, parent *docState, el *dom.Node, sb sandboxFlags) *docState {
+	return p.newDocIn(u, parent, el, sb)
+}
+
+func (p *Page) newDocIn(u *url.URL, parent *docState, el *dom.Node, sb sandboxFlags) *docState {
 	p.gen++
-	ctx, cancel := context.WithCancel(context.Background())
+	base := context.Background()
+	if parent != nil {
+		base = parent.ctx
+	}
+	ctx, cancel := context.WithCancel(base)
+	scripting := p.cfg.ScriptingEnabled && windowFactory != nil
+	if sb.on && !sb.scripts {
+		scripting = false // sandboxed frame without allow-scripts
+	}
 	ds := &docState{
 		p: p, gen: p.gen, ctx: ctx, stopC: cancel, url: u, start: time.Now(),
-		scripting:  p.cfg.ScriptingEnabled && windowFactory != nil,
+		parent: parent, frameEl: el, sandbox: sb, frameW: 300, frameH: 150,
+		frames:     map[*dom.Node]*docState{},
+		frameNavs:  map[*dom.Node]*frameNav{},
+		scripting:  scripting,
 		preloads:   map[string]*future{},
 		sheets:     map[*dom.Node]*sheetLoad{},
 		imports:    map[*css.ImportRule]*sheetLoad{},
@@ -107,9 +148,27 @@ func (p *Page) newDoc(u *url.URL) *docState {
 	doc.ScriptingEnabled = ds.scripting
 	doc.ReadyState = "loading"
 	ds.doc = doc
+	if parent != nil {
+		// about:blank and about:srcdoc inherit the creator's origin and
+		// base URL; sandboxed frames without allow-same-origin get an
+		// opaque origin
+		if u.Scheme == "about" {
+			ds.originStr = parent.origin()
+			ds.opaque = parent.opaque
+			doc.FallbackBaseURL = parent.baseURL().String()
+		}
+		if sb.on && !sb.sameOrigin {
+			ds.originStr, ds.opaque = "null", true
+		}
+	}
+	if p.docs == nil {
+		p.docs = map[uint64]*docState{}
+	}
+	p.docs[ds.gen] = ds
 	ds.res = style.NewResolver(doc)
 	ds.res.SetMedia(ds.mediaEnv())
 	doc.ActivationHook = ds.activation
+	doc.OnSelectionChange = func() { p.dirty = true }
 	ds.removeObs = doc.AddObserver(ds.onMutation)
 	ds.h = &host{ds: ds}
 	ds.win = nullWindow{doc: doc}
@@ -155,7 +214,17 @@ func (ds *docState) onDone(f *future, source string, fn func()) {
 	}()
 }
 
-func (ds *docState) current() bool { return ds.p.cur == ds && !ds.unloaded }
+// current reports whether ds is the active document of its browsing
+// context (and, for frames, its ancestors are current too).
+func (ds *docState) current() bool {
+	if ds.unloaded {
+		return false
+	}
+	if ds.parent == nil {
+		return ds.p.cur == ds
+	}
+	return ds.parent.frames[ds.frameEl] == ds && ds.parent.current()
+}
 
 func (ds *docState) baseURL() *url.URL {
 	if ds.doc != nil {
@@ -169,7 +238,9 @@ func (ds *docState) baseURL() *url.URL {
 func (ds *docState) setURL(u *url.URL) {
 	ds.url = u
 	ds.doc.URL = u.String()
-	ds.p.setURL(u.String())
+	if ds.parent == nil {
+		ds.p.setURL(u.String())
+	}
 }
 
 func (ds *docState) checkpoint() {
@@ -196,6 +267,9 @@ func (ds *docState) unload() {
 	if ds.unloaded {
 		return
 	}
+	for _, c := range ds.childFrames() {
+		c.unload()
+	}
 	ds.p.safely("unload", func() {
 		ds.win.FireLifecycle("pagehide")
 		ds.win.FireLifecycle("unload")
@@ -209,6 +283,19 @@ func (ds *docState) destroy() {
 		return
 	}
 	ds.unloaded = true
+	for _, c := range ds.frames {
+		if c != nil {
+			c.destroy()
+		}
+	}
+	for el, nav := range ds.frameNavs {
+		nav.cancel()
+		delete(ds.frameNavs, el)
+	}
+	delete(ds.p.docs, ds.gen)
+	if ds.p.focusDoc == ds {
+		ds.p.focusDoc = nil
+	}
 	ds.stopC()
 	if ds.parser != nil {
 		ds.parser.Stop()
@@ -321,10 +408,7 @@ func (ds *docState) parseStep() {
 	if end >= len(ds.parseSrc) {
 		end = len(ds.parseSrc)
 	} else {
-		// do not split a UTF-8 sequence
-		for end > ds.parsePos && end < len(ds.parseSrc) && ds.parseSrc[end]&0xC0 == 0x80 {
-			end--
-		}
+		end = chunkEnd(ds.parseSrc, ds.parsePos, end)
 	}
 	chunk := ds.parseSrc[ds.parsePos:end]
 	ds.parsePos = end
@@ -339,6 +423,27 @@ func (ds *docState) parseStep() {
 	ds.p.safely("parser close", func() { ds.parser.Close() })
 	ds.parseSrc = ""
 	ds.finishParsing()
+}
+
+// chunkEnd picks where a parse chunk ending near end should stop: right
+// after a '>' (so tags and attribute values are not split: the html
+// tokenizer loses content when a chunk ends inside a quoted attribute
+// value, see html/TODO.md), else at a UTF-8 sequence boundary.
+func chunkEnd(src string, start, end int) int {
+	lo := end - parseChunk/2
+	if lo < start {
+		lo = start
+	}
+	if i := strings.LastIndexByte(src[lo:end], '>'); i >= 0 && lo+i+1 > start {
+		return lo + i + 1
+	}
+	for end > start && end < len(src) && src[end]&0xC0 == 0x80 {
+		end--
+	}
+	if end == start {
+		end = min(start+parseChunk, len(src))
+	}
+	return end
 }
 
 // abortParsing implements Stop during parsing.
@@ -421,8 +526,11 @@ func (ds *docState) checkLoad() {
 	} else if ds.url.Fragment != "" {
 		ds.scrollToFragment()
 	}
-	if ds.current() {
+	if ds.parent == nil && ds.current() {
 		ds.p.setLoading(false)
+	}
+	if ds.parent != nil {
+		ds.parent.frameLoaded(ds)
 	}
 	ds.p.invalidate()
 }
@@ -576,6 +684,8 @@ func (ds *docState) nodeInserted(root *dom.Node) {
 				}
 			case "template":
 				return false
+			case "iframe", "frame":
+				ds.frameInserted(n)
 			}
 		} else if n.Namespace == dom.NamespaceSVG {
 			switch n.LocalName {
@@ -619,6 +729,8 @@ func (ds *docState) nodeRemoved(root *dom.Node) {
 			ds.styleChanged()
 		case n.IsHTMLElement("img"):
 			delete(ds.imgNodes, n)
+		case isFrameElement(n):
+			ds.frameRemoved(n)
 		}
 		delete(ds.elemScroll, n)
 		return true
@@ -648,6 +760,12 @@ func (ds *docState) attrChanged(n *dom.Node, name string) {
 		ds.prepareScript(n, false)
 	case n.IsHTMLElement("style") && (name == "media" || name == "type"):
 		ds.styleChanged()
+	case isFrameElement(n) && (name == "src" || name == "srcdoc"):
+		if ds.frames[n] == nil {
+			ds.frameInserted(n)
+		} else {
+			ds.frameNavigateFromAttrs(n, false)
+		}
 	}
 }
 
@@ -657,6 +775,9 @@ func (ds *docState) attrChanged(n *dom.Node, name string) {
 // viewport returns the CSS viewport.
 func (ds *docState) viewport() layout.Viewport {
 	p := ds.p
+	if ds.parent != nil {
+		return layout.Viewport{W: ds.frameW, H: ds.frameH, DPR: p.dpr}
+	}
 	return layout.Viewport{W: float64(p.devW) / p.dpr, H: float64(p.devH) / p.dpr, DPR: p.dpr}
 }
 

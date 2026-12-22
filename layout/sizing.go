@@ -31,6 +31,95 @@ func (l *lctx) resolveEdges(b *Box, cbW float64) {
 	if b.kind == kindInline {
 		// vertical margins of inline boxes have no effect on layout
 	}
+	l.applyGutters(b)
+}
+
+// ScrollbarSize is the thickness of classic (space-reserving) scrollbars,
+// as in desktop Chrome on Linux. scrollbar-width: thin uses
+// ThinScrollbarSize and none reserves nothing. Set it to 0 for overlay
+// scrollbars that take no layout space.
+var (
+	ScrollbarSize     = 15.0
+	ThinScrollbarSize = 11.0
+)
+
+func scrollbarSize(cs *css.ComputedStyle) float64 {
+	switch cs.ScrollbarWidth {
+	case css.ScrollbarWidthNone:
+		return 0
+	case css.ScrollbarWidthThin:
+		if ScrollbarSize <= 0 {
+			return 0
+		}
+		return ThinScrollbarSize
+	}
+	return math.Max(0, ScrollbarSize)
+}
+
+// applyGutters reserves scrollbar space inside the padding box of scroll
+// containers (overflow: scroll always, overflow: auto when the previous
+// layout pass found overflow). The gutter is carried as extra right /
+// bottom padding (b.sbW / b.sbH record it).
+func (l *lctx) applyGutters(b *Box) {
+	b.sbW, b.sbH = 0, 0
+	if b.Parent == nil || !b.isScrollContainer() || b.kind == kindTableWrapper || b.kind == kindInline || b.kind == kindText {
+		return
+	}
+	cs := b.Style
+	sb := scrollbarSize(cs)
+	if sb <= 0 {
+		return
+	}
+	var g uint8
+	if b.Node != nil && b.pseudo == css.PseudoNone && l.t.gutters != nil {
+		g = l.t.gutters[b.Node]
+	}
+	if cs.OverflowY == css.OverflowScroll || (cs.OverflowY == css.OverflowAuto && g&1 != 0) {
+		b.sbW = sb
+		b.padding.Right += sb
+	}
+	if cs.OverflowX == css.OverflowScroll || (cs.OverflowX == css.OverflowAuto && g&2 != 0) {
+		b.sbH = sb
+		b.padding.Bottom += sb
+	}
+}
+
+// viewportScrollbarSize is the vertical scrollbar thickness of the
+// viewport (scrollbar-width of the root element).
+func (t *Tree) viewportScrollbarSize() float64 {
+	if t.Root == nil {
+		return math.Max(0, ScrollbarSize)
+	}
+	return scrollbarSize(t.Root.Style)
+}
+
+// collectGutters records overflow: auto containers that overflow without
+// a reserved scrollbar gutter. It reports whether a relayout is needed.
+func (t *Tree) collectGutters() bool {
+	changed := false
+	walkBoxes(t.Root, func(b *Box) bool {
+		if b.Parent == nil || b.Node == nil || b.pseudo != css.PseudoNone || !b.isScrollContainer() || b.kind == kindTableWrapper {
+			return true
+		}
+		cs := b.Style
+		if scrollbarSize(cs) <= 0 {
+			return true
+		}
+		cw, ch := b.clientSize()
+		var need uint8
+		if cs.OverflowY == css.OverflowAuto && b.sbW == 0 && b.scrollH > ch+0.5 && ch > 0 {
+			need |= 1
+		}
+		if cs.OverflowX == css.OverflowAuto && b.sbH == 0 && b.scrollW > cw+0.5 && cw > 0 {
+			need |= 2
+		}
+		if need != 0 && t.gutters[b.Node]&need != need {
+			t.gutters[b.Node] |= need
+			changed = true
+		}
+		return true
+	})
+	return changed
 }
 
 func autoMargins(cs *css.ComputedStyle) (top, right, bottom, left bool) {
@@ -40,7 +129,7 @@ func autoMargins(cs *css.ComputedStyle) (top, right, bottom, left bool) {
 // specW returns the specified border-box width of b (ok=false when auto).
 func (l *lctx) specW(b *Box, cbW float64) (float64, bool) {
 	cs := b.Style
-	bp := b.border.H() + b.padding.H()
+	bp := b.border.H() + b.padding.H() - b.contentBoxGutterW()
 	switch cs.Width.Unit {
 	case css.UnitMinContent, css.UnitMaxContent, css.UnitFitContent:
 		mn, mx := l.contentWidths(b, cbW)
@@ -63,7 +152,7 @@ func (l *lctx) specW(b *Box, cbW float64) (float64, bool) {
 
 // minMaxW returns border-box min/max widths.
 func (l *lctx) minMaxW(b *Box, cbW float64) (float64, float64) {
-	bp := b.border.H() + b.padding.H()
+	bp := b.border.H() + b.padding.H() - b.contentBoxGutterW()
 	lo, hi := fc.MinMaxWidth(b.Style, cbW, bp)
 	cs := b.Style
 	if cs.MinWidth.Unit == css.UnitMinContent || cs.MinWidth.Unit == css.UnitMaxContent || cs.MaxWidth.Unit == css.UnitMinContent || cs.MaxWidth.Unit == css.UnitMaxContent || cs.MaxWidth.Unit == css.UnitFitContent || cs.MinWidth.Unit == css.UnitFitContent {
@@ -97,11 +186,11 @@ func (l *lctx) specH(b *Box, cbH float64) (float64, bool) {
 	if cbH < 0 && cs.Height.HasPercent() {
 		return 0, false
 	}
-	return fc.Height(cs, cbH, b.border.V()+b.padding.V())
+	return fc.Height(cs, cbH, b.border.V()+b.padding.V()-b.contentBoxGutterH())
 }
 
 func (l *lctx) minMaxH(b *Box, cbH float64) (float64, float64) {
-	bp := b.border.V() + b.padding.V()
+	bp := b.border.V() + b.padding.V() - b.contentBoxGutterH()
 	lo, hi := fc.MinMaxHeight(b.Style, cbH, bp)
 	if cbH < 0 && b.Style.MinHeight.HasPercent() {
 		lo = bp

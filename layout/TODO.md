@@ -118,3 +118,54 @@
    only has Opacity/Op/Mask. CSS `filter` needs a per-layer hook. Layout
    applies the gfx/filter functions to `Canvas.Target()` in place just
    before `PopLayer`, which relies on Target() returning the layer image.
+
+## Requests from integration
+
+1. **Paint nested frames through `resource.FrameProvider`.**
+   `resource.FrameProvider` (resource/resource.go) is implemented by the
+   engine's provider. In `layout/paintrepl.go`, the `case replIframe` branch
+   (it currently fills the content box white) should become:
+   ```go
+   case replIframe:
+       if fp, ok := t.res.(resource.FrameProvider); ok && fp.PaintFrame(p.c, b.node, content) {
+           break
+       }
+       p.c.FillRect(content, solid(white))
+   ```
+   Call it at the replaced element's normal place in the paint order, with
+   the current transform, clip and opacity layers applied. That way content
+   positioned over an iframe covers it, and transforms/opacity/border-radius
+   clipping apply to the frame. `content` is the frame's content box in user
+   space. PaintFrame clips to it itself and paints the child document's
+   canvas background.
+   Until this is done, the engine paints frames that layout did not paint
+   (it records PaintFrame calls) as an overlay after `Tree.Paint`, on top of
+   everything. That breaks stacking and clipping (for example, a sticky
+   header scrolled over an iframe is covered by the iframe).
+   `<frame>`/`<frameset>` need the same branch. Frameset layout itself is
+   not implemented.
+
+## Site-compat findings
+
+1. **`vertical-align: middle` (and `bottom`) in table cells is applied
+   twice.** Cell content ends up at the bottom of the cell (middle) or below
+   it. Repro:
+   ```html
+   <table style="border:1px solid"><tr>
+   <td style="vertical-align:middle;background:#eef"><div><img src="x.png" width=50 height=20></div></td>
+   <td style="vertical-align:middle">middle text</td>
+   <td>1<br>2<br>3<br>4<br>5<br>6</td></tr></table>
+   ```
+   Expected: the image and "middle text" are centered vertically. Actual:
+   they sit at the bottom edge (offset = 2 × (cell height − content
+   height) / 2). Seen on Wikipedia (the ambox "?" icon is drawn 180px
+   below its message box, over the article text) and Hacker News (the
+   default `vertical-align: middle` of `<td>` together with
+   `.title { overflow: hidden }` clips the story titles).
+2. **Ligatures (`liga`) are not applied, so icon fonts show their ligature
+   names.** This is gfx/text shaping (GSUB lookup type 4), reported here
+   because layout drives shaping. Repro: load Material Icons
+   (`https://fonts.googleapis.com/css?family=Material+Icons`, a woff2) and
+   render `<span class="material-icons">home</span>`. Measured width is
+   96px at 24px (4 glyphs) instead of 24px (1 ligature glyph). Seen on
+   go.dev: the nav shows "Why Goarrow_drop_down", "Docsarrow_drop_down".

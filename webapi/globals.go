@@ -40,7 +40,7 @@ func (w *Window) installWindow() {
 		}
 		return w.Wrap(&w.doc.Node)
 	}), nil, true, false)
-	g.DefineAccessor("top", w.Func("get top", 0, self), nil, true, false)
+	g.DefineAccessor("top", w.Func("get top", 0, func(c *Call) js.Value { return w.windowValue(w.topWindow()) }), nil, true, false)
 
 	w.installLocation()
 	g.DefineAccessor("location", w.Func("get location", 0, func(c *Call) js.Value { return w.locationObj.Value() }),
@@ -55,10 +55,15 @@ func (w *Window) installWindow() {
 		})
 	}
 	replaceable("frames", self)
-	replaceable("parent", self)
+	replaceable("parent", func(c *Call) js.Value {
+		if p := w.parentWindow(); p != nil {
+			return w.windowValue(p)
+		}
+		return w.global.Value()
+	})
 	replaceable("opener", func(c *Call) js.Value { return js.Null })
-	replaceable("length", func(c *Call) js.Value { return Int(0) })
-	replaceable("frameElement", func(c *Call) js.Value { return js.Null })
+	replaceable("length", func(c *Call) js.Value { return Int(len(w.frameElements())) })
+	replaceable("frameElement", func(c *Call) js.Value { return w.frameElementValue() })
 	win.Getter("closed", func(c *Call) js.Value { return Bool(w.closed) })
 	win.Prop("name", func(c *Call) js.Value { return Str(w.name) }, func(c *Call, v js.Value) { w.name = w.toStr(v) })
 	win.Prop("status", func(c *Call) js.Value { return Str(w.status) }, func(c *Call, v js.Value) { w.status = w.toStr(v) })
@@ -139,29 +144,7 @@ func (w *Window) installWindow() {
 	win.Method("releaseEvents", 0, func(c *Call) js.Value { return js.Undefined })
 	win.Method("postMessage", 1, func(c *Call) js.Value {
 		c.Need(1)
-		target := "/"
-		if o := c.Obj(1); o != nil {
-			target = w.toStr(c.Get(o, "targetOrigin"))
-		} else if c.Has(1) {
-			target = c.Str(1)
-		}
-		if target != "*" && target != "/" {
-			u, err := netload.ParseURL(target)
-			if err != nil {
-				c.DOMError("SyntaxError", "Invalid target origin '"+target+"' in a call to 'postMessage'.")
-			}
-			if netload.Origin(u) != w.origin() {
-				return js.Undefined
-			}
-		}
-		data, err := w.serialize(c.Arg(0))
-		c.Check(err)
-		origin := w.origin()
-		w.Post("postMessage", func() {
-			d := &EventData{Origin: origin, Values: map[string]js.Value{
-				"data": w.deserialize(data), "source": w.global.Value(), "ports": w.NewArray()}}
-			w.FireEventData(w, "message", "MessageEvent", false, false, d)
-		})
+		w.postMessageTo(c, w)
 		return js.Undefined
 	})
 	win.Method("atob", 1, func(c *Call) js.Value {

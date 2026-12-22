@@ -554,3 +554,41 @@ func TestBloomFilterCorrectness(t *testing.T) {
 		t.Errorf("em1: %v", cs.Color)
 	}
 }
+
+func TestLogicalPropertiesFollowDirection(t *testing.T) {
+	css := `p { margin-inline-start: 10px; padding-inline-end: 4px; border-inline-start: 2px solid red; inset-inline-start: 3px; border-start-end-radius: 5px }
+	.rtl { direction: rtl }
+	.v { writing-mode: vertical-rl }
+	.order { margin-left: 1px; margin-inline-start: 7px }
+	.order2 { margin-inline-start: 7px; margin-left: 1px }`
+	ltr := styleOf(t, css, E("p", "id=x"), "x")
+	if ltr.MarginLeft.Value != 10 || ltr.MarginRight.Value != 0 || ltr.PaddingRight.Value != 4 || ltr.BorderLeftWidth != 2 || ltr.Left.Value != 3 || ltr.BorderTopRightRadius.H.Value != 5 {
+		t.Errorf("ltr: margin %v/%v padding-right %v border-left %v left %v", ltr.MarginLeft, ltr.MarginRight, ltr.PaddingRight, ltr.BorderLeftWidth, ltr.Left)
+	}
+	rtl := styleOf(t, css, E("p", "id=x class=rtl"), "x")
+	if rtl.MarginRight.Value != 10 || rtl.MarginLeft.Value != 0 || rtl.PaddingLeft.Value != 4 || rtl.BorderRightWidth != 2 || rtl.Right.Value != 3 || rtl.BorderTopLeftRadius.H.Value != 5 {
+		t.Errorf("rtl: margin %v/%v padding-left %v border-right %v right %v", rtl.MarginLeft, rtl.MarginRight, rtl.PaddingLeft, rtl.BorderRightWidth, rtl.Right)
+	}
+	v := styleOf(t, css, E("p", "id=x class=v"), "x")
+	if v.MarginTop.Value != 10 || v.PaddingBottom.Value != 4 {
+		t.Errorf("vertical-rl: margin-top %v padding-bottom %v", v.MarginTop, v.PaddingBottom)
+	}
+	o := styleOf(t, css, E("p", "id=x class=order"), "x")
+	if o.MarginLeft.Value != 7 {
+		t.Errorf("later logical declaration should win: %v", o.MarginLeft)
+	}
+	o2 := styleOf(t, css, E("p", "id=x class=order2"), "x")
+	if o2.MarginLeft.Value != 1 {
+		t.Errorf("later physical declaration should win: %v", o2.MarginLeft)
+	}
+	if got := LogicalToPhysical("inline-size", WritingModeVerticalLr, DirectionLtr); got != "height" {
+		t.Errorf("inline-size in vertical-lr = %q", got)
+	}
+}
+
+func TestFontSrcWoff2Format(t *testing.T) {
+	srcs := parseFontSrc(ParseComponentValues(`url(a.woff2) format(woff2), url(b.woff2) format("woff2"), url(c.woff) format("woff")`), "http://x/")
+	if len(srcs) != 3 || srcs[0].Format != "woff2" || srcs[1].Format != "woff2" {
+		t.Fatalf("sources: %+v", srcs)
+	}
+}

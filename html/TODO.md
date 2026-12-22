@@ -67,3 +67,19 @@ All of these are configurable through `ParseOptions.Limits` and
   (with `HTML5LIB_FAILURES=<file>`, failures are written for inspection).
   scripted_*.dat tests run with a tiny fake script runner in script_test.go.
 - Fuzz: `go test ./html/ -run XXX -fuzz FuzzParse` / `-fuzz FuzzParseFragment`.
+
+## Site-compat findings
+
+- **Content lost when a `Write` chunk ends inside a quoted attribute value.**
+  Repro (see `engine/parsechunk_test.go` TestParseSplitAttribute):
+  ```go
+  p := html.NewParser(html.ParseOptions{Document: doc})
+  p.Write(`<!DOCTYPE html><body><p><a href="abc`)
+  p.Write(`" title="x">t</a></p><p id=after>after</p>`)
+  p.Close()
+  // doc.GetElementByID("after") == nil: the <a> and everything after it are gone
+  ```
+  Seen on en.wikipedia.org/wiki/Alan_Turing: the 64 KiB parse chunk boundary
+  falls inside an `href`, and the article body disappears. The engine now
+  ends its chunks after a `>` (`engine/doc.go` chunkEnd). document.write
+  chunks and other callers are still affected.

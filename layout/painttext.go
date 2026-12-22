@@ -4,6 +4,7 @@ import (
 	"math"
 
 	"browser/css"
+	"browser/dom"
 	"browser/gfx"
 	"browser/gfx/text"
 	"browser/internal/geom"
@@ -36,10 +37,67 @@ func (p *painter) paintText(it *ditem) {
 		}
 		p.shadowRun(fr, origin, s)
 	}
+	// selection highlight (below the text)
+	var selRect geom.Rect
+	var selColor *css.Color
+	if p.sel.ok {
+		if a, b, ok := p.t.fragSelection(fr, p.sel); ok {
+			x0, x1 := fragXAt(fr, a), fragXAt(fr, b)
+			if x1 < x0 {
+				x0, x1 = x1, x0
+			}
+			selRect = geom.Rect{Min: geom.Pt(ox+x0, it.oy+fr.y), Max: geom.Pt(ox+x1, it.oy+fr.y+fr.h)}
+			bg, fg := p.selectionColors(it.box, cs)
+			if !bg.IsTransparent() {
+				p.c.FillRect(selRect, solid(bg))
+			}
+			selColor = fg
+		}
+	}
 	// underline and overline are painted below the text, line-through above
 	p.paintDecorationsKind(it, 0, 0, nil, css.TextDecorationUnderline|css.TextDecorationOverline)
 	p.drawRun(fr, origin, col)
+	if selColor != nil && !selRect.Empty() {
+		p.c.Save()
+		p.c.ClipRect(selRect)
+		p.drawRun(fr, origin, *selColor)
+		p.c.Restore()
+	}
 	p.paintDecorationsKind(it, 0, 0, nil, css.TextDecorationLineThrough)
+}
+
+// selectionColors returns the ::selection background and the selected
+// text color (nil: unchanged) for text of box b with style cs.
+func (p *painter) selectionColors(b *Box, cs *css.ComputedStyle) (css.Color, *css.Color) {
+	el := nodeOf(b)
+	if el == nil || p.t.r == nil {
+		return defaultSelectionBG, nil
+	}
+	if e, ok := p.selCache[el]; ok {
+		return e.bg, e.fg
+	}
+	e := selColors{bg: defaultSelectionBG}
+	if ps := p.t.r.PseudoStyle(el, css.PseudoSelection); ps != nil && pseudoMatches(p.t.r, el, css.PseudoSelection) {
+		if !ps.BackgroundColor.IsTransparent() {
+			e.bg = ps.BackgroundColor
+		} else {
+			e.bg = css.Color{}
+		}
+		if es := p.t.r.Style(el); es == nil || ps.Color != es.Color {
+			c := ps.Color
+			e.fg = &c
+		}
+	}
+	if p.selCache == nil {
+		p.selCache = map[*dom.Node]selColors{}
+	}
+	p.selCache[el] = e
+	return e.bg, e.fg
+}
+
+type selColors struct {
+	bg css.Color
+	fg *css.Color
 }
 
 func (p *painter) drawRun(fr *frag, origin geom.Point, col css.Color) {

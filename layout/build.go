@@ -161,6 +161,9 @@ func (bd *builder) elementBox(n *dom.Node, cs *css.ComputedStyle, parent *Box) *
 			bd.addChildren(b, n)
 		}
 		bd.addPseudo(b, n, css.PseudoAfter)
+		if kind == kindBlock || kind == kindCell {
+			bd.firstLetter(b, n)
+		}
 	}
 	bd.counters.leave(n)
 	bd.fixup(b)

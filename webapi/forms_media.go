@@ -37,10 +37,12 @@ func (w *Window) installFormsMedia() {
 		})
 	}
 	null := func(c *Call) js.Value { return js.Null }
-	if f := w.classes["HTMLIFrameElement"]; f != nil {
-		f.Getter("contentDocument", null)
-		f.Getter("contentWindow", null)
-		f.Method("getSVGDocument", 0, null)
+	for _, name := range []string{"HTMLIFrameElement", "HTMLFrameElement"} {
+		if f := w.classes[name]; f != nil {
+			f.Getter("contentDocument", func(c *Call) js.Value { return w.frameDocumentValue(c.Node()) })
+			f.Getter("contentWindow", func(c *Call) js.Value { return w.frameWindowValue(c.Node()) })
+			f.Method("getSVGDocument", 0, null)
+		}
 	}
 	if e := w.classes["HTMLEmbedElement"]; e != nil {
 		e.Method("getSVGDocument", 0, null)
@@ -94,8 +96,8 @@ func (w *Window) formsImgStateOf(n *dom.Node, create bool) *formsImgState {
 
 // formsImageRequested is called when an img element's src/srcset changes.
 func (w *Window) formsImageRequested(n *dom.Node) {
-	// The record precedes the attribute change: whether there still is a
-	// source is evaluated when complete/decode are queried.
+	// Whether there still is a source is evaluated when complete/decode
+	// are queried.
 	st := w.formsImgStateOf(n, true)
 	st.pending = true
 	st.broken = false
@@ -123,12 +125,26 @@ func (w *Window) formsImgSettle(st *formsImgState, ok bool) {
 	}
 }
 
+// imageState asks the host for the request state of an img element.
+func (w *Window) imageState(n *dom.Node) ImageState {
+	if is, ok := w.host.(ImageStater); ok {
+		return is.ImageState(n)
+	}
+	return ImageUnknown
+}
+
 func (w *Window) formsImgComplete(n *dom.Node) bool {
 	if !formsImgHasSource(n) {
 		return true
 	}
 	if w.host.ImageFor(n) != nil {
 		return true
+	}
+	switch w.imageState(n) {
+	case ImageBroken, ImageAvailable:
+		return true
+	case ImageLoading:
+		return false
 	}
 	if st := w.formsImgStateOf(n, false); st != nil && st.listening {
 		return !st.pending
@@ -249,10 +265,15 @@ func (w *Window) installFormsImage() {
 		switch {
 		case w.host.ImageFor(n) != nil:
 			resolve(js.Undefined)
-		case !formsImgHasSource(n):
+		case !formsImgHasSource(n) || w.imageState(n) == ImageBroken:
 			fail()
 		default:
 			st := w.formsImgStateOf(n, false)
+			if (st == nil || !st.pending) && w.imageState(n) == ImageLoading {
+				// a request the bindings did not see start (parser-created img)
+				w.formsImageRequested(n)
+				st = w.formsImgStateOf(n, false)
+			}
 			if st != nil && st.listening && st.pending {
 				st.waiters = append(st.waiters, func(ok bool) {
 					if ok || w.host.ImageFor(n) != nil {
@@ -591,12 +612,12 @@ func formsOpenState(b bool) string {
 // about to change. It queues a toggle event (coalescing pending ones:
 // oldState is kept, newState is read when the task runs) and schedules
 // name-group exclusivity.
-func (w *Window) formsDetailsOpenChanging(el *dom.Node) {
+func (w *Window) formsDetailsOpenChanging(el *dom.Node, wasOpen bool) {
 	w.rt.EnqueueJob(func() { w.formsDetailsExclusive(el) })
 	if w.fm.toggles[el] != nil {
 		return
 	}
-	t := &formsToggle{oldState: formsOpenState(el.HasAttribute("open"))}
+	t := &formsToggle{oldState: formsOpenState(wasOpen)}
 	w.fm.toggles[el] = t
 	w.Post("details-toggle", func() {
 		delete(w.fm.toggles, el)

@@ -122,3 +122,31 @@ type DevicePixelRatioer interface {
 type FocusHandler interface {
 	FocusChanged(el *dom.Node)
 }
+
+// ElementScroller is implemented by hosts that own element scroll
+// offsets (they must survive relayout). When present, element.scrollTop/
+// scrollLeft/scrollTo use it instead of writing to the layout tree; the
+// host clamps, records the offset and queues the scroll event (through
+// Window.FireScroll).
+type ElementScroller interface {
+	ElementScroll(n *dom.Node) (x, y float64)
+	SetElementScroll(n *dom.Node, x, y float64)
+}
+
+// ImageState is the state of an <img> element's current request.
+type ImageState int
+
+// Image request states reported by ImageStater.
+const (
+	ImageUnknown   ImageState = iota // the host does not track the element
+	ImageLoading                     // a fetch or decode is in progress
+	ImageAvailable                   // decoded; Host.ImageFor returns it
+	ImageBroken                      // the request failed (network or decode error)
+)
+
+// ImageStater reports the request state of <img> elements, so that
+// img.complete, decode() and canvas drawImage (InvalidStateError for
+// broken images) are exact.
+type ImageStater interface {
+	ImageState(n *dom.Node) ImageState
+}

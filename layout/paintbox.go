@@ -4,8 +4,10 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"strings"
 
 	"browser/css"
+	"browser/dom"
 	"browser/gfx"
 	"browser/internal/geom"
 	"browser/layout/fc"
@@ -86,6 +88,43 @@ func (p *painter) paintBoxDecorations(b *Box, r geom.Rect, noBackground bool) {
 	if !collapsed {
 		p.paintBorder(cs, g)
 	}
+	if b.mc != nil && len(b.mc.rules) > 0 {
+		p.paintColumnRules(b, r)
+	}
+}
+
+// paintColumnRules paints the column rules of a multicol container (just
+// above its background and border, below its content).
+func (p *painter) paintColumnRules(b *Box, r geom.Rect) {
+	mc := b.mc
+	paint := solid(mc.ruleColor)
+	for _, rr := range mc.rules {
+		rr = rr.Translate(r.Min.X, r.Min.Y)
+		w := rr.W()
+		switch mc.ruleStyle {
+		case css.BorderStyleDotted, css.BorderStyleDashed:
+			seg, gap := w, w
+			if mc.ruleStyle == css.BorderStyleDashed {
+				seg, gap = 3*w, 2*w
+			}
+			for y, n := rr.Min.Y, 0; y < rr.Max.Y && n < 10000; y, n = y+seg+gap, n+1 {
+				part := geom.Rect{Min: geom.Pt(rr.Min.X, y), Max: geom.Pt(rr.Max.X, math.Min(rr.Max.Y, y+seg))}
+				if mc.ruleStyle == css.BorderStyleDotted {
+					path := gfx.NewPath()
+					path.Circle(part.Min.X+w/2, part.Min.Y+w/2, w/2)
+					p.c.Fill(path, gfx.NonZero, paint)
+				} else {
+					p.c.FillRect(part, paint)
+				}
+			}
+		case css.BorderStyleDouble:
+			t := w / 3
+			p.c.FillRect(geom.Rect{Min: rr.Min, Max: geom.Pt(rr.Min.X+t, rr.Max.Y)}, paint)
+			p.c.FillRect(geom.Rect{Min: geom.Pt(rr.Max.X-t, rr.Min.Y), Max: rr.Max}, paint)
+		default:
+			p.c.FillRect(rr, paint)
+		}
+	}
 }
 
 func cellEmpty(b *Box) bool {
@@ -155,7 +194,8 @@ func (p *painter) paintBackground(b *Box, cs *css.ComputedStyle, paintG, posG bo
 		posR, _ := posG.area(l.Origin)
 		if l.Attachment == css.BackgroundAttachmentFixed {
 			vx, vy := p.t.scrollX, p.t.scrollY
-			posR = geom.RectXYWH(vx, vy, p.t.vp.W, p.t.vp.H)
+			cvw, cvh := p.t.clientVP()
+			posR = geom.RectXYWH(vx, vy, cvw, cvh)
 		}
 		p.paintBgLayer(b, l, clipR, clipRadii, posR)
 	}
@@ -184,12 +224,7 @@ func (p *painter) resolveImage(b *Box, im css.Image) (image.Image, css.Image, fl
 		if n == nil && b.Parent != nil {
 			n = b.Parent.Node
 		}
-		url := v.URL
-		if p.t.doc != nil {
-			if u, ok := p.t.doc.ResolveURL(url); ok && u != "" {
-				url = u
-			}
-		}
+		url := p.t.resolveURL(v.URL)
 		img, ok := p.t.res.Image(n, url)
 		if ok && img != nil {
 			sz := img.Bounds().Size()
@@ -224,7 +259,7 @@ func (p *painter) resolveImage(b *Box, im css.Image) (image.Image, css.Image, fl
 // svgImage is an SVG document used as a CSS image.
 type svgImage struct {
 	css.URLImage
-	doc interface{}
+	doc *dom.Document
 }
 
 // paintBgLayer paints one background image layer.
@@ -233,14 +268,17 @@ func (p *painter) paintBgLayer(b *Box, l css.BackgroundLayer, clipR geom.Rect, c
 	if !ok || clipR.Empty() {
 		return
 	}
-	if sv, isSVG := grad.(*svgImage); isSVG {
-		_ = sv
-		grad = nil
-	}
+	var svgDoc *dom.Document
 	hasNat := img != nil
 	ratio := 0.0
 	if hasNat && natH > 0 {
 		ratio = natW / natH
+	}
+	if sv, isSVG := grad.(*svgImage); isSVG {
+		grad = nil
+		svgDoc = sv.doc
+		natW, natH, ratio = svgNaturalSize(svgDoc)
+		hasNat = natW > 0 && natH > 0
 	}
 	pw, ph := posR.W(), posR.H()
 	// background-size
@@ -284,6 +322,12 @@ func (p *painter) paintBgLayer(b *Box, l css.BackgroundLayer, clipR geom.Rect, c
 		default:
 			if hasNat {
 				tw, th = natW, natH
+			} else if ratio > 0 {
+				// no natural size but a ratio: contain
+				tw, th = pw, pw/ratio
+				if th > ph {
+					tw, th = ph*ratio, ph
+				}
 			} else {
 				tw, th = pw, ph
 			}
@@ -370,6 +414,13 @@ func (p *painter) paintBgLayer(b *Box, l css.BackgroundLayer, clipR geom.Rect, c
 			return
 		}
 		natW, natH = float64(img.Bounds().Dx()), float64(img.Bounds().Dy())
+	}
+	if svgDoc != nil {
+		s := p.deviceScale()
+		img = nil
+		if r := p.t.svgRaster(svgDoc, int(math.Ceil(tw*s-0.01)), int(math.Ceil(th*s-0.01))); r != nil {
+			img = r
+		}
 	}
 	if img == nil {
 		return
@@ -742,4 +793,65 @@ func (p *painter) paintThemedControl(b *Box, r geom.Rect) bool {
 	}
 	p.ring(r, radii, insetRect(r, fc.Edges{Top: 1, Right: 1, Bottom: 1, Left: 1}), gfx.UniformRadii(1), solid(ctlBorder))
 	return true
+}
+
+// resolveURL resolves a CSS url() against the document base URL.
+func (t *Tree) resolveURL(url string) string {
+	if t.doc != nil && !strings.HasPrefix(url, "data:") {
+		if u, ok := t.doc.ResolveURL(url); ok && u != "" {
+			return u
+		}
+	}
+	return url
+}
+
+// prefetchImages asks the resource provider for every CSS image (url()
+// backgrounds, masks, list-style and border images) used by a box, so that
+// the engine starts loading them at layout time instead of at the first
+// paint.
+func (t *Tree) prefetchImages() {
+	if t.res == nil || t.Root == nil {
+		return
+	}
+	seen := map[string]bool{}
+	var touch func(n *dom.Node, im css.Image, depth int)
+	touch = func(n *dom.Node, im css.Image, depth int) {
+		switch v := im.(type) {
+		case *css.URLImage:
+			if v.URL == "" || strings.HasPrefix(v.URL, "#") || len(seen) > 4096 {
+				return
+			}
+			u := t.resolveURL(v.URL)
+			if seen[u] {
+				return
+			}
+			seen[u] = true
+			if _, ok := t.res.Image(n, u); !ok {
+				t.res.SVGImage(u)
+			}
+		case *css.ImageSet:
+			if depth < 4 && len(v.Options) > 0 {
+				best := 0
+				for i, o := range v.Options {
+					if math.Abs(o.Resolution-1) < math.Abs(v.Options[best].Resolution-1) {
+						best = i
+					}
+				}
+				touch(n, v.Options[best].Image, depth+1)
+			}
+		}
+	}
+	walkBoxes(t.Root, func(b *Box) bool {
+		cs := b.Style
+		if cs == nil || b.kind == kindText {
+			return true
+		}
+		for _, im := range cs.BackgroundImage {
+			touch(nil, im, 0)
+		}
+		for _, im := range cs.MaskImage {
+			touch(nil, im, 0)
+		}
+		return true
+	})
 }

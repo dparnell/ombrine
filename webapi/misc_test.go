@@ -62,3 +62,22 @@ func TestCookiesHttpOnly(t *testing.T) {
 		t.Error("HttpOnly cookie was overwritten by script")
 	}
 }
+
+func TestSelectionAPI(t *testing.T) {
+	e := newEnv(t, `<p id=p>hello <b>bold</b> world</p><p id=q>other</p>`)
+	check(t, e,
+		`var s = getSelection(), p = document.getElementById('p'); s === document.getSelection()`, "true",
+		`s.type + ':' + s.anchorNode + ':' + s.direction`, "None:null:none",
+		`s.setBaseAndExtent(p.lastChild, 3, p.firstChild, 2); s.toString() + ':' + s.direction + ':' + s.anchorOffset + ':' + s.focusOffset`, "llo bold wo:backward:3:2",
+		`var r = s.getRangeAt(0); r.startContainer === p.firstChild && r.endOffset === 3`, "true",
+		`s.containsNode(p.childNodes[1]) + ':' + s.containsNode(document.getElementById('q')) + ':' + s.containsNode(p, true)`, "true:false:true",
+		`s.collapseToEnd(); s.type + ':' + s.isCollapsed + ':' + s.focusOffset`, "Caret:true:3",
+		`s.extend(p.lastChild, 6); s.toString()`, "rld",
+		`s.collapse(p, 0); s.extend(document.getElementById('q'), 1); s.toString()`, "hello bold worldother",
+		`var r2 = document.createRange(); r2.selectNodeContents(document.getElementById('q')); s.removeAllRanges(); s.addRange(r2); s.getRangeAt(0) === r2`, "true",
+		`r2.setStart(r2.startContainer.firstChild, 2); s.toString()`, "her",
+		`try { s.getRangeAt(1); 'no' } catch (e) { e.name }`, "IndexSizeError",
+		`s.removeRange(r2); s.rangeCount`, "0",
+		`try { s.collapseToStart(); 'no' } catch (e) { e.name }`, "InvalidStateError",
+	)
+}

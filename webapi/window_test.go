@@ -422,3 +422,53 @@ func TestNoGoPanics(t *testing.T) {
 	}
 	e.Expect(`called > 10000`, "true")
 }
+
+func TestConsoleLimits(t *testing.T) {
+	e := newEnv(t, ``)
+	// one huge message is truncated, with a marker
+	e.Run(`console.log('x'.repeat(200000)); console.log('%s', 'y'.repeat(200000), {a: 'z'.repeat(200000)}, 'never');
+console.log({big: 'q'.repeat(300000)}); console.table([{a: 'w'.repeat(100000)}]);`)
+	if len(e.Log) != 4 {
+		t.Fatalf("got %d messages", len(e.Log))
+	}
+	for i, l := range e.Log {
+		if len(l.Text) > webapi.ConsoleMaxMessageBytes {
+			t.Errorf("message %d: %d bytes", i, len(l.Text))
+		}
+	}
+	for i := 0; i < 3; i++ {
+		if !strings.HasSuffix(e.Log[i].Text, "…") {
+			t.Errorf("message %d not marked as truncated", i)
+		}
+	}
+	if strings.Contains(e.Log[1].Text, "never") {
+		t.Errorf("arguments after the cap were formatted")
+	}
+	// deep group nesting does not grow the indent without bound
+	e.Log = nil
+	e.Run(`for (var i = 0; i < 100000; i++) console.group(); console.log('deep'); for (var i = 0; i < 100000; i++) console.groupEnd();`)
+	if len(e.Log) != 1 || len(e.Log[0].Text) > 200 {
+		t.Errorf("deep group: %d entries, %d bytes", len(e.Log), len(e.Log[0].Text))
+	}
+	// unique count/time labels are bounded
+	e.Run(`for (var i = 0; i < 5000; i++) { console.count('c' + i); console.time('t' + i) }`)
+	// message count cap: one notice, then silence
+	e.Log = nil
+	e.Run(`for (var i = 0; i < 20000; i++) console.log(i); console.error('after')`)
+	n := len(e.Log)
+	if n > webapi.ConsoleMaxMessages+1 {
+		t.Errorf("%d messages delivered", n)
+	}
+	if last := e.Log[n-1]; last.Text != webapi.ConsoleTruncatedNotice || last.Level != "warn" {
+		t.Errorf("last message %+v", last)
+	}
+	notices := 0
+	for _, l := range e.Log {
+		if l.Text == webapi.ConsoleTruncatedNotice {
+			notices++
+		}
+	}
+	if notices != 1 {
+		t.Errorf("%d truncation notices", notices)
+	}
+}

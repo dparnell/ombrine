@@ -52,6 +52,10 @@ func (l *lctx) layoutInside(b *Box, f *bfc, bx, by, cbH, forcedH float64) blockR
 	b.hasBase = false
 	switch b.kind {
 	case kindBlock, kindCell:
+		if b.vert != vertNone || isVerticalRoot(b) {
+			res = l.layoutVertical(b, cbH, forcedH)
+			break
+		}
 		res = l.layoutBlockContainer(b, f, bx, by, cbH, forcedH)
 	case kindFlex:
 		l.layoutFlex(b, cbH, forcedH)
@@ -126,6 +130,7 @@ func (l *lctx) layoutBlockContainer(b *Box, f *bfc, bx, by, cbH, forcedH float64
 	selfCollapse := false
 	topCollapsible := !own && b.border.Top == 0 && b.padding.Top == 0 && b.Parent != nil
 	b.lines = nil
+	b.mc = l.setupMulticol(b)
 	if hasInlineContent(b) {
 		contentH = l.layoutInlineContent(b, f, bx, by, childCBH)
 		if len(b.lines) == 0 && contentH == 0 {
@@ -142,6 +147,9 @@ func (l *lctx) layoutBlockContainer(b *Box, f *bfc, bx, by, cbH, forcedH float64
 		if fb > contentH {
 			contentH = fb
 		}
+	}
+	if b.mc != nil {
+		contentH = l.fragmentColumns(b, b.mc, contentH, hasDef, defH)
 	}
 	if b.kind == kindCell && forcedH < 0 {
 		// cells: content height only; the table sets the final height
@@ -213,6 +221,10 @@ func (l *lctx) layoutFlowChildren(b *Box, f *bfc, bx, by, cbH float64, topCollap
 			}
 			l.layoutFloat(c, f, bx, by, cx, cw, minY, cbH)
 			continue
+		}
+		cw := cw
+		if b.mc != nil && c.Style.ColumnSpan == css.ColumnSpanAll {
+			cw = b.mc.full // column-span: all spans the container's full width
 		}
 		l.resolveEdges(c, cw)
 		ownMT := marginPair{}.add(c.margin.Top)

@@ -271,7 +271,8 @@ func TestHitTestAndQueries(t *testing.T) {
 	}
 	s := p.doc.GetElementByID("s")
 	sw, sh, cw, ch := p.tr.ScrollInfo(s)
-	if !near(sh, 500) || !near(ch, 50) || !near(cw, 100) || !near(sw, 100) {
+	// classic 15px scrollbar: clientWidth 85 as in desktop Chrome
+	if !near(sh, 500) || !near(ch, 50) || !near(cw, 85) || !near(sw, 85) {
 		t.Errorf("ScrollInfo = %v %v %v %v", sw, sh, cw, ch)
 	}
 	p.tr.SetScroll(s, 0, 1000)

@@ -1,6 +1,7 @@
 package dom
 
 import (
+	"math"
 	"strconv"
 	"strings"
 )
@@ -15,6 +16,10 @@ type formState struct {
 	selected      bool
 	selectedDirty bool
 	indeterminate bool
+	// needsSelectedness (select elements): the list of options changed or
+	// the select was reset, so the selectedness setting algorithm must run
+	// before selectedness is observed.
+	needsSelectedness bool
 }
 
 func (n *Node) formData() *formState {
@@ -23,6 +28,8 @@ func (n *Node) formData() *formState {
 		r.form = &formState{
 			checked:  n.LocalName == "input" && n.HasAttribute("checked"),
 			selected: n.LocalName == "option" && n.HasAttribute("selected"),
+
+			needsSelectedness: n.LocalName == "select",
 		}
 	}
 	return r.form
@@ -77,8 +84,12 @@ func stripNewlines(s string) string {
 	return strings.NewReplacer("\r", "", "\n", "").Replace(s)
 }
 
+// SanitizeValue applies the value sanitization algorithm of input type t
+// to v (range inputs use n's min/max/step).
+func (n *Node) SanitizeValue(t, v string) string { return n.sanitizeInputValue(t, v) }
+
 // sanitizeInputValue implements the value sanitization algorithms (subset).
-func sanitizeInputValue(t, v string) string {
+func (n *Node) sanitizeInputValue(t, v string) string {
 	switch t {
 	case "text", "search", "tel", "password":
 		return stripNewlines(v)
@@ -94,17 +105,7 @@ func sanitizeInputValue(t, v string) string {
 		}
 		return v
 	case "range":
-		f, err := strconv.ParseFloat(TrimASCIIWhitespace(v), 64)
-		if err != nil {
-			return "50"
-		}
-		if f < 0 {
-			f = 0
-		}
-		if f > 100 {
-			f = 100
-		}
-		return strconv.FormatFloat(f, 'f', -1, 64)
+		return n.sanitizeRange(v)
 	case "color":
 		if len(v) == 7 && v[0] == '#' {
 			for i := 1; i < 7; i++ {
@@ -118,6 +119,146 @@ func sanitizeInputValue(t, v string) string {
 		return "#000000"
 	}
 	return v
+}
+
+// parseHTMLFloat implements the rules for parsing floating-point number
+// values (leading whitespace skipped, trailing garbage ignored).
+func parseHTMLFloat(s string) (float64, bool) {
+	s = strings.TrimLeft(s, " \t\n\f\r")
+	i := 0
+	if i < len(s) && (s[i] == '-' || s[i] == '+') {
+		i++
+	}
+	start := i
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	digits := i > start
+	if i < len(s) && s[i] == '.' && i+1 < len(s) && s[i+1] >= '0' && s[i+1] <= '9' {
+		i++
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		digits = true
+	}
+	if !digits {
+		return 0, false
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		j := i + 1
+		if j < len(s) && (s[j] == '-' || s[j] == '+') {
+			j++
+		}
+		k := j
+		for k < len(s) && s[k] >= '0' && s[k] <= '9' {
+			k++
+		}
+		if k > j {
+			i = k
+		}
+	}
+	f, err := strconv.ParseFloat(s[:i], 64)
+	if err != nil || math.IsInf(f, 0) || math.IsNaN(f) {
+		return 0, false
+	}
+	return f, true
+}
+
+// validFloat reports whether s is a valid floating-point number (HTML).
+func validFloat(s string) (float64, bool) {
+	if s == "" || s[0] == '+' || strings.ContainsAny(s, " \t\n\f\rxXpP_") || strings.HasSuffix(s, ".") ||
+		strings.HasPrefix(s, ".") || strings.HasPrefix(s, "-.") {
+		return 0, false
+	}
+	for _, c := range s {
+		if !(c >= '0' && c <= '9' || c == '-' || c == '.' || c == 'e' || c == 'E' || c == '+') {
+			return 0, false
+		}
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsInf(f, 0) || math.IsNaN(f) {
+		return 0, false
+	}
+	return f, true
+}
+
+// sanitizeRange implements the range state's value sanitization: the
+// value is a valid floating-point number (default: the midpoint), clamped
+// to [min, max] (max < min → min) and rounded to the nearest allowed step
+// (ties toward +infinity).
+func (n *Node) sanitizeRange(v string) string {
+	lo, hi := 0.0, 100.0
+	if f, ok := parseHTMLFloat(n.GetAttr("min")); ok && n.HasAttribute("min") {
+		lo = f
+	}
+	if f, ok := parseHTMLFloat(n.GetAttr("max")); ok && n.HasAttribute("max") {
+		hi = f
+	}
+	if hi < lo {
+		hi = lo
+	}
+	f, ok := validFloat(v)
+	if !ok {
+		f = lo + (hi-lo)/2
+	}
+	step, hasStep := 1.0, true
+	if sv, ok := n.GetAttribute("step"); ok {
+		if strings.EqualFold(TrimASCIIWhitespace(sv), "any") {
+			hasStep = false
+		} else if x, ok := parseHTMLFloat(sv); ok && x > 0 {
+			step = x
+		}
+	}
+	base := 0.0
+	if b, ok := parseHTMLFloat(n.GetAttr("min")); ok && n.HasAttribute("min") {
+		base = b
+	} else if b, ok := parseHTMLFloat(n.GetAttr("value")); ok && n.HasAttribute("value") {
+		base = b
+	}
+	if hasStep {
+		// the maximum is the largest step-aligned value <= max
+		if k := math.Floor((hi-base)/step + 1e-9); base+k*step >= lo-1e-9 {
+			hi = base + k*step
+		}
+	}
+	if f < lo {
+		f = lo
+	}
+	if f > hi {
+		f = hi
+	}
+	if hasStep {
+		k := math.Floor((f-base)/step + 0.5)
+		c := base + k*step
+		if c > hi+1e-9 {
+			c -= step
+		}
+		if c < lo-1e-9 {
+			c += step
+		}
+		if c >= lo-1e-9 && c <= hi+1e-9 {
+			f = c
+		}
+	}
+	return formatFloat(f)
+}
+
+// formatFloat formats f like Number.prototype.toString for the common
+// range (rounding away binary noise such as 0.30000000000000004).
+func formatFloat(f float64) string {
+	if f == 0 {
+		return "0"
+	}
+	s := strconv.FormatFloat(f, 'g', 15, 64)
+	r, err := strconv.ParseFloat(s, 64)
+	if err == nil {
+		f = r
+	}
+	a := math.Abs(f)
+	if a >= 1e-6 && a < 1e21 {
+		return strconv.FormatFloat(f, 'f', -1, 64)
+	}
+	return strconv.FormatFloat(f, 'g', -1, 64)
 }
 
 // Value implements the value IDL attribute of input, textarea, select,
@@ -144,9 +285,14 @@ func (n *Node) Value() string {
 			return ""
 		}
 		if n.rare != nil && n.rare.form != nil && n.rare.form.valueDirty {
+			if t == "range" {
+				// underflow/overflow/step mismatch are corrected
+				// continuously (min/max/step may change after the set)
+				return n.sanitizeRange(n.rare.form.value)
+			}
 			return n.rare.form.value
 		}
-		return sanitizeInputValue(t, n.GetAttr("value"))
+		return n.sanitizeInputValue(t, n.GetAttr("value"))
 	case "textarea":
 		if n.rare != nil && n.rare.form != nil && n.rare.form.valueDirty {
 			return n.rare.form.value
@@ -192,7 +338,7 @@ func (n *Node) SetValue(v string) error {
 			n.formData().value = ""
 		default:
 			f := n.formData()
-			f.value = sanitizeInputValue(t, v)
+			f.value = n.sanitizeInputValue(t, v)
 			f.valueDirty = true
 			n.OwnerDocument.bump()
 		}
@@ -261,6 +407,7 @@ func (n *Node) ResetFormControl() {
 			f.selected = o.HasAttribute("selected")
 			f.selectedDirty = false
 		}
+		n.formData().needsSelectedness = true
 	}
 	n.OwnerDocument.bump()
 }
@@ -416,8 +563,77 @@ func (n *Node) Descendants2(fn func(*Node) bool) {
 // IsMultipleSelect reports whether a select has the multiple attribute.
 func (n *Node) IsMultipleSelect() bool { return n.HasAttribute("multiple") }
 
+// displaySize returns a select's display size (size attribute; default 4
+// for multiple selects, else 1).
+func (n *Node) displaySize() int {
+	if s, err := strconv.Atoi(TrimASCIIWhitespace(n.GetAttr("size"))); err == nil && s > 0 {
+		return s
+	}
+	if n.IsMultipleSelect() {
+		return 4
+	}
+	return 1
+}
+
+// runSelectedness runs the HTML "selectedness setting algorithm" if the
+// option list changed (or a reset happened) since it last ran: a
+// single-select with display size 1 and no selected option selects its
+// first non-disabled option; if several options are selected, all but
+// the last are deselected.
+func (n *Node) runSelectedness() {
+	f := n.formData()
+	if !f.needsSelectedness {
+		return
+	}
+	f.needsSelectedness = false
+	if n.IsMultipleSelect() {
+		return
+	}
+	opts := n.Options()
+	last := -1
+	for i, o := range opts {
+		if o.formData().selected {
+			if last >= 0 {
+				opts[last].formData().selected = false
+			}
+			last = i
+		}
+	}
+	if last >= 0 || n.displaySize() != 1 {
+		return
+	}
+	for _, o := range opts {
+		if !o.IsDisabled() {
+			o.formData().selected = true
+			return
+		}
+	}
+}
+
+// optionListChanged is called when child is inserted into or removed from
+// parent: if that may change the list of options of a select, the select
+// re-runs the selectedness setting algorithm before its next use.
+func optionListChanged(parent, child *Node) {
+	if parent == nil || child == nil || child.Type != ElementNode {
+		return
+	}
+	if !child.IsHTMLElement("option") && !child.IsHTMLElement("optgroup") && !parent.IsHTMLElement("select") {
+		return
+	}
+	for p, i := parent, 0; p != nil && i < 64; p, i = p.Parent, i+1 {
+		if p.IsHTMLElement("select") {
+			p.formData().needsSelectedness = true
+			return
+		}
+		if p.IsHTMLElement("datalist") || p.Type != ElementNode {
+			return
+		}
+	}
+}
+
 // SelectedIndex implements select.selectedIndex.
 func (n *Node) SelectedIndex() int {
+	n.runSelectedness()
 	opts := n.Options()
 	if n.IsMultipleSelect() {
 		for i, o := range opts {
@@ -433,21 +649,7 @@ func (n *Node) SelectedIndex() int {
 			last = i
 		}
 	}
-	if last >= 0 {
-		return last
-	}
-	size := 1
-	if s, err := strconv.Atoi(TrimASCIIWhitespace(n.GetAttr("size"))); err == nil && s > 0 {
-		size = s
-	}
-	if size == 1 {
-		for i, o := range opts {
-			if !o.IsDisabled() {
-				return i
-			}
-		}
-	}
-	return -1
+	return last
 }
 
 // SetSelectedIndex implements the select.selectedIndex setter.
@@ -477,6 +679,7 @@ func (n *Node) SelectedOptions() []*Node {
 		}
 		return nil
 	}
+	n.runSelectedness()
 	var out []*Node
 	for _, o := range n.Options() {
 		if o.formData().selected {

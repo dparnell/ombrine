@@ -6,11 +6,14 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"browser/css"
 	"browser/dom"
+	"browser/gfx"
 	"browser/gfx/text"
 	"browser/imagecodec"
+	"browser/internal/geom"
 	"browser/netload"
 	"browser/svg"
 	"browser/xml"
@@ -37,13 +40,35 @@ type imgEntry struct {
 	svg    *dom.Document
 	raster image.Image // rasterized SVG for ImageFor
 	nodes  []*dom.Node // <img> elements waiting for load/error
+	anim   *animState  // animated GIF/APNG/WebP (img is its display buffer)
+	bgUse  bool        // also used by CSS/SVG (not only <img> elements)
 }
 
-// decodeImage decodes image bytes on a worker goroutine.
-func decodeImage(resp *netload.Response) (image.Image, *dom.Document, bool) {
+// decoded is the result of decoding an image on a worker goroutine.
+type decoded struct {
+	img  image.Image
+	svg  *dom.Document
+	anim *animState
+	ok   bool
+}
+
+// decodeImage decodes image bytes on a worker goroutine. Animated images
+// (GIF, APNG, animated WebP) keep all frames within the animation budget
+// of the document (budget may be nil); otherwise only the first frame is
+// decoded.
+func decodeImage(resp *netload.Response, budget *atomic.Int64) decoded {
 	if resp == nil || !resp.OK() || len(resp.Body) == 0 {
-		return nil, nil, false
+		return decoded{}
 	}
+	if a := decodeAnimated(resp.Body, budget); a != nil {
+		return decoded{img: a.buf, anim: a, ok: true}
+	}
+	img, doc, ok := decodeStill(resp)
+	return decoded{img: img, svg: doc, ok: ok}
+}
+
+// decodeStill decodes the first frame (or an SVG document).
+func decodeStill(resp *netload.Response) (image.Image, *dom.Document, bool) {
 	b := resp.Body
 	head := b
 	if len(head) > 1024 {
@@ -84,23 +109,26 @@ func (ds *docState) startImage(u string) *imgEntry {
 		return e
 	}
 	ds.addBlocker()
-	var img image.Image
-	var sdoc *dom.Document
-	var ok bool
+	var res decoded
 	fut := ds.fetchSubWith(pu, netload.DestImage, func(f *future) {
 		// worker goroutine: decode off the loop
 		defer func() {
 			if r := recover(); r != nil {
-				img, sdoc, ok = nil, nil, false
+				res = decoded{}
 			}
 		}()
-		img, sdoc, ok = decodeImage(f.resp)
+		res = decodeImage(f.resp, &ds.animPixels)
 	})
 	ds.onDone(fut, "networking", func() {
 		ds.accountBytes(fut.resp)
+		ok := res.ok
 		if ok {
 			e.state = imgOK
-			e.img, e.svg = img, sdoc
+			e.img, e.svg = res.img, res.svg
+			if res.anim != nil {
+				e.anim = res.anim
+				ds.startAnimation(e)
+			}
 		} else {
 			e.state = imgBroken
 		}
@@ -397,6 +425,7 @@ func (pr provider) Image(n *dom.Node, u string) (image.Image, bool) {
 		}
 	}
 	e := ds.startImage(abs)
+	e.bgUse = true
 	if e.state == imgOK && e.img != nil {
 		return e.img, true
 	}
@@ -429,6 +458,34 @@ func (pr provider) Canvas(n *dom.Node) *image.RGBA {
 }
 
 func (pr provider) Fonts() *text.FontDB { return pr.ds.p.fonts }
+
+// PaintFrame implements resource.FrameProvider: layout paints the
+// document of a frame element into its content box.
+func (pr provider) PaintFrame(c *gfx.Canvas, n *dom.Node, content geom.Rect) bool {
+	ds := pr.ds
+	child := ds.frames[n]
+	if child == nil || child.unloaded {
+		return false
+	}
+	if ds.framesPainted == nil {
+		ds.framesPainted = map[*dom.Node]bool{}
+	}
+	ds.framesPainted[n] = true
+	return child.paintInFrame(c, content)
+}
+
+// imageState returns the state of an <img>'s current request, or -1 if the
+// engine has no request for it (no source).
+func (ds *docState) imageState(n *dom.Node) imgState {
+	u, ok := ds.imgNodes[n]
+	if !ok || u == "" {
+		return -1
+	}
+	if e := ds.images[u]; e != nil {
+		return e.state
+	}
+	return -1
+}
 
 // imageFor returns the decoded image of an <img> (for canvas drawImage).
 func (ds *docState) imageFor(n *dom.Node) image.Image {

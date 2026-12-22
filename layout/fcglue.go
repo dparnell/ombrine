@@ -187,6 +187,7 @@ func (l *lctx) layoutGrid(b *Box, cbH, forcedH float64) {
 		}
 	}
 	res := grid.Layout(c, l.fcItems(b))
+	b.gridAbs = res.AbsArea
 	l.finishFC(b, res, cbH, forcedH)
 }
 

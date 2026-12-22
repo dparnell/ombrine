@@ -23,6 +23,12 @@ func (ds *docState) activation(target *dom.Node, ev *dom.Event) {
 	} else if ev.IsTrusted {
 		newTab = ds.in.mods.Ctrl()
 	}
+	if fa, ok := ds.win.(formActivator); ok && isFormButton(target) {
+		// one form-submission implementation: webapi's (validation,
+		// submit/formdata events, requestSubmit semantics, encodings)
+		fa.FormActivation(target, ev)
+		return
+	}
 	switch {
 	case target.IsHTMLElement("a") || target.IsHTMLElement("area") || target.IsSVG() && target.LocalName == "a":
 		ds.followLink(target, newTab)
@@ -52,6 +58,25 @@ func (ds *docState) activation(target *dom.Node, ev *dom.Event) {
 	case target.IsHTMLElement("label"):
 		ds.activateLabel(target, ev)
 	}
+}
+
+// formActivator is implemented by script windows that implement form
+// submission (webapi). The engine's own submission code below is used
+// when scripting is disabled.
+type formActivator interface {
+	FormActivation(target *dom.Node, ev *dom.Event)
+	ImplicitSubmission(field *dom.Node)
+}
+
+// isFormButton reports whether n is a submit or reset button.
+func isFormButton(n *dom.Node) bool {
+	if isSubmitButton(n) {
+		return true
+	}
+	if n.IsHTMLElement("input") && n.InputType() == "reset" {
+		return true
+	}
+	return n.IsHTMLElement("button") && strings.EqualFold(strings.TrimSpace(n.GetAttr("type")), "reset")
 }
 
 func linkHref(n *dom.Node) string {
@@ -161,6 +186,10 @@ func (ds *docState) resetForm(form *dom.Node) {
 
 // implicitSubmit handles Enter in a single-line text field.
 func (ds *docState) implicitSubmit(field *dom.Node) {
+	if fa, ok := ds.win.(formActivator); ok {
+		fa.ImplicitSubmission(field)
+		return
+	}
 	form := field.FormOwner()
 	if form == nil {
 		return
@@ -281,7 +310,8 @@ func urlencode(entries []formEntry) string {
 }
 
 // submitForm implements form submission (GET query, urlencoded / multipart
-// / text/plain POST). fromScript skips the submit event (form.submit()).
+// / text/plain POST) for documents without scripting (with scripting the
+// webapi form bindings submit). fromScript skips the submit event.
 func (ds *docState) submitForm(form, submitter *dom.Node, fromScript bool) {
 	if ds.unloaded || form == nil {
 		return

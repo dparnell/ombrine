@@ -238,7 +238,15 @@ type ResetStyle struct {
 	ClipPath       BasicShape
 	ShapeOutside   BasicShape
 	ShapeMargin    Length
-	MaskImage      []Image
+	MaskImage      []Image // nil entries = none; use MaskLayers()
+	MaskMode       []MaskMode
+	MaskRepeat     []BgRepeat
+	MaskPositionX  []Length
+	MaskPositionY  []Length
+	MaskSize       []BgSize
+	MaskClip       []BoxArea
+	MaskOrigin     []BoxArea
+	MaskComposite  []CompositeOp
 	MixBlendMode   BlendMode
 	Isolation      Isolation
 
@@ -422,6 +430,46 @@ func (cs *ComputedStyle) BackgroundLayers() []BackgroundLayer {
 		l.Origin = cycle(cs.BackgroundOrigin, i, BoxAreaPaddingBox)
 		l.Clip = cycle(cs.BackgroundClip, i, BoxAreaBorderBox)
 		l.BlendMode = cycle(cs.BackgroundBlendMode, i, BlendModeNormal)
+	}
+	return out
+}
+
+// MaskLayer is one expanded layer of the mask-* properties.
+type MaskLayer struct {
+	Image     Image // nil = none
+	Position  Position2D
+	Size      BgSize
+	Repeat    BgRepeat
+	Origin    BoxArea
+	Clip      BoxArea // BoxAreaNoClip allowed
+	Mode      MaskMode
+	Composite CompositeOp
+}
+
+// MaskLayers expands the mask longhand lists into layers (top-most first),
+// like BackgroundLayers. It returns nil when every mask-image is none.
+func (cs *ComputedStyle) MaskLayers() []MaskLayer {
+	n := len(cs.MaskImage)
+	any := false
+	for _, im := range cs.MaskImage {
+		if im != nil {
+			any = true
+		}
+	}
+	if n == 0 || !any {
+		return nil
+	}
+	out := make([]MaskLayer, n)
+	for i := range out {
+		l := &out[i]
+		l.Image = cs.MaskImage[i]
+		l.Position = Position2D{X: cycle(cs.MaskPositionX, i, Pct(0)), Y: cycle(cs.MaskPositionY, i, Pct(0))}
+		l.Size = cycle(cs.MaskSize, i, BgSize{W: LengthAuto, H: LengthAuto})
+		l.Repeat = cycle(cs.MaskRepeat, i, BgRepeat{})
+		l.Origin = cycle(cs.MaskOrigin, i, BoxAreaBorderBox)
+		l.Clip = cycle(cs.MaskClip, i, BoxAreaBorderBox)
+		l.Mode = cycle(cs.MaskMode, i, MaskModeMatchSource)
+		l.Composite = cycle(cs.MaskComposite, i, CompositeOpAdd)
 	}
 	return out
 }

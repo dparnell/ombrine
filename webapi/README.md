@@ -24,7 +24,7 @@ Driving the event loop:
 | `DispatchTo(t dom.EventTarget, ev)` | Same as `DispatchEvent`, but for any target. |
 | `NextTimerDeadline() (time.Time, bool)` / `RunDueTimers(now)` | Timers. Each timer runs as its own task, followed by a checkpoint. |
 | `HasAnimationFrameCallbacks()` / `RunAnimationFrameCallbacks(ts)` | rAF. `ts` uses the `performance.now()` timebase (`NowMS()`). |
-| `UpdateRenderingObservers()` / `HasRenderingObservers()` | Re-evaluates `matchMedia` lists, then runs ResizeObserver and IntersectionObserver steps. Call it once per frame after layout. Optional interface; the engine does not call it yet. |
+| `UpdateRenderingObservers()` / `HasRenderingObservers()` | Re-evaluates `matchMedia` lists, then runs ResizeObserver and IntersectionObserver steps. Call it once per frame after layout (the engine does). |
 | `PerformMicrotaskCheckpoint()` | Drains promise jobs, delivers MutationObserver records and reports unhandled rejections. |
 | `FireLifecycle(name)` | `"DOMContentLoaded"`, `"load"` (plus `pageshow`), `"pagehide"`, `"beforeunload"`, `"unload"`, `"visibilitychange"`; any other name fires a plain event at the window. |
 | `FireBeforeUnload() bool`, `SetHidden(bool)` | Prompt-to-unload check and visibility state. |
@@ -38,6 +38,11 @@ Driving the event loop:
 | `Interrupt(reason)` | Aborts running JS (goroutine-safe). The script is reported as terminated and the page stays usable. |
 | `Close()` | Stops timers and callbacks and releases the window. |
 | `Eval(src) (js.Value, error)` | Evaluates code and returns the error instead of reporting it (for tests and devtools). |
+
+Console output is capped: one message is at most `ConsoleMaxMessageBytes`
+(64 KiB, cut with "…"), and a window sends at most `ConsoleMaxMessages`
+(10000) messages, then one `ConsoleTruncatedNotice` warning and nothing
+more.
 
 Options: `TimeLimit` caps every entry into JS (default 10s, negative
 disables it). When it fires, the script gets the console warning
@@ -56,6 +61,18 @@ by type assertion:
   bindings use `Host.Navigate` for GET.
 * `DevicePixelRatioer` provides a live `devicePixelRatio`.
 * `FocusHandler` is notified when script moves focus.
+* `ElementScroller` stores element scroll offsets set by script
+  (`el.scrollTop = ...`, `scrollTo`) so they survive relayouts. Without
+  it, webapi writes to the layout tree directly.
+* `ImageStater` reports an `<img>`'s request state (loading, available,
+  broken). `img.complete`, `decode()` and canvas `drawImage` (which throws
+  InvalidStateError for broken images) use it.
+* `FrameHost` gives access to nested browsing contexts: the frame
+  element's `*Window`, document and origin key. Without it,
+  `contentWindow`/`contentDocument` are `null` and `window.length` is 0.
+  The engine also calls `SetFrameParent(parent, el)` and, for documents
+  that inherit or sandbox their origin, `SetOrigin(serialized, key)` on
+  each child window.
 
 `Host.Layout()` must return an up-to-date `*layout.Tree` (or `nil`).
 Geometry APIs call it synchronously. That is a forced layout, as in
@@ -85,11 +102,10 @@ browsers. Layout coordinates are document coordinates; webapi subtracts
   their control, and submit/reset buttons are handled by the form
   bindings. The engine installs its own hook, and that one wins.
 
-dom delivers attribute mutation records before the value changes, so
-webapi defers its attribute-dependent work (event handler content
-attributes, script `src`, image requests). It runs that work when the
-current native call returns, when a JS entry ends, and before trusted
-dispatch.
+dom delivers attribute mutation records after the value has changed
+(with the old value in the record), so webapi handles attribute-dependent
+work (event handler content attributes, script `src`, image requests)
+synchronously in its observer.
 
 ### Structured clone and history
 

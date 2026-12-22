@@ -270,6 +270,8 @@ func (n *Node) insert(node, child *Node, suppress bool) {
 	for _, c := range nodes {
 		doc.adopt(c)
 		n.link(c, child)
+		doc.baseTreeChanged(c)
+		optionListChanged(n, c)
 	}
 	doc.bump()
 	if !suppress {
@@ -321,6 +323,7 @@ func (n *Node) unlink() {
 // subtrees (clones, createHTMLDocument).
 func (n *Node) appendChildFast(c *Node) {
 	n.link(c, nil)
+	n.OwnerDocument.baseTreeChanged(c)
 	n.OwnerDocument.bump()
 }
 
@@ -339,6 +342,8 @@ func (n *Node) remove(suppress bool) {
 	}
 	prev, next := n.PrevSibling, n.NextSibling
 	n.unlink()
+	doc.baseTreeChanged(n)
+	optionListChanged(parent, n)
 	doc.removedSubtreeState(n, parent)
 	doc.bump()
 	if !suppress {
@@ -357,6 +362,9 @@ func (d *Document) adopt(node *Node) {
 	}
 	node.Walk(func(x *Node) bool {
 		x.OwnerDocument = d
+		if x.Type == ElementNode && x.LocalName == "base" && x.Namespace == NamespaceHTML {
+			d.hasBase = true
+		}
 		if x.TemplateContent != nil {
 			owner := d.templateContentsOwner()
 			x.TemplateContent.Walk(func(y *Node) bool {

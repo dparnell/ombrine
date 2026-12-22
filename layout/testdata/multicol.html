@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html><head><style>
+body { font: 14px/1.4 sans-serif; margin: 10px; width: 760px; }
+.mc { column-count: 3; column-gap: 24px; column-rule: 2px solid #c66; background: #f4f4ff; padding: 6px; margin-bottom: 14px; }
+.w { columns: 150px; column-rule: 3px dashed #69c; background: #f4fff4; }
+.box { background: #fd9; border: 1px solid #a80; margin: 4px 0; padding: 4px; }
+h2 { column-span: all; background: #345; color: white; margin: 6px 0; padding: 4px; font-size: 16px; }
+.fixed { column-count: 2; height: 80px; column-fill: auto; background: #fee; }
+</style></head><body>
+<div class=mc>
+<p style="margin:0 0 6px">Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat.</p>
+<div class=box>A boxed block that should move as a whole into its column.</div>
+<p style="margin:0">Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum.</p>
+</div>
+<div class="mc w">
+<p style="margin:0">Column width 150px gives four columns here. Curabitur pretium tincidunt lacus. Nulla gravida orci a odio. Nullam varius, turpis et commodo pharetra, est eros bibendum elit, nec luctus magna felis sollicitudin mauris.</p>
+<h2>A column-span: all heading</h2>
+<p style="margin:0">Integer in mauris eu nibh euismod gravida. Duis ac tellus et risus vulputate vehicula. Donec lobortis risus a elit. Etiam tempor. Ut ullamcorper, ligula eu tempor congue, eros est euismod turpis, id tincidunt sapien risus a quam.</p>
+</div>
+<div class="fixed">column-fill: auto with height 80px fills the first column before the second. One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty.</div>
+</body></html>

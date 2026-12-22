@@ -1,0 +1,18 @@
+<!doctype html>
+<html><head><style>
+body { font: 16px/1.4 serif; margin: 20px; width: 520px; }
+p.drop::first-letter { float: left; font-size: 3.2em; line-height: 1; color: #b00; margin: 2px 6px 0 0; font-weight: bold; }
+p.inl::first-letter { color: blue; font-size: 2em; }
+p.quote::first-letter { color: green; font-size: 1.6em; }
+p.fl::first-line { font-weight: bold; color: #06c; text-transform: none; }
+p.small::first-line { font-size: 12px; color: purple; }
+div.outer::first-letter { color: orange; font-size: 2em; }
+div.outer::first-line { text-decoration: underline; }
+</style></head><body>
+<p class=drop>Once upon a time, in a land far away, there lived a renderer written entirely in Go. It drew boxes, text and images, and one day it learned to draw drop caps as well.</p>
+<p class=inl>Inline first letter grows the line box but does not float.</p>
+<p class=quote>“Quoted” text keeps its opening punctuation with the first letter.</p>
+<p class=fl>The first line of this paragraph is bold and blue, and the line breaking takes the wider bold glyphs into account, so the rest wraps normally.</p>
+<p class=small>The first line uses a smaller font so more words fit on it than on the following lines of the paragraph text here.</p>
+<div class=outer><p>Nested: the outer div's first letter and first line reach into its first paragraph child.</p></div>
+</body></html>

@@ -20,11 +20,9 @@ import (
 type formsState struct {
 	helpers *js.Object
 	// structural cache invalidation (see formsKey)
-	structVer   uint64
-	attrAt      uint64
-	attrPending bool
-	plans       map[*dom.Node]*formsPlan   // planned navigations by form
-	toggles     map[*dom.Node]*formsToggle // pending details toggle tasks
+	structVer uint64
+	plans     map[*dom.Node]*formsPlan   // planned navigations by form
+	toggles   map[*dom.Node]*formsToggle // pending details toggle tasks
 }
 
 // formsPlan is a planned form-submission navigation; a later submission
@@ -131,7 +129,7 @@ func (w *Window) formsNamedConstructor(name string, cl *Class, length int, make 
 }
 
 // formsOnMutation reacts to DOM mutations of the window's document.
-// Records are delivered before the attribute change is applied.
+// Records are delivered after the change was applied.
 func (w *Window) formsOnMutation(rec dom.MutationRecord) {
 	w.formsStructChanged(rec)
 	if rec.Type != dom.MutationAttributes || rec.AttributeNamespace != "" {
@@ -144,7 +142,7 @@ func (w *Window) formsOnMutation(rec dom.MutationRecord) {
 	switch el.LocalName {
 	case "details":
 		if rec.AttributeName == "open" {
-			w.formsDetailsOpenChanging(el)
+			w.formsDetailsOpenChanging(el, rec.HasOldValue)
 		}
 	case "img":
 		switch rec.AttributeName {
@@ -391,8 +389,7 @@ type formsFormCache struct {
 // the window's document it is a counter bumped by the forms mutation
 // observer on tree mutations and on id/name/form/type/for attribute
 // changes (value and checkedness changes do not invalidate); other
-// documents use their Version. ok is false while an attribute change
-// has been announced but not applied yet.
+// documents use their Version.
 func (w *Window) formsKey(n *dom.Node) (uint64, bool) {
 	d := n.OwnerDocument
 	if d == nil {
@@ -400,12 +397,6 @@ func (w *Window) formsKey(n *dom.Node) (uint64, bool) {
 	}
 	if d != w.doc {
 		return d.Version | 1<<63, true
-	}
-	if w.fm.attrPending {
-		if d.Version == w.fm.attrAt {
-			return 0, false
-		}
-		w.fm.attrPending = false
 	}
 	return w.fm.structVer, true
 }
@@ -419,10 +410,6 @@ func (w *Window) formsStructChanged(rec dom.MutationRecord) {
 		switch rec.AttributeName {
 		case "id", "name", "form", "type", "for", "list":
 			w.fm.structVer++
-			w.fm.attrPending = true
-			if w.doc != nil {
-				w.fm.attrAt = w.doc.Version
-			}
 		}
 	}
 }

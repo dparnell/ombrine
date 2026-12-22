@@ -176,8 +176,15 @@ func (lb *lineBreaker) finish(parts []part, left, ind, avail float64, lastLine, 
 	lineW := x - startX
 
 	// 6. vertical alignment
-	nodes := []vnode{{item: -1, parent: -1, font: lb.strut, lh: lb.strutH}}
-	lb.setBounds(&nodes[0], lb.root.Style)
+	rootStyle, strut, strutH := lb.root.Style, lb.strut, lb.strutH
+	if lb.firstStyle != nil && len(lb.lines) == 0 {
+		// ::first-line: the root inline box takes the first-line metrics
+		rootStyle = lb.firstStyle
+		strut = lb.l.font(rootStyle)
+		strutH = lb.l.lineHeight(rootStyle, strut)
+	}
+	nodes := []vnode{{item: -1, parent: -1, font: strut, lh: strutH}}
+	lb.setBounds(&nodes[0], rootStyle)
 	stack := []int{0}
 	for _, oi := range lb.open {
 		n := vnode{item: oi, parent: stack[len(stack)-1]}
@@ -362,7 +369,8 @@ func (lb *lineBreaker) finish(parts []part, left, ind, avail float64, lastLine, 
 				g = justifyGlyphs(g, para[it.start:], justify)
 			}
 			fr := &frag{kind: fragText, box: it.box, x: p.x, w: p.w, y: base - f.ascent, h: f.ascent + f.descent,
-				baseline: base, glyphs: g, font: f, style: it.style, decos: it.decos, level: it.level}
+				baseline: base, glyphs: g, font: f, style: it.style, decos: it.decos, level: it.level,
+				start: p.from, end: p.to, item: p.it, cbase: it.start}
 			ln.frags = append(ln.frags, fr)
 		case itAtomic:
 			c := it.box

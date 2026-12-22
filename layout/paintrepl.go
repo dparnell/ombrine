@@ -1,6 +1,7 @@
 package layout
 
 import (
+	"browser/resource"
 	"image"
 	"math"
 	"strconv"
@@ -115,6 +116,16 @@ func (p *painter) paintReplaced(b *Box) {
 			p.c.Fill(path, gfx.NonZero, solid(css.Color{R: 200, G: 200, B: 200, A: 255}))
 		}
 	case replIframe, replEmbed:
+		if r.kind == replIframe && b.Node != nil {
+			// nested browsing context: the embedder paints the child
+			// document (resource.FrameProvider)
+			if fp, ok := p.t.res.(resource.FrameProvider); ok && content.W() > 0 && content.H() > 0 {
+				p.clipContent(g)
+				if fp.PaintFrame(p.c, b.Node, content) {
+					return
+				}
+			}
+		}
 		p.c.FillRect(content, solid(css.Color{R: 255, G: 255, B: 255, A: 255}))
 	case replAudio:
 		p.c.FillRect(content, solid(css.Color{R: 241, G: 243, B: 244, A: 255}))
@@ -426,12 +437,108 @@ func (p *painter) paintScrollbars(b *Box) {
 		return
 	}
 	cs := b.Style
+	if cs.ScrollbarWidth == css.ScrollbarWidthNone {
+		return
+	}
 	pad, _ := paddingBoxClip(b)
-	cw, ch := pad.W(), pad.H()
+	cw, ch := b.clientSize()
 	sw, sh := math.Max(b.scrollW, cw), math.Max(b.scrollH, ch)
+	if b.sbW > 0 || b.sbH > 0 {
+		p.drawClassicBars(pad, b.sbW, b.sbH, cw, ch, sw, sh, b.scrollX, b.scrollY)
+		return
+	}
 	showY := cs.OverflowY == css.OverflowScroll || (cs.OverflowY == css.OverflowAuto && sh > ch+0.5)
 	showX := cs.OverflowX == css.OverflowScroll || (cs.OverflowX == css.OverflowAuto && sw > cw+0.5)
 	p.drawBars(pad, sw, sh, b.scrollX, b.scrollY, showX, showY)
+}
+
+// Classic scrollbar colors (Chrome's default light theme on Linux).
+var (
+	sbTrack  = css.Color{R: 241, G: 241, B: 241, A: 255}
+	sbThumb  = css.Color{R: 193, G: 193, B: 193, A: 255}
+	sbArrow  = css.Color{R: 80, G: 80, B: 80, A: 255}
+	sbCorner = css.Color{R: 220, G: 220, B: 220, A: 255}
+)
+
+// drawClassicBars paints space-reserving scrollbars in the gutters of the
+// padding box pad: a vertical bar of width vw at the right and a
+// horizontal bar of height hh at the bottom, with arrow buttons.
+func (p *painter) drawClassicBars(pad geom.Rect, vw, hh, cw, ch, sw, sh, sx, sy float64) {
+	if vw > 0 {
+		track := geom.Rect{Min: geom.Pt(pad.Max.X-vw, pad.Min.Y), Max: geom.Pt(pad.Max.X, pad.Max.Y-hh)}
+		p.classicBar(track, true, ch, sh, sy)
+	}
+	if hh > 0 {
+		track := geom.Rect{Min: geom.Pt(pad.Min.X, pad.Max.Y-hh), Max: geom.Pt(pad.Max.X-vw, pad.Max.Y)}
+		p.classicBar(track, false, cw, sw, sx)
+	}
+	if vw > 0 && hh > 0 {
+		p.c.FillRect(geom.Rect{Min: geom.Pt(pad.Max.X-vw, pad.Max.Y-hh), Max: pad.Max}, solid(sbCorner))
+	}
+}
+
+func (p *painter) classicBar(track geom.Rect, vertical bool, client, total, pos float64) {
+	if track.Empty() {
+		return
+	}
+	p.c.FillRect(track, solid(sbTrack))
+	thick := track.W()
+	length := track.H()
+	if !vertical {
+		thick, length = track.H(), track.W()
+	}
+	btn := math.Min(thick, length/2)
+	// arrow buttons
+	arrow := func(cx, cy float64, dir int) {
+		s := thick * 0.22
+		path := gfx.NewPath()
+		switch dir {
+		case 0: // up
+			path.MoveTo(cx-s, cy+s/2)
+			path.LineTo(cx+s, cy+s/2)
+			path.LineTo(cx, cy-s/2)
+		case 1: // down
+			path.MoveTo(cx-s, cy-s/2)
+			path.LineTo(cx+s, cy-s/2)
+			path.LineTo(cx, cy+s/2)
+		case 2: // left
+			path.MoveTo(cx+s/2, cy-s)
+			path.LineTo(cx+s/2, cy+s)
+			path.LineTo(cx-s/2, cy)
+		case 3: // right
+			path.MoveTo(cx-s/2, cy-s)
+			path.LineTo(cx-s/2, cy+s)
+			path.LineTo(cx+s/2, cy)
+		}
+		path.Close()
+		p.c.Fill(path, gfx.NonZero, solid(sbArrow))
+	}
+	if btn >= 6 {
+		if vertical {
+			arrow(track.Min.X+thick/2, track.Min.Y+btn/2, 0)
+			arrow(track.Min.X+thick/2, track.Max.Y-btn/2, 1)
+		} else {
+			arrow(track.Min.X+btn/2, track.Min.Y+thick/2, 2)
+			arrow(track.Max.X-btn/2, track.Min.Y+thick/2, 3)
+		}
+	}
+	avail := length - 2*btn
+	if total <= client+0.5 || avail < 10 {
+		return // nothing to scroll: no thumb
+	}
+	tl := math.Max(math.Min(avail, 17), avail*client/total)
+	off := 0.0
+	if total > client {
+		off = (avail - tl) * pos / (total - client)
+	}
+	inset := 2.0
+	var thumb geom.Rect
+	if vertical {
+		thumb = geom.RectXYWH(track.Min.X+inset, track.Min.Y+btn+off, thick-2*inset, tl)
+	} else {
+		thumb = geom.RectXYWH(track.Min.X+btn+off, track.Min.Y+inset, tl, thick-2*inset)
+	}
+	p.c.FillRect(thumb, solid(sbThumb))
 }
 
 func (p *painter) drawBars(pad geom.Rect, sw, sh, sx, sy float64, showX, showY bool) {
@@ -470,14 +577,25 @@ func (p *painter) paintViewportScrollbars() {
 		return
 	}
 	cs := t.Root.Style
-	showY := t.docH > t.vp.H+0.5 && cs.OverflowY != css.OverflowHidden && cs.OverflowY != css.OverflowClip
-	showX := t.docW > t.vp.W+0.5 && cs.OverflowX != css.OverflowHidden && cs.OverflowX != css.OverflowClip
+	if cs.ScrollbarWidth == css.ScrollbarWidthNone {
+		return
+	}
+	cvw, cvh := t.clientVP()
+	showY := t.docH > cvh+0.5 && cs.OverflowY != css.OverflowHidden && cs.OverflowY != css.OverflowClip
+	showX := t.docW > cvw+0.5 && cs.OverflowX != css.OverflowHidden && cs.OverflowX != css.OverflowClip
 	if cs.OverflowY == css.OverflowScroll {
 		showY = true
+	}
+	pad := geom.RectXYWH(0, 0, t.vp.W, t.vp.H)
+	if t.vsb > 0 {
+		p.drawClassicBars(pad, t.vsb, 0, cvw, cvh, t.docW, t.docH, t.scrollX, t.scrollY)
+		if showX {
+			p.drawBars(geom.RectXYWH(0, 0, cvw, cvh), t.docW, t.docH, t.scrollX, t.scrollY, true, false)
+		}
+		return
 	}
 	if !showX && !showY {
 		return
 	}
-	pad := geom.RectXYWH(0, 0, t.vp.W, t.vp.H)
 	p.drawBars(pad, t.docW, t.docH, t.scrollX, t.scrollY, showX, showY)
 }

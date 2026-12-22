@@ -140,6 +140,8 @@ func TestSupports(t *testing.T) {
 		{"selector(:has(a))", true},
 		{"selector(:foo)", false},
 		{"font-format(woff)", true},
+		{"font-format(woff2)", true},
+		{"font-format(embedded-opentype)", false},
 		{"font-tech(color-COLRv1)", false},
 		{"(gap: 1px)", true},
 		{"(color: color-mix(in srgb, red, blue))", true},

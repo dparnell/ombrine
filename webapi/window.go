@@ -101,6 +101,12 @@ type Window struct {
 	hidden           bool
 	adoptedSheets    js.Value
 	selectionObj     *js.Object
+	selChangeQueued  bool
+	selRange         *dom.Range // the selection's range and its wrapper
+	selRangeObj      *js.Object
+	fr               *frameState // frame tree, WindowProxies, membrane (frames.go)
+	imports          *importMap  // registered import maps (importmap.go)
+	inlineModules    int
 	name, status     string
 	pendingScroll    map[*dom.Node]bool
 	historyStateJS   js.Value
@@ -110,12 +116,8 @@ type Window struct {
 	namedDirty       bool // document named-property index needs a rebuild
 	named            *namedIndexT
 	eventTargetProto *js.Object
-	baseCache        *url.URL
-	baseDirty        bool
-	baseDocURL       string
 	ctx              context.Context // canceled by Close (aborts in-flight loads)
 	cancelCtx        context.CancelFunc
-	pendingAttrs     []dom.MutationRecord                  // attribute records awaiting the new value
 	formActivation   func(target *dom.Node, ev *dom.Event) // set by the form bindings
 	sheetObjs        map[*css.Stylesheet]*js.Object
 	ruleObjs         map[css.Rule]*js.Object
@@ -185,6 +187,13 @@ func NewWindow(h Host, opts Options) *Window {
 	if w.doc != nil {
 		w.doc.Window = w
 		w.attachDocument(w.doc)
+		prev := w.doc.OnSelectionChange
+		w.doc.OnSelectionChange = func() {
+			if prev != nil {
+				prev()
+			}
+			w.queueSelectionChange()
+		}
 		if w.doc.ActivationHook == nil {
 			w.doc.ActivationHook = w.activation
 		}
@@ -285,9 +294,6 @@ func (w *Window) Close() {
 // runs when the outermost entry returns.
 func (w *Window) enter() { w.depth++ }
 func (w *Window) exit() {
-	if len(w.pendingAttrs) > 0 {
-		w.flushAttrs()
-	}
 	w.depth--
 	if w.depth == 0 {
 		w.PerformMicrotaskCheckpoint()
@@ -332,9 +338,19 @@ func (w *Window) ExecuteModule(el *dom.Node, src, url string) {
 	prev := w.currentScript
 	w.currentScript = nil // currentScript is null for modules
 	w.depth++
+	if el != nil && !el.HasAttribute("src") {
+		// every inline module script is its own module: the runtime's
+		// module map is keyed by URL, and all inline modules share the
+		// document URL, so give each a distinct key (the fragment does not
+		// change how its relative imports resolve)
+		w.inlineModules++
+		if i := strings.IndexByte(url, '#'); i >= 0 {
+			url = url[:i]
+		}
+		url += fmt.Sprintf("#inline-module-%d", w.inlineModules)
+	}
 	_, err := w.rt.RunModule(url, src)
 	w.currentScript = prev
-	_ = el
 	if err != nil {
 		w.reportException(err)
 	}
@@ -506,10 +522,20 @@ func (w *Window) reportException(err error) {
 // ReportError reports a Go-side error as an uncaught script error.
 func (w *Window) ReportError(err error) { w.reportException(err) }
 
-// consoleOut sends a line to the host console.
+// consoleOut sends a line to the host console, enforcing the per-message
+// size cap and the per-window message cap.
 func (w *Window) consoleOut(level, s string) {
 	defer func() { recover() }()
-	w.host.Console(level, s)
+	cs := &w.consoleState
+	if cs.emitted >= ConsoleMaxMessages {
+		if !cs.dropped {
+			cs.dropped = true
+			w.host.Console("warn", ConsoleTruncatedNotice)
+		}
+		return
+	}
+	cs.emitted++
+	w.host.Console(level, clipConsole(s, ConsoleMaxMessageBytes))
 }
 
 // ---------------------------------------------------------------------------
@@ -538,24 +564,15 @@ func (w *Window) docURL() *url.URL {
 	return u
 }
 
-// baseURL is the base URL for resolving relative URLs. It is cached
-// until a <base> element or the document URL changes (dom recomputes its
-// base URL by scanning the tree after every mutation).
+// baseURL is the base URL for resolving relative URLs (dom caches the
+// document base URL until a <base> element or the document URL changes).
 func (w *Window) baseURL() *url.URL {
-	if w.baseCache != nil && !w.baseDirty && w.doc != nil && w.doc.URL == w.baseDocURL {
-		u := *w.baseCache
-		return &u
-	}
 	u := w.host.BaseURL()
 	if u == nil && w.doc != nil {
 		u = w.doc.BaseURL()
 	}
 	if u == nil {
 		u = w.docURL()
-	}
-	w.baseCache, w.baseDirty = u, false
-	if w.doc != nil {
-		w.baseDocURL = w.doc.URL
 	}
 	c := *u
 	return &c
@@ -567,7 +584,12 @@ func (w *Window) resolveURL(ref string) (*url.URL, error) {
 }
 
 // origin is the serialized origin of the document.
-func (w *Window) origin() string { return netload.Origin(w.docURL()) }
+func (w *Window) origin() string {
+	if w.fr != nil && w.fr.origin != "" {
+		return w.fr.origin
+	}
+	return netload.Origin(w.docURL())
+}
 
 // ---------------------------------------------------------------------------
 // Modules
@@ -581,17 +603,17 @@ func (m *moduleLoader) ResolveModule(spec, referrer string) (string, error) {
 			base = u
 		}
 	}
-	if !(strings.HasPrefix(spec, "/") || strings.HasPrefix(spec, "./") || strings.HasPrefix(spec, "../")) {
-		if u, err := netload.ParseURL(spec); err == nil && u.Scheme != "" {
-			return u.String(), nil
-		}
+	norm, urlLike := urlLikeSpecifier(spec, base)
+	if !urlLike {
+		norm = spec
+	}
+	if u, ok := m.w.imports.resolve(norm, referrer); ok {
+		return u, nil
+	}
+	if !urlLike {
 		return "", fmt.Errorf("Failed to resolve module specifier %q", spec)
 	}
-	u, err := netload.Resolve(base, spec)
-	if err != nil {
-		return "", err
-	}
-	return u.String(), nil
+	return norm, nil
 }
 
 func (m *moduleLoader) LoadModule(u string) (string, error) {
