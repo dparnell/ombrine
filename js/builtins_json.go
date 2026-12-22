@@ -16,6 +16,20 @@ type jsonParser struct {
 	i     int
 	depth int
 	steps int
+	// track records a parse-tree snapshot (for the reviver's source
+	// context): after value() returns, snap describes the parsed value.
+	track bool
+	snap  *jsonSnap
+}
+
+// jsonSnap is a node of the parse tree JSON.parse hands to a reviver: the
+// parsed value, the source text of a primitive, and the children of an
+// array or object.
+type jsonSnap struct {
+	val   Value
+	src   string
+	elems []*jsonSnap
+	props map[string]*jsonSnap
 }
 
 func (p *jsonParser) fail(msg string) error {
@@ -37,12 +51,33 @@ func (p *jsonParser) ws() {
 }
 
 func (p *jsonParser) value() (Value, error) {
+	if !p.track {
+		return p.value0()
+	}
+	p.ws()
+	start := p.i
+	p.snap = nil
+	v, err := p.value0()
+	if err != nil {
+		return v, err
+	}
+	if p.snap == nil { // a primitive
+		p.snap = &jsonSnap{val: v, src: p.s[start:p.i]}
+	}
+	return v, nil
+}
+
+func (p *jsonParser) value0() (Value, error) {
 	p.steps++
 	if p.steps&0xffff == 0 {
 		if err := p.rt.checkInterrupt(); err != nil {
 			return Undefined, err
 		}
-		if err := p.rt.chargeMem(0x10000 * 32); err != nil {
+		charge := 0x10000 * 32
+		if p.track {
+			charge *= 4
+		}
+		if err := p.rt.chargeMem(charge); err != nil {
 			return Undefined, err
 		}
 	}
@@ -59,10 +94,15 @@ func (p *jsonParser) value() (Value, error) {
 		}
 		p.i++
 		o := p.rt.NewObject()
+		var osnap *jsonSnap
+		if p.track {
+			osnap = &jsonSnap{val: o.Value(), props: map[string]*jsonSnap{}}
+		}
 		p.ws()
 		if p.i < len(p.s) && p.s[p.i] == '}' {
 			p.i++
 			p.depth--
+			p.snap = osnap
 			return o.Value(), nil
 		}
 		for {
@@ -84,6 +124,9 @@ func (p *jsonParser) value() (Value, error) {
 				return Undefined, err
 			}
 			p.rt.createDataProperty(o, PropertyKey{name: k}, v)
+			if osnap != nil {
+				osnap.props[k] = p.snap // (a duplicate key keeps the last)
+			}
 			p.ws()
 			if p.i < len(p.s) && p.s[p.i] == ',' {
 				p.i++
@@ -92,6 +135,7 @@ func (p *jsonParser) value() (Value, error) {
 			if p.i < len(p.s) && p.s[p.i] == '}' {
 				p.i++
 				p.depth--
+				p.snap = osnap
 				return o.Value(), nil
 			}
 			return Undefined, p.fail("Expected ',' or '}' after property value")
@@ -103,11 +147,16 @@ func (p *jsonParser) value() (Value, error) {
 		}
 		p.i++
 		var elems []Value
+		var esnaps []*jsonSnap
 		p.ws()
 		if p.i < len(p.s) && p.s[p.i] == ']' {
 			p.i++
 			p.depth--
-			return p.rt.newArrayFromSlice(nil).Value(), nil
+			a := p.rt.newArrayFromSlice(nil).Value()
+			if p.track {
+				p.snap = &jsonSnap{val: a}
+			}
+			return a, nil
 		}
 		for {
 			v, err := p.value()
@@ -118,6 +167,9 @@ func (p *jsonParser) value() (Value, error) {
 				return Undefined, p.rt.rangeError("Invalid array length")
 			}
 			elems = append(elems, v)
+			if p.track {
+				esnaps = append(esnaps, p.snap)
+			}
 			p.ws()
 			if p.i < len(p.s) && p.s[p.i] == ',' {
 				p.i++
@@ -126,7 +178,11 @@ func (p *jsonParser) value() (Value, error) {
 			if p.i < len(p.s) && p.s[p.i] == ']' {
 				p.i++
 				p.depth--
-				return p.rt.newArrayFromSlice(elems).Value(), nil
+				a := p.rt.newArrayFromSlice(elems).Value()
+				if p.track {
+					p.snap = &jsonSnap{val: a, elems: esnaps}
+				}
+				return a, nil
 			}
 			return Undefined, p.fail("Expected ',' or ']' after array element")
 		}
@@ -284,7 +340,7 @@ func normalizeJoined(b []byte) string {
 	return wtf8.FromUTF16(wtf8.ToUTF16(string(b)))
 }
 
-func (rt *Runtime) internalize(holder *Object, k PropertyKey, reviver *Object, depth int) (Value, error) {
+func (rt *Runtime) internalize(holder *Object, k PropertyKey, reviver *Object, depth int, snap *jsonSnap) (Value, error) {
 	if depth > maxJSONDepth {
 		return Undefined, rt.rangeError("Maximum call stack size exceeded")
 	}
@@ -295,6 +351,10 @@ func (rt *Runtime) internalize(holder *Object, k PropertyKey, reviver *Object, d
 	val, err := holder.get(rt, k, holder.Value())
 	if err != nil {
 		return Undefined, err
+	}
+	// the snapshot only describes a value the reviver has not replaced
+	if snap != nil && !sameValue(snap.val, val) {
+		snap = nil
 	}
 	if val.kind == KindObject {
 		o := val.obj()
@@ -329,8 +389,18 @@ func (rt *Runtime) internalize(holder *Object, k PropertyKey, reviver *Object, d
 				}
 			}
 		}
-		for _, kk := range keys {
-			nv, err := rt.internalize(o, kk, reviver, depth+1)
+		for i, kk := range keys {
+			var cs *jsonSnap
+			if snap != nil {
+				if isArr {
+					if i < len(snap.elems) {
+						cs = snap.elems[i]
+					}
+				} else if kk.sym == nil {
+					cs = snap.props[kk.name]
+				}
+			}
+			nv, err := rt.internalize(o, kk, reviver, depth+1, cs)
 			if err != nil {
 				return Undefined, err
 			}
@@ -343,7 +413,11 @@ func (rt *Runtime) internalize(holder *Object, k PropertyKey, reviver *Object, d
 			}
 		}
 	}
-	return rt.call(reviver, holder.Value(), []Value{k.toValue(), val})
+	ctx := rt.NewObject()
+	if snap != nil && val.kind != KindObject {
+		rt.createDataProperty(ctx, wkey("source"), strVal(newFlatString(snap.src)))
+	}
+	return rt.call(reviver, holder.Value(), []Value{k.toValue(), val, ctx.Value()})
 }
 
 type jsonStringifier struct {
@@ -494,6 +568,12 @@ func (js *jsonStringifier) serialize(holder *Object, k PropertyKey, val Value) (
 	}
 	if val.kind == KindObject {
 		o := val.obj()
+		if _, ok := o.internal.(rawJSONSlot); ok {
+			if rv, ok := o.getOwnDataNoSide(wkey("rawJSON")); ok && rv.kind == KindString {
+				js.b.appendStr(rv.str())
+				return true, nil
+			}
+		}
 		switch o.class {
 		case classNumber:
 			n, err := rt.ToNumber(val)
@@ -798,7 +878,8 @@ func (rt *Runtime) initJSON() {
 		if err != nil {
 			return Undefined, err
 		}
-		p := &jsonParser{rt: rt, s: s.flat()}
+		r := arg(args, 1)
+		p := &jsonParser{rt: rt, s: s.flat(), track: r.IsCallable()}
 		v, err := p.value()
 		if err != nil {
 			return Undefined, err
@@ -807,17 +888,55 @@ func (rt *Runtime) initJSON() {
 		if p.i < len(p.s) {
 			return Undefined, p.fail("Unexpected non-whitespace character after JSON")
 		}
-		if r := arg(args, 1); r.IsCallable() {
+		if r.IsCallable() {
 			root := rt.NewObject()
 			rt.createDataProperty(root, wkey(""), v)
-			return rt.internalize(root, wkey(""), r.obj(), 0)
+			return rt.internalize(root, wkey(""), r.obj(), 0, p.snap)
 		}
 		return v, nil
 	})
 	rt.defineMethod(j, "stringify", 3, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
 		return rt.jsonStringify(arg(args, 0), arg(args, 1), arg(args, 2))
 	})
+	// JSON.rawJSON / JSON.isRawJSON (JSON.parse source text access)
+	rt.defineMethod(j, "rawJSON", 1, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		s, err := rt.argStr(args, 0)
+		if err != nil {
+			return Undefined, err
+		}
+		text := s.flat()
+		isWS := func(c byte) bool { return c == '\t' || c == '\n' || c == '\r' || c == ' ' }
+		if text == "" || isWS(text[0]) || isWS(text[len(text)-1]) {
+			return Undefined, rt.NewError(SyntaxErrorKind, "Invalid value for JSON.rawJSON")
+		}
+		if text[0] == '{' || text[0] == '[' {
+			return Undefined, rt.NewError(SyntaxErrorKind, "Invalid value for JSON.rawJSON")
+		}
+		p := &jsonParser{rt: rt, s: text}
+		if _, err := p.value(); err != nil {
+			return Undefined, err
+		}
+		if p.i < len(p.s) {
+			return Undefined, p.fail("Unexpected non-whitespace character after JSON")
+		}
+		o := rt.newObjectProto(nil)
+		o.internal = rawJSONSlot{}
+		o.setOwn(wkey("rawJSON"), strVal(s), pEnumerable)
+		o.flags |= ofNonExtensible
+		return o.Value(), nil
+	})
+	rt.defineMethod(j, "isRawJSON", 1, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		v := arg(args, 0)
+		if v.kind != KindObject {
+			return Bool(false), nil
+		}
+		_, ok := v.obj().internal.(rawJSONSlot)
+		return Bool(ok), nil
+	})
 }
+
+// rawJSONSlot marks objects created by JSON.rawJSON ([[IsRawJSON]]).
+type rawJSONSlot struct{}
 
 // JSONStringify serializes v like JSON.stringify(v).
 func (rt *Runtime) JSONStringify(v Value) (string, error) {

@@ -4,7 +4,10 @@ The engine: lexer → parser (AST with positions) → scope analysis →
 bytecode compiler → stack VM. Conformance is checked by `js/testdata/*.js`;
 the expected `.out` files were generated with Node 20, plus small polyfills
 for ES2024/2025 methods that Node 20 lacks. The test suite also includes the
-hardening tests in `hardening_test.go`.
+hardening tests in `hardening_test.go`. The test262 runner (`cmd/test262`),
+its skip list, the current numbers (99.5% of test/language and 99.2% of
+test/built-ins pass) and the remaining failure groups are documented in
+[TEST262.md](TEST262.md).
 
 ## Missing features
 - **Intl** (intl*.go) covers NumberFormat, PluralRules, DateTimeFormat,
