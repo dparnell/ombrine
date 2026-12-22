@@ -1,0 +1,1165 @@
+package js
+
+import (
+	"browser/js/syntax"
+)
+
+type bindKind uint8
+
+const (
+	bVar bindKind = iota
+	bLet
+	bConst
+	bClass
+	bParam
+	bFunc // function declaration (var-scoped at function top, lexical in blocks)
+	bCatch
+	bCallee // named function expression self binding (immutable)
+	bClassInner
+	bThis
+	bNewTarget
+	bArguments
+	bPrivate // private name (#x)
+	bHidden  // compiler-internal (class field keys, private methods)
+	bImport  // module import binding (indirect, immutable)
+)
+
+type locKind uint8
+
+const (
+	locNone locKind = iota
+	locReg
+	locArg
+	locEnv
+	locImport // module import cell (index into the module's import table)
+)
+
+type binding struct {
+	name     string
+	kind     bindKind
+	scope    *scope
+	captured bool
+	loc      locKind
+	index    int
+	declEnd  int // source offset after which the binding is initialized
+	paramIdx int
+	needsTDZ bool
+}
+
+func (b *binding) isLexical() bool {
+	switch b.kind {
+	case bLet, bConst, bClass, bClassInner:
+		return true
+	}
+	return false
+}
+
+func (b *binding) isConst() bool {
+	return b.kind == bConst || b.kind == bClassInner || b.kind == bCallee || b.kind == bImport
+}
+
+type scopeKind uint8
+
+const (
+	scFunction scopeKind = iota
+	scBlock
+	scCatch
+	scClass
+	scWith
+	scScript
+	scEval
+	scSwitch
+)
+
+type scope struct {
+	kind       scopeKind
+	parent     *scope
+	fs         *funcScope
+	names      map[string]*binding
+	order      []*binding
+	dynamic    bool
+	hasEnv     bool
+	desc       *scopeDesc
+	descIdx    int
+	envSize    int
+	funcDecls  []*syntax.Function // hoisted function declarations to instantiate on entry
+	annexB     []*syntax.Function // block functions also assigned to var scope
+	evalTarget bool               // sloppy eval may add vars here
+}
+
+type funcScope struct {
+	node       *syntax.Function
+	parent     *funcScope
+	top        *scope
+	strict     bool
+	arrow      bool
+	isScript   bool
+	isEval     bool
+	isModule   bool // module body (synthetic function)
+	hasEval    bool // contains a direct eval call (own body)
+	thisB      *binding
+	ntB        *binding
+	argsB      *binding
+	mappedArgs bool
+	calleeB    *binding
+	derived    bool
+	classCtor  bool
+	usesThis   bool
+	usesArgs   bool
+	usesSuper  bool
+	// script-level declarations (global)
+	globalVars    []string
+	globalFuncs   []*syntax.Function
+	globalLets    []string
+	globalConsts  []string
+	globalClasses []string
+	evalVars      []string // sloppy eval: vars declared into caller
+	evalFuncs     []*syntax.Function
+	fieldInit     bool // synthetic class field initializer / static block
+	class         *syntax.Class
+}
+
+// analysis holds the results of scope analysis.
+type analysis struct {
+	scopes   map[syntax.Node]*scope
+	funcs    map[*syntax.Function]*funcScope
+	classes  map[*syntax.Class]*classInfo
+	strict   bool
+	errs     []*syntax.Error
+	src      *syntax.Source
+	evalOpts *evalContext
+}
+
+type classInfo struct {
+	scope       *scope
+	fieldInit   *syntax.Function // synthetic instance field initializer
+	staticInit  *syntax.Function // synthetic static initializer
+	fieldKeys   map[*syntax.ClassMember]*binding
+	privMethods map[*syntax.ClassMember]*binding
+	privNames   map[string]*binding
+	brand       *binding
+}
+
+type resolution struct {
+	b       *binding
+	crossFn bool
+	dynamic bool // must look up by name at runtime
+	global  bool
+}
+
+type analyzer struct {
+	a     *analysis
+	scope *scope
+	fs    *funcScope
+	// module analysis: the synthetic function wrapping the module body
+	moduleFunc *syntax.Function
+	moduleInfo *syntax.ModuleInfo
+}
+
+func newAnalysis(src *syntax.Source) *analysis {
+	return &analysis{
+		scopes:  map[syntax.Node]*scope{},
+		funcs:   map[*syntax.Function]*funcScope{},
+		classes: map[*syntax.Class]*classInfo{},
+		src:     src,
+	}
+}
+
+func (an *analyzer) errorf(pos int, msg string) {
+	line, col := an.a.src.Position(pos)
+	panic(&syntax.Error{Msg: msg, File: an.a.src.Name, Pos: pos, Line: line, Col: col})
+}
+
+func (an *analyzer) pushScope(kind scopeKind, node syntax.Node) *scope {
+	s := &scope{kind: kind, parent: an.scope, fs: an.fs, names: map[string]*binding{}}
+	if node != nil {
+		an.a.scopes[node] = s
+	}
+	an.scope = s
+	return s
+}
+
+func (an *analyzer) popScope() { an.scope = an.scope.parent }
+
+func (an *analyzer) declare(s *scope, name string, kind bindKind, pos int) *binding {
+	if b, ok := s.names[name]; ok {
+		// redeclaration rules
+		lex := func(k bindKind) bool {
+			return k == bLet || k == bConst || k == bClass || k == bImport
+		}
+		if lex(kind) || lex(b.kind) {
+			if !(b.kind == bParam && kind == bVar) {
+				an.errorf(pos, "Identifier '"+name+"' has already been declared")
+			}
+		}
+		if s.kind != scFunction && s.kind != scScript && s.kind != scEval && (kind == bFunc && b.kind == bFunc) && an.fs.strict {
+			an.errorf(pos, "Identifier '"+name+"' has already been declared")
+		}
+		if kind == bFunc && (b.kind == bVar || b.kind == bParam || b.kind == bFunc) {
+			b.kind = bFunc
+			if b.kind == bParam {
+				b.kind = bParam
+			}
+		}
+		if kind == bCatch {
+			return b
+		}
+		return b
+	}
+	b := &binding{name: name, kind: kind, scope: s, declEnd: pos}
+	s.names[name] = b
+	s.order = append(s.order, b)
+	return b
+}
+
+// varScope returns the nearest var-declaration target scope.
+func (an *analyzer) varScope() *scope {
+	for s := an.scope; s != nil; s = s.parent {
+		if s.kind == scFunction || s.kind == scScript || s.kind == scEval {
+			return s
+		}
+	}
+	return nil
+}
+
+// ---- entry points ----
+
+func analyzeProgram(prog *syntax.Program, ec *evalContext) (a *analysis, err error) {
+	a = newAnalysis(prog.Source)
+	a.strict = prog.Strict
+	a.evalOpts = ec
+	an := &analyzer{a: a}
+	defer func() {
+		if r := recover(); r != nil {
+			if e, ok := r.(*syntax.Error); ok {
+				err = e
+				return
+			}
+			panic(r)
+		}
+	}()
+	fs := &funcScope{isScript: ec == nil, isEval: ec != nil, strict: prog.Strict}
+	an.fs = fs
+	kind := scScript
+	if ec != nil {
+		kind = scEval
+	}
+	top := an.pushScope(kind, prog)
+	fs.top = top
+	if ec != nil {
+		if ec.strict || prog.Strict {
+			fs.strict = true
+		}
+		top.dynamic = true
+		// eval code: `this`, `new.target` come from the frame (passed by the caller)
+	}
+	an.hoistDeclarations(prog.Body, top, true)
+	an.stmts(prog.Body)
+	an.popScope()
+	return a, nil
+}
+
+// hoistDeclarations declares var/function/lexical names for a function or
+// script body (top level).
+func (an *analyzer) hoistDeclarations(body []syntax.Stmt, s *scope, isTop bool) {
+	fs := an.fs
+	globalLevel := (s.kind == scScript) || (s.kind == scEval && !fs.strict)
+	// vars (recursively, not into functions)
+	var vars []*syntax.Identifier
+	for _, st := range body {
+		collectVars(st, &vars)
+	}
+	for _, id := range vars {
+		if globalLevel {
+			if s.kind == scScript {
+				fs.globalVars = appendUnique(fs.globalVars, id.Name)
+			} else {
+				fs.evalVars = appendUnique(fs.evalVars, id.Name)
+			}
+			continue
+		}
+		an.declare(s, id.Name, bVar, id.Start)
+	}
+	// top-level function declarations and lexical declarations
+	for _, st := range body {
+		switch d := st.(type) {
+		case *syntax.FunctionDecl:
+			name := d.Func.Name.Name
+			if globalLevel {
+				if s.kind == scScript {
+					for _, l := range fs.globalLets {
+						if l == name {
+							an.errorf(d.Func.Name.Start, "Identifier '"+name+"' has already been declared")
+						}
+					}
+					fs.globalFuncs = append(fs.globalFuncs, d.Func)
+					fs.globalVars = appendUnique(fs.globalVars, name)
+				} else {
+					fs.evalFuncs = append(fs.evalFuncs, d.Func)
+					fs.evalVars = appendUnique(fs.evalVars, name)
+				}
+				continue
+			}
+			an.declare(s, name, bFunc, d.Func.Name.Start)
+			s.funcDecls = append(s.funcDecls, d.Func)
+		case *syntax.VarDecl:
+			if d.Kind == "var" {
+				continue
+			}
+			k := bLet
+			if d.Kind == "const" {
+				k = bConst
+			}
+			for _, dd := range d.Decls {
+				syntax.BoundNames(dd.Target, func(id *syntax.Identifier) {
+					if s.kind == scScript {
+						an.declareGlobalLex(id, d.Kind == "const")
+						return
+					}
+					b := an.declare(s, id.Name, k, id.Start)
+					b.declEnd = dd.End
+				})
+			}
+		case *syntax.ClassDecl:
+			id := d.Class.Name
+			if s.kind == scScript {
+				an.declareGlobalLex(id, false)
+				fs.globalClasses = append(fs.globalClasses, id.Name)
+				continue
+			}
+			b := an.declare(s, id.Name, bClass, id.Start)
+			b.declEnd = d.End
+		}
+	}
+	if s.kind == scScript {
+		// lexical vs var conflicts
+		for _, v := range fs.globalVars {
+			for _, l := range fs.globalLets {
+				if v == l {
+					an.errorf(0, "Identifier '"+v+"' has already been declared")
+				}
+			}
+			for _, l := range fs.globalConsts {
+				if v == l {
+					an.errorf(0, "Identifier '"+v+"' has already been declared")
+				}
+			}
+		}
+	}
+}
+
+func (an *analyzer) declareGlobalLex(id *syntax.Identifier, isConst bool) {
+	fs := an.fs
+	for _, n := range fs.globalLets {
+		if n == id.Name {
+			an.errorf(id.Start, "Identifier '"+id.Name+"' has already been declared")
+		}
+	}
+	for _, n := range fs.globalConsts {
+		if n == id.Name {
+			an.errorf(id.Start, "Identifier '"+id.Name+"' has already been declared")
+		}
+	}
+	if isConst {
+		fs.globalConsts = append(fs.globalConsts, id.Name)
+	} else {
+		fs.globalLets = append(fs.globalLets, id.Name)
+	}
+}
+
+func appendUnique(list []string, s string) []string {
+	for _, x := range list {
+		if x == s {
+			return list
+		}
+	}
+	return append(list, s)
+}
+
+// collectVars collects var-declared names (not entering functions).
+func collectVars(st syntax.Stmt, out *[]*syntax.Identifier) {
+	switch s := st.(type) {
+	case *syntax.VarDecl:
+		if s.Kind == "var" {
+			for _, d := range s.Decls {
+				syntax.BoundNames(d.Target, func(id *syntax.Identifier) { *out = append(*out, id) })
+			}
+		}
+	case *syntax.BlockStmt:
+		for _, x := range s.Body {
+			collectVars(x, out)
+		}
+	case *syntax.IfStmt:
+		collectVars(s.Then, out)
+		if s.Else != nil {
+			collectVars(s.Else, out)
+		}
+	case *syntax.ForStmt:
+		if vd, ok := s.Init.(*syntax.VarDecl); ok {
+			collectVars(vd, out)
+		}
+		collectVars(s.Body, out)
+	case *syntax.ForInStmt:
+		if vd, ok := s.Left.(*syntax.VarDecl); ok {
+			collectVars(vd, out)
+		}
+		collectVars(s.Body, out)
+	case *syntax.ForOfStmt:
+		if vd, ok := s.Left.(*syntax.VarDecl); ok {
+			collectVars(vd, out)
+		}
+		collectVars(s.Body, out)
+	case *syntax.WhileStmt:
+		collectVars(s.Body, out)
+	case *syntax.DoWhileStmt:
+		collectVars(s.Body, out)
+	case *syntax.TryStmt:
+		collectVars(s.Block, out)
+		if s.Handler != nil {
+			collectVars(s.Handler, out)
+		}
+		if s.Finalizer != nil {
+			collectVars(s.Finalizer, out)
+		}
+	case *syntax.SwitchStmt:
+		for _, c := range s.Cases {
+			for _, x := range c.Body {
+				collectVars(x, out)
+			}
+		}
+	case *syntax.LabeledStmt:
+		collectVars(s.Body, out)
+	case *syntax.WithStmt:
+		collectVars(s.Body, out)
+	}
+}
+
+// hoistBlock declares lexical names in a block scope.
+func (an *analyzer) hoistBlock(body []syntax.Stmt, s *scope) {
+	for _, st := range body {
+		an.hoistBlockStmt(st, s)
+	}
+}
+
+func (an *analyzer) hoistBlockStmt(st syntax.Stmt, s *scope) {
+	switch d := st.(type) {
+	case *syntax.FunctionDecl:
+		name := d.Func.Name.Name
+		if existing, ok := s.names[name]; ok && existing.kind == bFunc && !an.fs.strict && !d.Func.Async && !d.Func.Generator {
+			// sloppy duplicate block function: last wins
+			for i, f := range s.funcDecls {
+				if f.Name.Name == name {
+					s.funcDecls[i] = d.Func
+				}
+			}
+			return
+		}
+		an.declare(s, name, bFunc, d.Func.Name.Start)
+		s.funcDecls = append(s.funcDecls, d.Func)
+		if !an.fs.strict && !d.Func.Async && !d.Func.Generator {
+			// Annex B.3.3: also var-declare in function scope if no conflict
+			if an.annexBAllowed(name, s) {
+				vs := an.varScope()
+				if vs.kind == scScript {
+					an.fs.globalVars = appendUnique(an.fs.globalVars, name)
+				} else if vs.kind == scEval && !an.fs.strict {
+					an.fs.evalVars = appendUnique(an.fs.evalVars, name)
+				} else if _, ok := vs.names[name]; !ok {
+					an.declare(vs, name, bVar, d.Func.Name.Start)
+				}
+				s.annexB = append(s.annexB, d.Func)
+			}
+		}
+	case *syntax.VarDecl:
+		if d.Kind == "var" {
+			return
+		}
+		k := bLet
+		if d.Kind == "const" {
+			k = bConst
+		}
+		for _, dd := range d.Decls {
+			syntax.BoundNames(dd.Target, func(id *syntax.Identifier) {
+				b := an.declare(s, id.Name, k, id.Start)
+				b.declEnd = dd.End
+			})
+		}
+	case *syntax.ClassDecl:
+		b := an.declare(s, d.Class.Name.Name, bClass, d.Class.Name.Start)
+		b.declEnd = d.End
+	case *syntax.LabeledStmt:
+		// labelled function declarations in blocks
+		if fd, ok := d.Body.(*syntax.FunctionDecl); ok {
+			an.hoistBlockStmt(fd, s)
+		}
+	}
+}
+
+// annexBAllowed checks no lexical binding of name exists between the block
+// and the var scope (exclusive of the block itself).
+func (an *analyzer) annexBAllowed(name string, block *scope) bool {
+	for s := block.parent; s != nil; s = s.parent {
+		if b, ok := s.names[name]; ok {
+			if b.isLexical() || b.kind == bCatch && false {
+				return false
+			}
+			if s.kind == scFunction {
+				return b.kind != bParam || true
+			}
+		}
+		if s.kind == scFunction || s.kind == scScript || s.kind == scEval {
+			if s.kind == scScript {
+				for _, l := range an.fs.globalLets {
+					if l == name {
+						return false
+					}
+				}
+				for _, l := range an.fs.globalConsts {
+					if l == name {
+						return false
+					}
+				}
+			}
+			return true
+		}
+	}
+	return true
+}
+
+// ---- resolution ----
+
+// resolveIn finds name starting at scope s.
+func resolveIn(s *scope, name string) resolution {
+	var r resolution
+	startFs := s.fs
+	for ; s != nil; s = s.parent {
+		if s.kind == scWith {
+			r.dynamic = true
+			return r
+		}
+		if b, ok := s.names[name]; ok {
+			r.b = b
+			r.crossFn = b.scope.fs != startFs
+			return r
+		}
+		// implicit `arguments` of non-arrow functions
+		if s.kind == scFunction && name == "arguments" && !s.fs.arrow && !s.fs.fieldInit && !s.fs.isModule {
+			fs := s.fs
+			if fs.argsB == nil {
+				fs.argsB = &binding{name: "arguments", kind: bArguments, scope: s}
+				s.names["arguments"] = fs.argsB
+				s.order = append(s.order, fs.argsB)
+			}
+			r.b = fs.argsB
+			r.crossFn = fs != startFs
+			return r
+		}
+		if s.evalTarget || s.kind == scEval {
+			// a sloppy direct eval may introduce this name dynamically
+			r.dynamic = true
+			return r
+		}
+	}
+	r.global = true
+	return r
+}
+
+func (an *analyzer) ref(name string) resolution {
+	r := resolveIn(an.scope, name)
+	if r.b != nil && (r.crossFn || r.b.scope.dynamic) {
+		r.b.captured = true
+	}
+	return r
+}
+
+// markDynamic marks s and all ancestors as needing runtime name lookup.
+func markDynamic(s *scope) {
+	for ; s != nil; s = s.parent {
+		s.dynamic = true
+	}
+}
+
+// thisProvider returns the nearest non-arrow function scope.
+func (an *analyzer) thisProvider() *funcScope {
+	fs := an.fs
+	for fs != nil && fs.arrow {
+		fs = fs.parent
+	}
+	return fs
+}
+
+func (an *analyzer) useThis() {
+	p := an.thisProvider()
+	if p == nil {
+		return
+	}
+	if p != an.fs || p.derived || p.hasEval {
+		if p.thisB == nil {
+			p.thisB = &binding{name: "this", kind: bThis, scope: p.top}
+			p.top.order = append(p.top.order, p.thisB)
+		}
+		if p != an.fs {
+			p.thisB.captured = true
+		}
+	}
+	p.usesThis = true
+}
+
+func (an *analyzer) useNewTarget() {
+	p := an.thisProvider()
+	if p == nil || p == an.fs {
+		return
+	}
+	if p.ntB == nil {
+		p.ntB = &binding{name: "new.target", kind: bNewTarget, scope: p.top}
+		p.top.order = append(p.top.order, p.ntB)
+	}
+	p.ntB.captured = true
+}
+
+// ---- walking ----
+
+func (an *analyzer) stmts(list []syntax.Stmt) {
+	for _, s := range list {
+		an.stmt(s)
+	}
+}
+
+func (an *analyzer) stmt(st syntax.Stmt) {
+	switch s := st.(type) {
+	case *syntax.VarDecl:
+		for _, d := range s.Decls {
+			an.pattern(d.Target)
+			if d.Init != nil {
+				an.expr(d.Init)
+			}
+		}
+	case *syntax.FunctionDecl:
+		an.function(s.Func)
+	case *syntax.ClassDecl:
+		an.class(s.Class)
+	case *syntax.ExprStmt:
+		an.expr(s.X)
+	case *syntax.ExportDefaultExpr:
+		an.expr(s.X)
+	case *syntax.BlockStmt:
+		bs := an.pushScope(scBlock, s)
+		an.hoistBlock(s.Body, bs)
+		an.stmts(s.Body)
+		an.popScope()
+	case *syntax.EmptyStmt, *syntax.DebuggerStmt:
+	case *syntax.IfStmt:
+		an.expr(s.Test)
+		an.stmt(s.Then)
+		if s.Else != nil {
+			an.stmt(s.Else)
+		}
+	case *syntax.ForStmt:
+		ls := an.pushScope(scBlock, s)
+		if vd, ok := s.Init.(*syntax.VarDecl); ok && vd.Kind != "var" {
+			an.hoistBlockStmt(vd, ls)
+		}
+		if s.Init != nil {
+			switch x := s.Init.(type) {
+			case *syntax.VarDecl:
+				an.stmt(x)
+			case syntax.Expr:
+				an.expr(x)
+			}
+		}
+		if s.Test != nil {
+			an.expr(s.Test)
+		}
+		if s.Update != nil {
+			an.expr(s.Update)
+		}
+		an.stmt(s.Body)
+		an.popScope()
+	case *syntax.ForInStmt:
+		an.forInOf(s, s.Left, s.Right, s.Body)
+	case *syntax.ForOfStmt:
+		an.forInOf(s, s.Left, s.Right, s.Body)
+	case *syntax.WhileStmt:
+		an.expr(s.Test)
+		an.stmt(s.Body)
+	case *syntax.DoWhileStmt:
+		an.stmt(s.Body)
+		an.expr(s.Test)
+	case *syntax.ReturnStmt:
+		if s.X != nil {
+			an.expr(s.X)
+		}
+	case *syntax.BreakStmt, *syntax.ContinueStmt:
+	case *syntax.ThrowStmt:
+		an.expr(s.X)
+	case *syntax.TryStmt:
+		an.stmt(s.Block)
+		if s.Handler != nil {
+			cs := an.pushScope(scCatch, s)
+			if s.Param != nil {
+				syntax.BoundNames(s.Param, func(id *syntax.Identifier) {
+					an.declare(cs, id.Name, bCatch, id.Start)
+				})
+				an.pattern(s.Param)
+			}
+			an.stmt(s.Handler)
+			an.popScope()
+		}
+		if s.Finalizer != nil {
+			an.stmt(s.Finalizer)
+		}
+	case *syntax.SwitchStmt:
+		an.expr(s.Disc)
+		ss := an.pushScope(scSwitch, s)
+		for _, c := range s.Cases {
+			an.hoistBlock(c.Body, ss)
+		}
+		for _, b := range ss.order {
+			b.needsTDZ = true
+		}
+		for _, c := range s.Cases {
+			if c.Test != nil {
+				an.expr(c.Test)
+			}
+			an.stmts(c.Body)
+		}
+		an.popScope()
+	case *syntax.LabeledStmt:
+		an.stmt(s.Body)
+	case *syntax.WithStmt:
+		an.expr(s.Object)
+		markDynamic(an.scope)
+		an.pushScope(scWith, s)
+		an.stmt(s.Body)
+		an.popScope()
+	default:
+		panic("analyzer: unknown statement")
+	}
+}
+
+func (an *analyzer) forInOf(node syntax.Node, left syntax.Node, right syntax.Expr, body syntax.Stmt) {
+	ls := an.pushScope(scBlock, node)
+	if vd, ok := left.(*syntax.VarDecl); ok && vd.Kind != "var" {
+		for _, d := range vd.Decls {
+			syntax.BoundNames(d.Target, func(id *syntax.Identifier) {
+				k := bLet
+				if vd.Kind == "const" {
+					k = bConst
+				}
+				b := an.declare(ls, id.Name, k, id.Start)
+				b.declEnd = d.End
+			})
+		}
+	}
+	// TDZ scope for right-hand side: names are in TDZ
+	an.expr(right)
+	switch l := left.(type) {
+	case *syntax.VarDecl:
+		an.stmt(l)
+	case syntax.Pattern:
+		an.pattern(l)
+	}
+	an.stmt(body)
+	an.popScope()
+}
+
+func (an *analyzer) pattern(p syntax.Pattern) {
+	switch x := p.(type) {
+	case *syntax.Identifier:
+		an.ref(x.Name)
+	case *syntax.MemberExpr:
+		an.expr(x)
+	case *syntax.SuperMember:
+		an.expr(x)
+	case *syntax.AssignPattern:
+		an.pattern(x.Target)
+		an.expr(x.Default)
+	case *syntax.ArrayPattern:
+		for _, e := range x.Elems {
+			if e != nil {
+				an.pattern(e)
+			}
+		}
+		if x.Rest != nil {
+			an.pattern(x.Rest)
+		}
+	case *syntax.ObjectPattern:
+		for _, pr := range x.Props {
+			if pr.Computed {
+				an.expr(pr.Key)
+			}
+			an.pattern(pr.Value)
+		}
+		if x.Rest != nil {
+			an.pattern(x.Rest)
+		}
+	}
+}
+
+func (an *analyzer) exprs(list []syntax.Expr) {
+	for _, e := range list {
+		if e != nil {
+			an.expr(e)
+		}
+	}
+}
+
+func (an *analyzer) expr(e syntax.Expr) {
+	switch x := e.(type) {
+	case nil:
+	case *syntax.Identifier:
+		an.ref(x.Name)
+	case *syntax.NumberLiteral, *syntax.StringLiteral, *syntax.BigIntLiteral, *syntax.BooleanLiteral,
+		*syntax.NullLiteral, *syntax.RegExpLiteral:
+	case *syntax.PrivateName:
+	case *syntax.TemplateLiteral:
+		an.exprs(x.Exprs)
+	case *syntax.TaggedTemplate:
+		an.expr(x.Tag)
+		an.exprs(x.Quasi.Exprs)
+	case *syntax.ArrayLiteral:
+		an.exprs(x.Elems)
+	case *syntax.ObjectLiteral:
+		for _, p := range x.Props {
+			if p.Computed {
+				an.expr(p.Key)
+			}
+			if p.Value != nil {
+				an.expr(p.Value)
+			}
+		}
+	case *syntax.FunctionExpr:
+		an.function(x.Func)
+	case *syntax.ArrowFunction:
+		an.function(x.Func)
+	case *syntax.ClassExpr:
+		an.class(x.Class)
+	case *syntax.ThisExpr:
+		an.useThis()
+	case *syntax.SuperMember:
+		an.useThis()
+		an.thisProvider().usesSuper = true
+		if x.Computed {
+			an.expr(x.Property)
+		}
+	case *syntax.SuperCall:
+		an.useThis()
+		an.useNewTarget()
+		an.exprs(x.Args)
+	case *syntax.NewTarget:
+		an.useNewTarget()
+	case *syntax.ImportCall:
+		an.expr(x.X)
+		if x.Options != nil {
+			an.expr(x.Options)
+		}
+	case *syntax.ImportMeta:
+	case *syntax.UnaryExpr:
+		an.expr(x.X)
+	case *syntax.UpdateExpr:
+		an.expr(x.X)
+	case *syntax.BinaryExpr:
+		an.expr(x.L)
+		an.expr(x.R)
+	case *syntax.LogicalExpr:
+		an.expr(x.L)
+		an.expr(x.R)
+	case *syntax.PrivateInExpr:
+		an.expr(x.Right)
+	case *syntax.AssignExpr:
+		an.pattern(x.Target)
+		an.expr(x.Value)
+	case *syntax.CondExpr:
+		an.expr(x.Test)
+		an.expr(x.Then)
+		an.expr(x.Else)
+	case *syntax.CallExpr:
+		if id, ok := x.Callee.(*syntax.Identifier); ok && id.Name == "eval" && !x.Optional {
+			// direct eval: everything visible must be addressable by name
+			an.fs.hasEval = true
+			markDynamic(an.scope)
+			if vs := an.varScope(); vs != nil && !an.fs.strict {
+				vs.evalTarget = true
+			}
+			an.useThis()
+			p := an.thisProvider()
+			if p != nil && !p.isScript && !p.arrow && !p.isEval {
+				// arguments and new.target must be materialized for eval code
+				resolveIn(p.top, "arguments")
+				if p.argsB != nil {
+					p.argsB.captured = true
+				}
+				if p.ntB == nil {
+					p.ntB = &binding{name: "new.target", kind: bNewTarget, scope: p.top}
+					p.top.order = append(p.top.order, p.ntB)
+				}
+				p.ntB.captured = true
+			}
+		}
+		an.expr(x.Callee)
+		an.exprs(x.Args)
+	case *syntax.NewExpr:
+		an.expr(x.Callee)
+		an.exprs(x.Args)
+	case *syntax.MemberExpr:
+		an.expr(x.Object)
+		if x.Computed {
+			an.expr(x.Property)
+		}
+	case *syntax.OptionalChain:
+		an.expr(x.X)
+	case *syntax.SequenceExpr:
+		an.exprs(x.List)
+	case *syntax.SpreadElement:
+		an.expr(x.X)
+	case *syntax.YieldExpr:
+		an.expr(x.X)
+	case *syntax.AwaitExpr:
+		an.expr(x.X)
+	case *syntax.ParenExpr:
+		an.expr(x.X)
+	case *syntax.ObjectPattern, *syntax.ArrayPattern, *syntax.AssignPattern:
+		an.pattern(x.(syntax.Pattern))
+	default:
+		panic("analyzer: unknown expression")
+	}
+}
+
+// function analyzes a nested function.
+func (an *analyzer) function(f *syntax.Function) {
+	saveScope, saveFs := an.scope, an.fs
+	fs := &funcScope{node: f, parent: an.fs, strict: f.Strict, arrow: f.Kind == syntax.FuncArrow}
+	fs.derived = f.Kind == syntax.FuncDerivedConstructor
+	fs.classCtor = f.Kind == syntax.FuncClassConstructor || fs.derived
+	fs.fieldInit = f.Kind == syntax.FuncClassFieldInit || f.Kind == syntax.FuncStaticBlock
+	an.a.funcs[f] = fs
+	an.fs = fs
+	top := an.pushScope(scFunction, f)
+	fs.top = top
+	if f == an.moduleFunc && f != nil {
+		fs.isModule = true
+		an.declareModuleBindings(top, f)
+	}
+	if fs.derived {
+		fs.thisB = &binding{name: "this", kind: bThis, scope: top}
+		top.order = append(top.order, fs.thisB)
+	}
+	// parameters
+	for i, p := range f.Params {
+		syntax.BoundNames(p, func(id *syntax.Identifier) {
+			b := an.declare(top, id.Name, bParam, id.Start)
+			b.paramIdx = i
+			b.kind = bParam
+			if _, simple := p.(*syntax.Identifier); !simple {
+				b.paramIdx = -1
+			}
+		})
+	}
+	if f.Rest != nil {
+		syntax.BoundNames(f.Rest, func(id *syntax.Identifier) {
+			b := an.declare(top, id.Name, bParam, id.Start)
+			b.paramIdx = -1
+		})
+	}
+	an.hoistDeclarations(f.Body, top, true)
+	// callee binding for named function expressions
+	if f.IsExpr && f.Name != nil && f.Kind == syntax.FuncNormal {
+		if _, ok := top.names[f.Name.Name]; !ok {
+			fs.calleeB = an.declare(top, f.Name.Name, bCallee, f.Name.Start)
+		}
+	}
+	// default parameter expressions and patterns
+	for _, p := range f.Params {
+		an.pattern(p)
+	}
+	if f.Rest != nil {
+		an.pattern(f.Rest)
+	}
+	if f.ExprBody != nil {
+		an.expr(f.ExprBody)
+	} else {
+		an.stmts(f.Body)
+	}
+	if fs.isModule {
+		an.finishModule(top)
+	}
+	if fs.argsB != nil && !fs.strict && f.SimpleParams && !fs.arrow {
+		// mapped arguments object: parameters live in the environment
+		for _, p := range f.Params {
+			if id, ok := p.(*syntax.Identifier); ok {
+				if b := top.names[id.Name]; b != nil && b.kind == bParam {
+					b.captured = true
+				}
+			}
+		}
+		fs.mappedArgs = true
+	}
+	an.popScope()
+	an.scope, an.fs = saveScope, saveFs
+}
+
+// class analyzes a class definition. Field initializers and static blocks are
+// wrapped into synthetic functions.
+func (an *analyzer) class(c *syntax.Class) {
+	ci := &classInfo{fieldKeys: map[*syntax.ClassMember]*binding{}, privMethods: map[*syntax.ClassMember]*binding{}, privNames: map[string]*binding{}}
+	an.a.classes[c] = ci
+	cs := an.pushScope(scClass, c)
+	ci.scope = cs
+	if c.Name != nil {
+		b := an.declare(cs, c.Name.Name, bClassInner, c.Name.Start)
+		b.declEnd = c.End
+		b.needsTDZ = true
+	}
+	// private names
+	for _, m := range c.Members {
+		if pn, ok := m.Key.(*syntax.PrivateName); ok {
+			if _, ok := ci.privNames[pn.Name]; !ok {
+				b := an.declare(cs, "#"+pn.Name, bPrivate, pn.Start)
+				b.captured = true
+				ci.privNames[pn.Name] = b
+			}
+			if m.Kind != syntax.MemberField {
+				b := an.declare(cs, "%pm"+itoa(len(ci.privMethods))+"#"+pn.Name, bHidden, pn.Start)
+				b.captured = true
+				ci.privMethods[m] = b
+			}
+		}
+		if m.Kind == syntax.MemberField && m.Computed {
+			b := an.declare(cs, "%fk"+itoa(len(ci.fieldKeys)), bHidden, m.Start)
+			b.captured = true
+			ci.fieldKeys[m] = b
+		}
+	}
+	if c.Super != nil {
+		an.expr(c.Super)
+	}
+	// synthesize field initializer functions
+	var inst, stat []*syntax.ClassMember
+	hasInstPriv := false
+	for _, m := range c.Members {
+		if m.Computed {
+			an.expr(m.Key)
+		}
+		switch m.Kind {
+		case syntax.MemberField:
+			if m.Static {
+				stat = append(stat, m)
+			} else {
+				inst = append(inst, m)
+			}
+		case syntax.MemberStaticBlock:
+			stat = append(stat, m)
+		default:
+			if _, ok := m.Key.(*syntax.PrivateName); ok && !m.Static {
+				hasInstPriv = true
+			}
+		}
+	}
+	if len(inst) > 0 || hasInstPriv {
+		ci.fieldInit = &syntax.Function{Kind: syntax.FuncClassFieldInit, Strict: true, SimpleParams: true, Source: c.Source, Class: c, Span: c.Span}
+		an.fieldFunction(ci.fieldInit, inst)
+	}
+	if len(stat) > 0 {
+		ci.staticInit = &syntax.Function{Kind: syntax.FuncClassFieldInit, Strict: true, SimpleParams: true, Source: c.Source, Class: c, Span: c.Span}
+		an.fieldFunction(ci.staticInit, stat)
+	}
+	// methods and constructor
+	for _, m := range c.Members {
+		if m.Kind != syntax.MemberField && m.Kind != syntax.MemberStaticBlock && m.Func != nil {
+			an.function(m.Func)
+		}
+	}
+	if c.Ctor != nil {
+		an.function(c.Ctor)
+	}
+	an.popScope()
+}
+
+// fieldFunction analyzes field initializers as the body of a synthetic method.
+func (an *analyzer) fieldFunction(f *syntax.Function, members []*syntax.ClassMember) {
+	saveScope, saveFs := an.scope, an.fs
+	fs := &funcScope{node: f, parent: an.fs, strict: true, fieldInit: true}
+	an.a.funcs[f] = fs
+	an.fs = fs
+	top := an.pushScope(scFunction, f)
+	fs.top = top
+	for _, m := range members {
+		if m.Kind == syntax.MemberStaticBlock {
+			// static block: its own function
+			an.function(m.Func)
+			continue
+		}
+		if m.Init != nil {
+			an.expr(m.Init)
+		}
+	}
+	an.popScope()
+	an.scope, an.fs = saveScope, saveFs
+}
+
+func itoa(i int) string {
+	if i == 0 {
+		return "0"
+	}
+	var b [20]byte
+	n := len(b)
+	for i > 0 {
+		n--
+		b[n] = byte('0' + i%10)
+		i /= 10
+	}
+	return string(b[n:])
+}
+
+// ---- modules ----
+
+// analyzeModule analyzes module code: the body is treated as the body of
+// a synthetic strict (possibly async) function whose top-level bindings all
+// live in the module environment.
+func analyzeModule(prog *syntax.Program, f *syntax.Function) (a *analysis, err error) {
+	a = newAnalysis(prog.Source)
+	a.strict = true
+	an := &analyzer{a: a, moduleFunc: f, moduleInfo: prog.Module}
+	defer func() {
+		if r := recover(); r != nil {
+			if e, ok := r.(*syntax.Error); ok {
+				err = e
+				return
+			}
+			panic(r)
+		}
+	}()
+	// an outer script scope provides global name resolution
+	fs := &funcScope{isScript: true, strict: true}
+	an.fs = fs
+	top := an.pushScope(scScript, prog)
+	fs.top = top
+	an.function(f)
+	an.popScope()
+	return a, nil
+}
+
+func (an *analyzer) declareModuleBindings(top *scope, f *syntax.Function) {
+	for i, ie := range an.moduleInfo.Imports {
+		b := an.declare(top, ie.LocalName, bImport, ie.Pos)
+		b.paramIdx = i
+	}
+	for _, st := range f.Body {
+		if ed, ok := st.(*syntax.ExportDefaultExpr); ok {
+			an.declare(top, syntax.DefaultBinding, bConst, ed.Start)
+		}
+	}
+}
+
+func (an *analyzer) finishModule(top *scope) {
+	for _, e := range an.moduleInfo.LocalExports {
+		if top.names[e.LocalName] == nil {
+			an.errorf(e.Pos, "Export '"+e.LocalName+"' is not defined in module")
+		}
+	}
+	for _, b := range top.order {
+		if b.kind != bImport {
+			b.captured = true
+		}
+	}
+}

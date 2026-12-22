@@ -1,0 +1,33 @@
+var m = new Map(); m.set("a", 1).set(NaN, "nan").set(0, "zero"); print(m.size, m.get(NaN), m.get(-0), m.has("a"), m.delete("a"), m.size, [...m.keys()].join());
+var it = m.entries(); m.set("late", 1); var ks = []; for (const [k] of m) { ks.push(String(k)); if (k === 0) m.delete("late"); } print(ks.join());
+var s = new Set([1, 2, 2, 3]); print(s.size, s.has(2), [...s].join(), [...s.entries()][0].join(), s.add(4) === s);
+var sa = new Set([1, 2, 3]), sb = new Set([2, 3, 4]); print([...sa.union(sb)].join(), [...sa.intersection(sb)].join(), [...sa.difference(sb)].join(), [...sa.symmetricDifference(sb)].join(), sa.isSubsetOf(sb), new Set([2]).isSubsetOf(sa));
+var wm = new WeakMap(); var key = {}; wm.set(key, "v"); print(wm.get(key), wm.has({}), wm.delete(key), wm.has(key)); try { wm.set(1, 2); } catch (e) { print(e.name); }
+var ws = new WeakSet([key]); print(ws.has(key)); print(typeof WeakRef, new WeakRef(key).deref() === key);
+print(JSON.stringify(Map.groupBy([1, 2, 3], x => x % 2).get(1)));
+print(Math.abs(-3), Math.floor(-1.5), Math.ceil(-1.5), Math.trunc(-1.7), Math.sign(-3), Math.sqrt(16), Math.cbrt(27), Math.hypot(3, 4), Math.min(), Math.max(), Math.pow(2, 0.5) === Math.SQRT2);
+print(Math.round(0.49999999999999994), Math.round(-0.5), Math.fround(5.5), Math.clz32(1), Math.imul(3, 4), Math.log2(8), Math.expm1(0), Math.atan2(1, 1).toFixed(4), Math.PI.toFixed(5));
+var r = Math.random(); print(r >= 0 && r < 1);
+print(JSON.stringify({ u: undefined, f() { }, s: Symbol(), n: null, d: new Date(0), nan: NaN, inf: -Infinity, neg0: -0, nested: [undefined, function () { }] }));
+print(JSON.stringify({ a: 1, b: 2, c: { a: 3 } }, ["a", "c"]), JSON.stringify({ a: 5 }, (k, v) => typeof v === "number" ? v * 2 : v), JSON.stringify([1], null, "--"), JSON.stringify({}, null, 2), JSON.stringify([], null, 2));
+print(JSON.parse('[1, "2", true, null, {"a": {}}]', (k, v) => typeof v === "number" ? v + 1 : v)[0], JSON.parse('"\\u0041\\n"'), JSON.parse(" 1e3 "), JSON.stringify(JSON.parse('{"__proto__": 1}')));
+try { JSON.parse("[1,]"); } catch (e) { print(e.name); } try { var cy = {}; cy.self = cy; JSON.stringify(cy); } catch (e) { print(e.name); } try { JSON.stringify(1n); } catch (e) { print(e.name); }
+print(JSON.stringify({ toJSON() { return "custom"; } }), JSON.stringify("\u{1F600}"), JSON.stringify(new String("s")), JSON.stringify(Object(1n) instanceof BigInt));
+print(Number.MAX_SAFE_INTEGER, Number.EPSILON > 0, Number.MIN_VALUE, Number.MAX_VALUE, Number.parseFloat === parseFloat, (25).toString(36), Number("0x1g"), Number(""), Number("1e1000"));
+print((0.1).toFixed(20), (1.005).toFixed(2), (1e21).toFixed(2), (-1.5).toFixed(0), (123.456).toPrecision(4), (0).toPrecision(1), (1e-7).toPrecision(3), (123456).toExponential(), (5e-7).toFixed(10));
+print(parseInt("123abc"), parseInt("  -0x1A"), parseInt("z", 36), parseInt(""), parseInt("12", 1), parseInt("0.0000005"), parseInt(0.0000005), parseFloat(".5e1"), parseFloat("-Infinityx"));
+print(Boolean(""), Boolean("false"), new Boolean(false) ? "truthy" : "falsy", true.toString(), Boolean.prototype.valueOf.call(false));
+print(String(Symbol.iterator), Symbol("x").description, Symbol().description, typeof Symbol.prototype.valueOf.call(Symbol.iterator));
+var d = new Date(Date.UTC(2020, 1, 29, 12, 30, 45, 123)); print(d.toISOString(), d.getUTCDay(), d.getUTCFullYear(), d.getTime(), JSON.stringify(d), Date.UTC(1970, 0), new Date(NaN).getTime(), String(new Date(NaN)));
+print(new Date("2020-01-01T00:00:00Z").getTime(), Date.parse("2020-01-01"), new Date(2020, 0, 1).getFullYear(), typeof Date.now(), new Date(8.64e15 + 1).getTime());
+var dd = new Date(0); dd.setUTCFullYear(2000, 5, 15); print(dd.toISOString(), dd.toUTCString());
+print(typeof globalThis, typeof window, (function () { return this; })() === globalThis);
+print(isNaN(undefined), isFinite(null), encodeURIComponent("€"), decodeURI("%41%2F"), escape("ä"));
+print([1, 2, 3].map(String).join(), ["1", "2", "3"].map(Number).join(), ["1", "2", "3"].map(parseInt).join());
+var bound = function (a, b) { return [this.v, a, b].join(); }.bind({ v: "t" }, "x"); print(bound("y"), bound.name, bound.length, new (function () { this.q = 1; }.bind(null))().q);
+function namedFn(a, b) { } print(namedFn.name, namedFn.length, (() => { }).name, (function () { }).name, ({ m() { } }).m.name, Object.getOwnPropertyDescriptor({ get g() { } }, "g").get.name);
+print(namedFn.toString(), Math.max.toString(), (class Q { m() { } }).toString());
+print(Function.prototype.call.call(function () { return this; }, 5) == 5, Function.prototype.apply.call(Math.max, null, [1, 9]), typeof Function.prototype);
+var o = { valueOf: () => 42 }; print(o * 2, o + "", `${o}`, o > 41, [o] + "");
+var big = 12345678901234567890n; print(big * big, big.toString(16), BigInt.asUintN(64, -1n), -big / 7n, typeof Object(1n), 0n ? "t" : "f", BigInt(Number.MAX_SAFE_INTEGER) + 2n, 10n ** 20n, (2n ** 100n).toString(36));
+print(5n > 4, 2n == "2", 1n < 1.5, [3n, 1n, 2n].sort().join(), BigInt("  123  "), -(-3n), ~5n, 5n << 2n, -9n >> 1n, 5n & 3n);

@@ -1,0 +1,166 @@
+package js
+
+import (
+	"math/big"
+	"strings"
+
+	"browser/js/syntax"
+)
+
+// parseBigIntLiteral converts the decimal digit string produced by the
+// lexer into a big.Int.
+func parseBigIntLiteral(digits string) *big.Int {
+	b, ok := new(big.Int).SetString(digits, 10)
+	if !ok {
+		return new(big.Int)
+	}
+	return b
+}
+
+func (rt *Runtime) convertCompileError(err error) error {
+	if se, ok := err.(*syntax.Error); ok {
+		return rt.syntaxErrorFrom(se)
+	}
+	return err
+}
+
+// compileScript parses and compiles a classic script.
+func (rt *Runtime) compileScript(name, src string) (*FuncCode, error) {
+	source := syntax.NewSource(name, src)
+	prog, err := syntax.ParseScript(source, syntax.ParseOptions{})
+	if err != nil {
+		return nil, rt.convertCompileError(err)
+	}
+	code, err := compileProgram(prog, nil)
+	if err != nil {
+		return nil, rt.convertCompileError(err)
+	}
+	return code, nil
+}
+
+// RunScript compiles and runs a classic script in the global scope. The
+// error is a *SyntaxError for early errors, *Exception for uncaught
+// exceptions and *InterruptedError for terminations.
+func (rt *Runtime) RunScript(name, src string) (Value, error) {
+	return rt.guard(func() (Value, error) {
+		code, err := rt.compileScript(name, src)
+		if err != nil {
+			return Undefined, err
+		}
+		return rt.vm.runCode(code, nil, rt.global.Value(), nil, Undefined)
+	})
+}
+
+// Script is a compiled classic script that can be run repeatedly.
+type Script struct {
+	code *FuncCode
+	rt   *Runtime
+}
+
+// Compile compiles a script without running it.
+func (rt *Runtime) Compile(name, src string) (s *Script, err error) {
+	_, err = rt.guard(func() (Value, error) {
+		code, err := rt.compileScript(name, src)
+		if err != nil {
+			return Undefined, err
+		}
+		s = &Script{code: code, rt: rt}
+		return Undefined, nil
+	})
+	return s, err
+}
+
+// Run executes a compiled script.
+func (s *Script) Run() (Value, error) {
+	rt := s.rt
+	return rt.guard(func() (Value, error) {
+		return rt.vm.runCode(s.code, nil, rt.global.Value(), nil, Undefined)
+	})
+}
+
+// compileEval compiles eval code. Errors are thrown as SyntaxError.
+func (rt *Runtime) compileEval(src string, ctx *evalContext) (*FuncCode, error) {
+	source := syntax.NewSource("eval", src)
+	opts := syntax.ParseOptions{
+		Strict:             ctx.strict,
+		IsEval:             true,
+		AllowNewTarget:     ctx.inFunction,
+		AllowSuperProperty: ctx.inMethod,
+		AllowSuperCall:     ctx.inDerivedCtor,
+		InClassFieldInit:   ctx.inFieldInit,
+		PrivateNames:       ctx.privateNames,
+	}
+	prog, err := syntax.ParseScript(source, opts)
+	if err != nil {
+		return nil, rt.syntaxErrorException(err)
+	}
+	code, err := compileProgram(prog, ctx)
+	if err != nil {
+		return nil, rt.syntaxErrorException(err)
+	}
+	return code, nil
+}
+
+// indirectEval implements PerformEval for indirect calls.
+func (rt *Runtime) indirectEval(x Value) (Value, error) {
+	if x.kind != KindString {
+		return x, nil
+	}
+	code, err := rt.compileEval(x.str().flat(), &evalContext{})
+	if err != nil {
+		return Undefined, err
+	}
+	return rt.vm.runCode(code, nil, rt.global.Value(), nil, Undefined)
+}
+
+// createDynamicFunction implements the Function / GeneratorFunction /
+// AsyncFunction constructors.
+func (rt *Runtime) createDynamicFunction(args []Value, nt *Object, async, gen bool) (Value, error) {
+	var params []string
+	body := ""
+	for i, a := range args {
+		s, err := rt.toString(a)
+		if err != nil {
+			return Undefined, err
+		}
+		if i == len(args)-1 {
+			body = s.GoString()
+		} else {
+			params = append(params, s.GoString())
+		}
+	}
+	fn, err := syntax.ParseFunctionParts("anonymous", strings.Join(params, ","), body, async, gen)
+	if err != nil {
+		return Undefined, rt.syntaxErrorException(err)
+	}
+	fn.Name = nil
+	fexpr := &syntax.FunctionExpr{Span: fn.Span, Func: fn}
+	prog := &syntax.Program{Span: fn.Span, Body: []syntax.Stmt{&syntax.ExprStmt{Span: fn.Span, X: fexpr}}, Source: fn.Source}
+	code, err := compileProgram(prog, nil)
+	if err != nil {
+		return Undefined, rt.syntaxErrorException(err)
+	}
+	v, err := rt.vm.runCode(code, nil, rt.global.Value(), nil, Undefined)
+	if err != nil {
+		return Undefined, err
+	}
+	fo := v.obj()
+	rt.setFunctionName(fo, wkey("anonymous"), "")
+	if nt != nil {
+		def := rt.functionProto
+		switch {
+		case async && gen:
+			def = rt.asyncGeneratorFunctionProto
+		case gen:
+			def = rt.generatorFunctionProto
+		case async:
+			def = rt.asyncFunctionProto
+		}
+		p, err := rt.getPrototypeFromCtor(nt, def)
+		if err != nil {
+			return Undefined, err
+		}
+		fo.proto = p
+	}
+	return v, nil
+}

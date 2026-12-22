@@ -1,0 +1,33 @@
+recv x
+{"value":0,"done":false} {"value":1,"done":false} {"value":2,"done":false} {"value":"done","done":true} {"done":true}
+cleanup
+{"value":9,"done":true} {"done":true}
+v 1
+cleanup
+caught err
+{"value":2,"done":false} {"done":true}
+inner returned done
+0,1,a,b
+0
+return called
+return called
+0 1
+0 1 2
+0,1,2,3 4
+this
+3
+true [object Generator]
+TypeError
+caught async async fail
+finally
+handled rej
+all 1,2,3
+settled rejected,fulfilled
+any 2
+anyfail AggregateError 1
+race fast
+thenable!
+fa1
+after finally 1
+fa2
+a1 start | a2 | sync | a1 end | p1 | p2

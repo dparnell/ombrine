@@ -1,0 +1,21 @@
+3 2 1 pm3 10 static block 1 A(3) c 1,2
+7 true false
+9 A(9) B:A(9) B10 true true 2
+TypeError
+ReferenceError
+TypeError
+3 6 true true true
+boom E true E: boom E: boom
+G
+Anon Named A true
+sg [object GT]
+4
+1 2 3 4 true undefined
+2
+der field
+function am,callM,computed,constructor,gen,has,priv,toString
+true false
+1 1 own,method
+1 TypeError
+am 5
+ag 1,2

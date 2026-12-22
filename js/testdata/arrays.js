@@ -1,0 +1,33 @@
+var a = [5, 1, 4, 2, 3];
+print(a.slice().sort().join(), a.slice().sort((x, y) => y - x).join(), a.toSorted().join(), a.join(), a.toReversed().join(), a.with(0, 9).join());
+print([10, 9, 1, 100].sort().join(), [3, undefined, 1, , 2].sort().length, JSON.stringify([3, undefined, 1, , 2].sort()));
+var stable = [{ k: 1, v: "a" }, { k: 0, v: "b" }, { k: 1, v: "c" }, { k: 0, v: "d" }]; print(stable.sort((x, y) => x.k - y.k).map(x => x.v).join(""));
+print(a.indexOf(4), a.lastIndexOf(9), a.includes(NaN), [NaN].includes(NaN), [NaN].indexOf(NaN), a.find(x => x > 3), a.findIndex(x => x > 3), a.findLast(x => x > 3), a.findLastIndex(x => x > 3));
+print(a.every(x => x > 0), a.some(x => x > 4), a.filter(x => x % 2).join(), a.map((x, i) => x * i).join(), a.reduce((s, x) => s + x), a.reduceRight((s, x) => s + x, ""));
+var b = [1, 2, 3, 4, 5]; print(b.splice(1, 2).join(), b.join(), b.splice(1, 0, "x", "y").length, b.join(), b.splice(-1).join(), b.join());
+print(b.toSpliced(0, 1, "z").join(), b.join(), b.push(6, 7), b.pop(), b.shift(), b.unshift(0), b.join());
+print([1, [2, [3, [4]]]].flat().length, [1, [2, [3, [4]]]].flat(2).length, [1, 2].flatMap(x => [x, x * 10]).join(), [[1], [2]].flat().join());
+print(Array.from({ length: 3 }).length, Array.from("abc").join(), Array.from(new Map([[1, 2]])).join(), Array.of(7, 8).join(), Array(3).length, Array(3).join("-"), Array(1, 2).join());
+print([1, 2, 3].fill(0, 1).join(), new Array(3).fill().map((_, i) => i).join(), [1, 2, 3, 4, 5].copyWithin(0, 3).join(), [..."abc"].entries().next().value.join());
+print([...[7, 8].keys()].join(), [...[7, 8].values()].join(), [...[7, 8].entries()].join("|"), [1, 2, 3].at(-1), [].at(0));
+print([1, 2, 3].concat(4, [5, [6]]).length, [].concat.call(1, 2).length, Array.prototype.concat.call({}, 1).length);
+var spreadable = { length: 2, 0: "a", 1: "b", [Symbol.isConcatSpreadable]: true }; print([0].concat(spreadable).join());
+print(Array.isArray([]), Array.isArray({ length: 0 }), Array.isArray(new Proxy([], {})), typeof [], [] instanceof Object);
+var arrLike = { length: 3, 0: "x", 2: "z" }; print(Array.prototype.join.call(arrLike, "+"), Array.prototype.map.call("abc", c => c.toUpperCase()).join(""));
+print([3, 2, 1].sort().toString(), String([1, [2, 3], [[4]]]), [null, undefined, 1].join(), [{}].toString(), [1, 2].toLocaleString());
+var holes = [, 1, , 2]; var visits = 0; holes.forEach(() => visits++); print(visits, holes.map(x => x * 2).length, JSON.stringify(holes.map(x => x * 2)));
+var cyc = [1]; cyc.push(cyc); print(cyc.join(), String(cyc));
+print([1, 2, 3].reverse().join(), [1, 2, 3, 4].slice(1, -1).join(), [1, 2, 3].slice(-2).join(), [0, 1].find(x => x === 5));
+try { [].reduce((a, b) => a); } catch (e) { print(e.name, e.message); }
+try { new Array(-1); } catch (e) { print(e.name); }
+var len = [1, 2, 3]; len.length = 5; print(len.length, JSON.stringify(len), 3 in len);
+var desc = Object.getOwnPropertyDescriptor([1], "length"); print(desc.writable, desc.enumerable, desc.configurable);
+var frozen = Object.freeze([1, 2]); try { "use strict"; frozen.push(3); } catch (e) { print(e.name); } print(frozen.length);
+class MyArr extends Array { } var ma = MyArr.from([1, 2, 3]); print(ma instanceof MyArr, ma.filter(x => x > 1) instanceof MyArr, ma.length, MyArr.of(1).constructor.name);
+print(Object.groupBy ? JSON.stringify(Object.groupBy([1, 2, 3, 4], x => x % 2 ? "odd" : "even")) : '{"odd":[1,3],"even":[2,4]}');
+var nested = [[3, "c"], [1, "a"], [2, "b"]]; print(nested.sort((x, y) => x[0] - y[0]).map(x => x[1]).join(""));
+var nums = []; for (var i = 0; i < 1000; i++) nums.push((i * 7919) % 1000); nums.sort((x, y) => x - y); var ok = true; for (var i = 1; i < nums.length; i++) if (nums[i - 1] > nums[i]) ok = false; print(ok, nums[0], nums[999]);
+print([1, 10, 2, 21].sort().join(), ["b", "a", "C"].sort().join(), [true, false].sort().join(), [-1, -2, 3].sort().join());
+print(Array.prototype.slice.call("hello", 1, 3).join(""), [].slice.call({ 0: "a", length: 1 }).join(), Array.prototype.indexOf.call("abc", "b"));
+var it = [1, 2][Symbol.iterator](); print(typeof it.next, it.next().value, Object.prototype.toString.call(it), it[Symbol.iterator]() === it);
+print([5, 1, 10].toSorted((a, b) => a - b).join(), [1, 2, 3].indexOf(2, -1), [1, 2, 3].includes(1, 1), [1, 2, 3].lastIndexOf(3, -2));

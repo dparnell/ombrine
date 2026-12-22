@@ -1,0 +1,5 @@
+A/gA/- A/gA/- A/gA/- B/gA/- B/gB/- A/gB/- A/gA/- A/gA/1 A/gA/2 A/gA/1 P/gP/- A/gA/1 TypeError
+150:3 150:3 150:3 changed:3 changed:shadow undefined:shadow undefined:getter
+1 1 1 proto 1 1 ro 
+1 2 acc ReferenceError data
+2 3 7 3 9 2

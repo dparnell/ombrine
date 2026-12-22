@@ -1,0 +1,33 @@
+1,2,3,4,5 5,4,3,2,1 1,2,3,4,5 5,1,4,2,3 3,2,4,1,5 9,1,4,2,3
+1,10,100,9 5 [1,2,3,null,null]
+bdac
+2 -1 false true -1 5 0 4 2
+true true 5,1,3 0,1,8,6,12 15 32415
+2,3 1,4,5 0 1,x,y,4,5 5 1,x,y,4
+z,x,y,4 1,x,y,4 6 7 1 5 0,x,y,4,6
+3 4 1,10,2,20 1,2
+3 a,b,c 1,2 7,8 3 -- 1,2
+1,0,0 0,1,2 4,5,3,4,5 0,a
+0,1 7,8 0,7|1,8 3 undefined
+6 2 2
+0,a,b
+true false true object true
+x++z ABC
+1,2,3 1,2,3,4 ,,1 [object Object] 1,2
+2 4 [null,2,null,4]
+1, 1,
+3,2,1 2,3 2,3 undefined
+TypeError Reduce of empty array with no initial value
+RangeError
+5 [1,2,3,null,null] false
+true false false
+TypeError
+2
+true true 3 MyArr
+{"odd":[1,3],"even":[2,4]}
+abc
+true 0 999
+1,10,2,21 C,a,b false,true -1,-2,3
+el a 1
+function 1 [object Array Iterator] true
+1,5,10 -1 false -1

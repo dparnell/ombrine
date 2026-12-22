@@ -1,0 +1,523 @@
+package js
+
+import (
+	"browser/js/internal/wtf8"
+)
+
+// Call calls fn with the given this value and arguments.
+func (rt *Runtime) Call(fn Value, this Value, args ...Value) (Value, error) {
+	return rt.guard(func() (Value, error) {
+		if !fn.IsCallable() {
+			return Undefined, rt.typeError("%s is not a function", rt.describeValue(fn))
+		}
+		return rt.call(fn.obj(), this, append([]Value(nil), args...))
+	})
+}
+
+// Construct calls fn as a constructor (new fn(...args)).
+func (rt *Runtime) Construct(fn Value, args ...Value) (Value, error) {
+	return rt.guard(func() (Value, error) {
+		if fn.kind != KindObject || !fn.obj().isConstructor() {
+			return Undefined, rt.typeError("%s is not a constructor", rt.describeValue(fn))
+		}
+		return rt.construct(fn.obj(), append([]Value(nil), args...), nil)
+	})
+}
+
+// ToObjectSafe is like ToObject but recovers from panics.
+func (rt *Runtime) guardErr(f func() error) error {
+	_, err := rt.guard(func() (Value, error) { return Undefined, f() })
+	return err
+}
+
+// Get reads a property (invoking getters / proxy traps).
+func (o *Object) Get(rt *Runtime, key string) (Value, error) {
+	return rt.guard(func() (Value, error) {
+		return o.get(rt, StrKey(key), o.Value())
+	})
+}
+
+// GetKey reads a property by PropertyKey.
+func (o *Object) GetKey(rt *Runtime, key PropertyKey) (Value, error) {
+	return rt.guard(func() (Value, error) {
+		return o.get(rt, key, o.Value())
+	})
+}
+
+// Set writes a property like a strict-mode assignment.
+func (o *Object) Set(rt *Runtime, key string, v Value) error {
+	return rt.guardErr(func() error { return rt.setProp(o, StrKey(key), v) })
+}
+
+// SetKey writes a property by PropertyKey.
+func (o *Object) SetKey(rt *Runtime, key PropertyKey, v Value) error {
+	return rt.guardErr(func() error { return rt.setProp(o, key, v) })
+}
+
+// Delete removes a property; reports whether it was deleted.
+func (o *Object) Delete(rt *Runtime, key string) (bool, error) {
+	var ok bool
+	err := rt.guardErr(func() error {
+		var err error
+		ok, err = o.deleteProp(rt, StrKey(key))
+		return err
+	})
+	return ok, err
+}
+
+// Has reports whether the property exists on o or its prototype chain.
+func (o *Object) Has(rt *Runtime, key string) (bool, error) {
+	var ok bool
+	err := rt.guardErr(func() error {
+		var err error
+		ok, err = o.hasProperty(rt, StrKey(key))
+		return err
+	})
+	return ok, err
+}
+
+// Keys returns the object's own enumerable string keys.
+func (o *Object) Keys(rt *Runtime) ([]string, error) {
+	var out []string
+	err := rt.guardErr(func() error {
+		l, err := rt.enumerableOwn(o, 0)
+		if err != nil {
+			return err
+		}
+		for _, v := range l {
+			out = append(out, v.str().GoString())
+		}
+		return nil
+	})
+	return out, err
+}
+
+// DefineDataProperty defines (or redefines) an own data property without
+// invoking user code. Failures (non-configurable conflicts) are ignored.
+func (o *Object) DefineDataProperty(key string, v Value, writable, enumerable, configurable bool) {
+	k := StrKey(key)
+	d := dataDesc(v, writable, enumerable, configurable)
+	if o.ex == nil {
+		if o.class == classArray && key == "length" {
+			return
+		}
+		if _, ok := o.ordinaryGetOwn(k); !ok && o.extensible() {
+			if idx, isIdx := arrayIndex(k.name); isIdx && o.class == classArray && idx >= o.alen {
+				o.alen = idx + 1
+			}
+			o.storeNewPropNoCheck(k, flagsOf(writable, enumerable, configurable), v)
+			return
+		}
+	}
+	defer func() { recover() }()
+	o.defineOwnProperty(nil, k, d)
+}
+
+// DefineAccessor defines an own accessor property.
+func (o *Object) DefineAccessor(key string, get, set *Object, enumerable, configurable bool) {
+	d := PropertyDescriptor{HasGet: true, HasSet: true, Enumerable: enumerable, HasEnumerable: true, Configurable: configurable, HasConfigurable: true}
+	if get != nil {
+		d.Get = get.Value()
+	}
+	if set != nil {
+		d.Set = set.Value()
+	}
+	defer func() { recover() }()
+	o.defineOwnProperty(nil, StrKey(key), d)
+}
+
+func (o *Object) storeNewPropNoCheck(k PropertyKey, f propFlags, v Value) {
+	if i, ok := arrayIndex(k.name); ok && k.sym == nil {
+		if f == pDefault && o.flags&ofNoElems == 0 && int(i) == len(o.elems) && i < maxDenseElems {
+			o.elems = append(o.elems, v)
+			return
+		}
+		if len(o.elems) > 0 {
+			o.moveElemsToShape()
+		}
+		o.flags |= ofNoElems
+	}
+	o.addSlot(k, f, v)
+}
+
+// SetPrototype sets o's prototype without invoking user code.
+func (o *Object) SetPrototype(p *Object) bool { return o.ordinarySetPrototypeOf(p) }
+
+// IsArray reports whether o is an Array.
+func (o *Object) IsArray() bool { return o.class == classArray }
+
+// IsFunction reports whether o is callable.
+func (o *Object) IsFunction() bool { return o.isCallable() }
+
+// Len returns the length of an array (0 for other objects).
+func (o *Object) Len() int {
+	if o.class == classArray {
+		return int(o.alen)
+	}
+	return 0
+}
+
+// Index returns element i of an array-like object.
+func (o *Object) Index(rt *Runtime, i int) (Value, error) {
+	return rt.guard(func() (Value, error) { return rt.getIdx(o, int64(i)) })
+}
+
+// ---- strings ----
+
+// StringValue on a Value returns its Go (UTF-8) form; ToGoString converts any value.
+func (rt *Runtime) ToGoString(v Value) string {
+	s, err := rt.ToString(v)
+	if err != nil {
+		return ""
+	}
+	return s
+}
+
+// StringFromUTF16 creates a JS string from UTF-16 code units.
+func StringFromUTF16(u []uint16) Value {
+	return strVal(newStringFromUnits(append([]uint16(nil), u...)))
+}
+
+// UTF16 returns the UTF-16 code units of a string value (nil otherwise).
+func (v Value) UTF16() []uint16 {
+	if v.kind != KindString {
+		return nil
+	}
+	return append([]uint16(nil), v.str().units()...)
+}
+
+// ---- host classes ----
+
+// ClassDef describes a host (DOM) class.
+type ClassDef struct {
+	Name        string
+	Parent      *Class
+	Constructor NativeFunc // nil => "Illegal constructor"
+	Length      int
+}
+
+// Class is a host class: constructor + prototype whose instances carry a
+// Go value.
+type Class struct {
+	rt    *Runtime
+	def   ClassDef
+	ctor  *Object
+	proto *Object
+}
+
+// DefineClass creates a host class. The constructor is not installed on
+// the global object; use Global().DefineDataProperty for that.
+func (rt *Runtime) DefineClass(def ClassDef) *Class {
+	c := &Class{rt: rt, def: def}
+	parentProto := rt.objectProto
+	parentCtor := rt.functionProto
+	if def.Parent != nil {
+		parentProto = def.Parent.proto
+		parentCtor = def.Parent.ctor
+	}
+	c.proto = rt.newObjectProto(parentProto)
+	c.proto.class = classHost
+	c.ctor = rt.newNativeFunc(def.Name, def.Length, func(rt *Runtime, this Value, args []Value, nt *Object) (Value, error) {
+		if c.def.Constructor == nil {
+			return Undefined, rt.typeError("Illegal constructor")
+		}
+		if nt == nil {
+			return Undefined, rt.typeError("Failed to construct '%s': Please use the 'new' operator, this DOM object constructor cannot be called as a function.", c.def.Name)
+		}
+		proto, err := rt.getPrototypeFromCtor(nt, c.proto)
+		if err != nil {
+			return Undefined, err
+		}
+		obj := &Object{shape: rt.emptyShape, proto: proto, class: classHost}
+		obj.fn = nil
+		r, err := c.def.Constructor(rt, obj.Value(), args)
+		if err != nil {
+			return Undefined, err
+		}
+		if r.kind == KindObject {
+			if r.obj() != obj && proto != c.proto && r.obj().proto == c.proto {
+				// subclass construction: keep the subclass prototype
+				r.obj().proto = proto
+			}
+			return r, nil
+		}
+		return obj.Value(), nil
+	})
+	c.ctor.flags |= ofConstructor
+	c.ctor.fn.hostClass = c
+	c.ctor.proto = parentCtor
+	c.ctor.setOwn(wkey("prototype"), c.proto.Value(), 0)
+	c.proto.setOwn(wkey("constructor"), c.ctor.Value(), pWritable|pConfigurable)
+	c.proto.setOwn(SymKey(SymToStringTag), strVal(newStringFromGo(def.Name)), pConfigurable)
+	if rt.hostClasses == nil {
+		rt.hostClasses = map[*Class]bool{}
+	}
+	rt.hostClasses[c] = true
+	return c
+}
+
+// Prototype returns the class prototype object.
+func (c *Class) Prototype() *Object { return c.proto }
+
+// Ctor returns the constructor function.
+func (c *Class) Ctor() *Object { return c.ctor }
+
+// Name returns the class name.
+func (c *Class) Name() string { return c.def.Name }
+
+func (rt *Runtime) wrapNative(fn NativeFunc) nativeFn {
+	return func(rt *Runtime, this Value, args []Value, _ *Object) (v Value, err error) {
+		vm := rt.vm
+		frames, sp, handlers, depth, reentry := len(vm.frames), vm.sp, len(vm.handlers), rt.callDepth, vm.reentry
+		defer func() {
+			if r := recover(); r != nil {
+				vm.truncateFrames(frames)
+				vm.sp = sp
+				vm.handlers = vm.handlers[:handlers]
+				rt.callDepth = depth
+				vm.reentry = reentry
+				v = Undefined
+				if ie, ok := r.(*InterruptedError); ok {
+					err = ie
+					return
+				}
+				err = rt.internalError(r)
+			}
+		}()
+		return fn(rt, this, args)
+	}
+}
+
+// Method adds a prototype method.
+func (c *Class) Method(name string, length int, fn NativeFunc) {
+	c.rt.defineMethod(c.proto, name, length, c.rt.wrapNative(fn))
+}
+
+// Accessor adds a prototype accessor property (set may be nil).
+func (c *Class) Accessor(name string, get NativeFunc, set NativeFunc) {
+	rt := c.rt
+	var g, s *Object
+	if get != nil {
+		g = rt.newNativeFunc("get "+name, 0, rt.wrapNative(get))
+	}
+	if set != nil {
+		s = rt.newNativeFunc("set "+name, 1, rt.wrapNative(set))
+	}
+	c.proto.setOwnAccessor(StrKey(name), g, s, pEnumerable|pConfigurable)
+}
+
+// StaticMethod adds a method on the constructor.
+func (c *Class) StaticMethod(name string, length int, fn NativeFunc) {
+	c.rt.defineMethod(c.ctor, name, length, c.rt.wrapNative(fn))
+}
+
+// Constant defines a read-only constant on both constructor and prototype.
+func (c *Class) Constant(name string, v Value) {
+	c.ctor.setOwn(StrKey(name), v, pEnumerable)
+	c.proto.setOwn(StrKey(name), v, pEnumerable)
+}
+
+// InstanceOf reports whether o is an instance of class c (prototype chain).
+func (c *Class) InstanceOf(o *Object) bool {
+	for p := o.proto; p != nil; p = p.proto {
+		if p == c.proto {
+			return true
+		}
+		if p.ex != nil {
+			if _, ok := p.ex.(*proxyHandler); ok {
+				return false
+			}
+		}
+	}
+	return false
+}
+
+// NewHostObject creates an instance of c carrying host.
+func (rt *Runtime) NewHostObject(c *Class, host any) *Object {
+	o := &Object{shape: rt.emptyShape, proto: rt.objectProto, class: classHost, host: host}
+	if c != nil {
+		o.proto = c.proto
+	}
+	return o
+}
+
+// HostHooks lets host objects expose dynamic properties.
+type HostHooks interface {
+	GetOwn(rt *Runtime, key PropertyKey) (v Value, ok bool, err error)
+	SetOwn(rt *Runtime, key PropertyKey, v Value) (handled bool, err error)
+	Delete(rt *Runtime, key PropertyKey) (handled bool, err error)
+	OwnKeys(rt *Runtime) []PropertyKey
+}
+
+type hostExotic struct {
+	hooks HostHooks
+}
+
+// NewExoticObject creates a host object whose own properties are partly
+// provided by hooks.
+func (rt *Runtime) NewExoticObject(c *Class, host any, hooks HostHooks) *Object {
+	o := rt.NewHostObject(c, host)
+	if hooks != nil {
+		o.ex = &hostExotic{hooks: hooks}
+	}
+	return o
+}
+
+func (h *hostExotic) hookGet(rt *Runtime, k PropertyKey) (v Value, ok bool, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if ie, isIE := r.(*InterruptedError); isIE {
+				err = ie
+				return
+			}
+			err = rt.internalError(r)
+		}
+	}()
+	if err := rt.enterCall(); err != nil {
+		return Undefined, false, err
+	}
+	defer func() { rt.callDepth-- }()
+	return h.hooks.GetOwn(rt, k)
+}
+
+func (h *hostExotic) getOwn(rt *Runtime, o *Object, k PropertyKey) (PropertyDescriptor, bool, error) {
+	v, ok, err := h.hookGet(rt, k)
+	if err != nil {
+		return PropertyDescriptor{}, false, err
+	}
+	if ok {
+		return dataDesc(v, true, true, true), true, nil
+	}
+	d, ok := o.ordinaryGetOwn(k)
+	return d, ok, nil
+}
+
+func (h *hostExotic) defineOwn(rt *Runtime, o *Object, k PropertyKey, d PropertyDescriptor) (bool, error) {
+	if d.HasValue && !d.isAccessor() {
+		if _, ok := o.ordinaryGetOwn(k); !ok {
+			handled, err := h.hookSet(rt, k, d.Value)
+			if err != nil || handled {
+				return handled, err
+			}
+		}
+	}
+	return rt.ordinaryDefineOwn(o, k, d)
+}
+
+func (h *hostExotic) hookSet(rt *Runtime, k PropertyKey, v Value) (handled bool, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if ie, isIE := r.(*InterruptedError); isIE {
+				err = ie
+				return
+			}
+			err = rt.internalError(r)
+		}
+	}()
+	if err := rt.enterCall(); err != nil {
+		return false, err
+	}
+	defer func() { rt.callDepth-- }()
+	return h.hooks.SetOwn(rt, k, v)
+}
+
+func (h *hostExotic) has(rt *Runtime, o *Object, k PropertyKey) (bool, error) {
+	_, ok, err := h.hookGet(rt, k)
+	if err != nil || ok {
+		return ok, err
+	}
+	if _, ok := o.ordinaryGetOwn(k); ok {
+		return true, nil
+	}
+	if o.proto == nil {
+		return false, nil
+	}
+	return o.proto.hasProperty(rt, k)
+}
+
+func (h *hostExotic) get(rt *Runtime, o *Object, k PropertyKey, recv Value) (Value, error) {
+	v, ok, err := h.hookGet(rt, k)
+	if err != nil || ok {
+		return v, err
+	}
+	return ordinaryGetFrom(rt, o, k, recv)
+}
+
+func (h *hostExotic) set(rt *Runtime, o *Object, k PropertyKey, v Value, recv Value) (bool, error) {
+	if recv.kind == KindObject && recv.obj() == o {
+		if _, own := o.ordinaryGetOwn(k); !own {
+			handled, err := h.hookSet(rt, k, v)
+			if err != nil || handled {
+				return handled, err
+			}
+		}
+	}
+	return rt.ordinarySetGeneric(o, k, v, recv)
+}
+
+func (h *hostExotic) del(rt *Runtime, o *Object, k PropertyKey) (handled bool, err error) {
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				err = rt.internalError(r)
+			}
+		}()
+		handled, err = h.hooks.Delete(rt, k)
+	}()
+	if err != nil {
+		return false, err
+	}
+	if handled {
+		return true, nil
+	}
+	return o.ordinaryDelete(k), nil
+}
+
+func (h *hostExotic) keys(rt *Runtime, o *Object) (keys []PropertyKey, err error) {
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				err = rt.internalError(r)
+			}
+		}()
+		keys = append(keys, h.hooks.OwnKeys(rt)...)
+	}()
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[PropertyKey]bool, len(keys))
+	for _, k := range keys {
+		seen[k] = true
+	}
+	for _, k := range o.ordinaryOwnKeys() {
+		if !seen[k] {
+			keys = append(keys, k)
+		}
+	}
+	return keys, nil
+}
+
+// ---- misc API ----
+
+// NewSymbol creates a new unique symbol.
+func NewSymbol(desc string) *Symbol { return &Symbol{desc: newStringFromGo(desc)} }
+
+// SymbolValue wraps a symbol as a Value.
+func SymbolValue(s *Symbol) Value { return symVal(s) }
+
+// Symbol returns the symbol held by v (nil otherwise).
+func (v Value) Symbol() *Symbol {
+	if v.kind == KindSymbol {
+		return v.sym()
+	}
+	return nil
+}
+
+// StrKeyUTF16 builds a property key from UTF-16 code units.
+func StrKeyUTF16(u []uint16) PropertyKey { return PropertyKey{name: wtf8.FromUTF16(u)} }
+
+// IsInterrupted reports whether err is an uncatchable termination.
+func IsInterrupted(err error) bool {
+	_, ok := err.(*InterruptedError)
+	return ok
+}

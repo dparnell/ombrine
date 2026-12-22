@@ -1,0 +1,46 @@
+f1 finally
+caught e1
+finally
+body 0
+fin 0
+fin 1
+fin 2
+2
+inner finally
+outer caught 1
+a,b
+optional binding
+TypeError
+1,f1|ret
+TypeErrorRangeError
+0 11
+f11 finally
+got 2
+f12 fin
+after
+f13 fin
+f13 done
+1000
+true RangeError
+Error:a:true TypeError:b:true RangeError:c:true SyntaxError:d:true ReferenceError:e:true EvalError:f:true URIError:g:true
+why false Error no new Error true
+AggregateError multi 2
+ReferenceError undefinedFunction is not defined
+TypeError
+obj.method is not a function
+ok ctor
+TypeError
+TypeError
+SyntaxError
+1
+SyntaxError
+SyntaxError
+RangeError
+RangeError
+TypeError
+TypeError
+ReferenceError
+RangeError
+Custom: msg [object Error] true
+string 0 {}
+late catch unhandled-but-caught

@@ -1,0 +1,6 @@
+acorn self-parse nodes 29357 2327040
+lodash 4.17.21 [[1,2],[3,4],[5]] fooBarBaz {"4":[4.2],"6":[6.1,6.3]} hi x! [{"a":1},{"a":3}] debounce
+{"a":[{"b":2,"c":3}]} true [2.1,1.2] hello-world-foo &lt;a href=&#39;x&#39;&gt;
+yaml {"a":1,"b":["x","y",{"z":true}],"c":{"d":"2020-01-02T00:00:00.000Z","e":"multi\nline\n"}} k:\n  - 1\n  - two\n  - three: null\n
+esprima 9 ["Identifier","ObjectPattern"]
+esprima self-parse 1 1627734

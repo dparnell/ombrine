@@ -1,0 +1,27 @@
+print(1 + "2", "3" * "4", 10 / 4, 7 % 3, -7 % 3, 2 ** 10, 2 ** -1, (-2) ** 2);
+print(1 / 0, -1 / 0, 0 / 0, 5 % 0, -0 === 0, Object.is(-0, 0), Object.is(NaN, NaN));
+print(1 << 31, 1 << 32, -1 >>> 0, -1 >> 28, 5 & 3, 5 | 3, 5 ^ 3, ~5);
+print("b" > "a", "B" > "a", "10" < "9", 10 < 9, "10" < 9, null >= 0, undefined == null, null == 0, NaN == NaN);
+print("1" == 1, true == 1, [] == false, [0] == false, "" == 0, [1,2] == "1,2", ({}) == "[object Object]");
+print(typeof 1n, 2n ** 64n, 7n / 2n, -7n % 3n, 1n == 1, 1n === 1, 2n > 1, BigInt("0x10"), BigInt.asIntN(8, 255n));
+try { 1n + 1 } catch (e) { print(e.name) }
+var x = null; print(x ?? "def", 0 ?? 1, x?.y, x?.y.z, x?.[1], x?.(), ({a: {b: 2}}).a?.b);
+var o = { f() { return this.v; }, v: 3 }; print(o.f(), o?.f(), o.f?.(), (o.f)());
+var la = null; la ??= 5; var lb = 1; lb ||= 2; var lc = 1; lc &&= 3; print(la, lb, lc);
+var cnt = 0; var obj = { get p() { cnt++; return 1; }, set p(v) { cnt += 10; } }; obj.p ||= 5; print(cnt);
+var i = 0; var arr = [1, 2, 3]; arr[i++] += 10; print(arr, i);
+var s = "a"; s += "b"; s += 1; print(s, s.length);
+print(void 0, typeof void 0, (1, 2, 3), !!"", !!"0", !![], !!NaN);
+print(delete o.v, o.v, delete o.nonexist, "f" in o, 1 in [5, 6], 2 in [5, 6]);
+print([] instanceof Array, [] instanceof Object, Object.create(null) instanceof Object);
+class Even { static [Symbol.hasInstance](n) { return n % 2 === 0; } } print(2 instanceof Even, 3 instanceof Even);
+var u = 5; print(u++ + ++u, u, u-- - --u, u);
+print(+[], +{}, +"", +" 12 ", +"0b101", +"0o17", +"1_000", Number(null), Number(undefined), Number([5]), Number(true));
+print(String(null), String([null]), String([undefined, 1]), [1, [2, [3]]] + "", String(123n));
+print(0.1 * 3, 1e300 * 1e10, 5e-324, 2 ** 53 + 1, 123.456e-10, 100 .toString(), 1.5e21.toString());
+print((123.456).toFixed(1), (0.000001234).toPrecision(2), (1234.5678).toExponential(2), (255).toString(2), (-255.5).toString(16));
+print(typeof NaN, isNaN("x"), Number.isNaN("x"), isFinite("1"), Number.isInteger(5.0), Number.isSafeInteger(2 ** 53));
+print(`a${1}b${"c"}d`, String.raw`x\ny${2}`, ((s, ...v) => s.raw.join("|") + v.join())`p${1}q${2}r`);
+var tpl = (s) => s; print(tpl`a` === tpl`a`, (() => { var t = []; for (let i = 0; i < 2; i++) t.push(tpl`b`); return t[0] === t[1]; })());
+print(1 < 2 < 3, 3 > 2 > 1, "abc"[1], "abc".at(-1), [1, 2, 3].at(-1));
+print(typeof typeof 1, -"3", - -"3", +true, -null);

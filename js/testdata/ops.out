@@ -1,0 +1,27 @@
+12 12 2.5 1 -1 1024 0.5 4
+Infinity -Infinity NaN NaN true false true
+-2147483648 1 4294967295 -1 1 7 6 -6
+true false true false false true true false false
+true true true true true true true
+bigint 18446744073709551616 3 -1 true false true 16 -1
+TypeError
+def 0 undefined undefined undefined undefined 2
+3 3 3 3
+5 1 3
+1
+11,2,3 1
+ab1 3
+undefined undefined 3 false true true false
+true undefined true true true false
+true true false
+true false
+12 7 2 5
+0 NaN 0 12 5 15 NaN 0 NaN 5 1
+null  ,1 1,2,3 123
+0.30000000000000004 Infinity 5e-324 9007199254740992 1.23456e-8 100 1.5e+21
+123.5 0.0000012 1.23e+3 11111111 -ff.8
+number true false true true false
+a1bcd x\ny2 p|q|r1,2
+false true
+true false b c 3
+string -3 3 1 0

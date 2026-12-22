@@ -1,0 +1,505 @@
+package js
+
+import (
+	"browser/js/syntax"
+)
+
+// closure compiles f and emits code creating a closure.
+func (c *compiler) closure(f *syntax.Function, name string) {
+	code := c.compileFunction(f, name)
+	c.fc.funcs = append(c.fc.funcs, code)
+	c.emit(opClosure, int32(len(c.fc.funcs)-1))
+}
+
+func (c *compiler) compileFunction(f *syntax.Function, name string) *FuncCode {
+	fs := c.an.funcs[f]
+	if fs == nil {
+		c.errorf(f.Start, "internal error: function not analyzed")
+	}
+	if name == syntax.DefaultBinding {
+		name = "default"
+	}
+	fc := newCompiler(c.an, c, fs)
+	fc.strict = fs.strict
+	code := fc.fc
+	code.name = name
+	code.strict = fs.strict
+	code.isArrow = f.Kind == syntax.FuncArrow
+	code.isGen = f.Generator
+	code.isAsync = f.Async
+	code.kind = f.Kind
+	code.srcStart, code.srcEnd = f.Start, f.End
+	code.length = f.NumParams
+	code.nparams = len(f.Params)
+	code.simpleParams = f.SimpleParams
+	code.isClassCtor = f.Kind == syntax.FuncClassConstructor || f.Kind == syntax.FuncDerivedConstructor
+	code.isDerived = f.Kind == syntax.FuncDerivedConstructor
+	switch f.Kind {
+	case syntax.FuncMethod, syntax.FuncGetter, syntax.FuncSetter, syntax.FuncClassConstructor,
+		syntax.FuncDerivedConstructor, syntax.FuncClassFieldInit, syntax.FuncStaticBlock:
+		code.isMethod = true
+	}
+	top := fs.top
+	fc.scope = top
+	fc.markPos(f.Start)
+	fc.allocScope(top)
+	if fs.isModule {
+		// the module environment is created when the module is linked
+		code.moduleDesc = top.desc
+	} else if top.hasEnv {
+		fc.emit(opPushScope, fc.descIndex(top))
+	}
+	if fs.mappedArgs {
+		code.argMap = make([]int32, len(f.Params))
+		for i := range code.argMap {
+			code.argMap[i] = -1
+		}
+		for i, p := range f.Params {
+			if id, ok := p.(*syntax.Identifier); ok {
+				if b := top.names[id.Name]; b != nil && b.kind == bParam && b.loc == locEnv && b.paramIdx == i {
+					code.argMap[i] = int32(b.index)
+				}
+			}
+		}
+	}
+	fc.initPseudoBindings()
+	if f.Kind == syntax.FuncClassFieldInit {
+		fc.fieldInitBody(f)
+	} else {
+		fc.params(f)
+		if f.Generator {
+			fc.emit(opInitialYield)
+		}
+		if fs.isModule {
+			// hoisted functions are instantiated at link time
+			for _, hf := range top.funcDecls {
+				fcode := fc.compileFunction(hf, hf.Name.Name)
+				fc.fc.funcs = append(fc.fc.funcs, fcode)
+				b := top.names[hf.Name.Name]
+				code.moduleFuncs = append(code.moduleFuncs, moduleFunc{fn: int32(len(fc.fc.funcs) - 1), slot: int32(b.index)})
+			}
+		} else {
+			fc.instantiateFunctions(top)
+		}
+		if f.ExprBody != nil {
+			fc.expr(f.ExprBody)
+			fc.emitReturn()
+		} else {
+			fc.stmts(f.Body)
+		}
+	}
+	fc.emit(opUndef)
+	fc.emitReturn()
+	fc.finish()
+	if fs.argsB != nil && fs.argsB.loc != locNone {
+		code.needsArgs = true
+	}
+	return code
+}
+
+func (c *compiler) params(f *syntax.Function) {
+	top := c.fs.top
+	if f.SimpleParams {
+		for i, p := range f.Params {
+			id := p.(*syntax.Identifier)
+			b := top.names[id.Name]
+			if b == nil || b.kind != bParam {
+				continue
+			}
+			if b.loc == locEnv && b.paramIdx == i {
+				c.emit(opGetArg, int32(i))
+				c.storeBinding(b, true)
+			}
+		}
+		return
+	}
+	for i, p := range f.Params {
+		switch t := p.(type) {
+		case *syntax.Identifier:
+			b := top.names[t.Name]
+			if b.loc == locArg && b.index == i {
+				continue
+			}
+			c.emit(opGetArg, int32(i))
+			c.storeBinding(b, true)
+		case *syntax.AssignPattern:
+			c.emit(opGetArg, int32(i))
+			l := c.newLabel()
+			c.emitJumpOp(opJumpIfNotUndef, l)
+			name := ""
+			if id, ok := t.Target.(*syntax.Identifier); ok {
+				name = id.Name
+			}
+			c.exprNamed(t.Default, name)
+			c.bind(l)
+			c.destructure(t.Target, "param")
+		default:
+			c.emit(opGetArg, int32(i))
+			c.destructure(p, "param")
+		}
+	}
+	if f.Rest != nil {
+		c.emit(opRestArgs, int32(len(f.Params)))
+		c.destructure(f.Rest, "param")
+	}
+}
+
+// ---- destructuring ----
+
+// bindPattern binds the value on the stack to a declaration pattern.
+func (c *compiler) bindPattern(p syntax.Pattern, kind string) { c.destructure(p, kind) }
+
+// assignPattern assigns the value on the stack to an assignment pattern.
+func (c *compiler) assignPattern(p syntax.Pattern) { c.destructure(p, "") }
+
+// destructure consumes the value on the stack. kind is "" for assignment,
+// else the declaration kind ("var", "let", "const", "param").
+func (c *compiler) destructure(p syntax.Pattern, kind string) {
+	c.enter()
+	defer c.leave()
+	switch t := p.(type) {
+	case *syntax.Identifier:
+		if kind == "" {
+			c.storeName(t.Name, t.Start)
+		} else if kind == "param" {
+			r := c.resolve(t.Name)
+			if r.b != nil {
+				c.storeBinding(r.b, true)
+			} else {
+				c.initName(t.Name, "let")
+			}
+		} else {
+			c.initName(t.Name, kind)
+		}
+	case *syntax.MemberExpr:
+		// value on stack; evaluate target object
+		c.expr(t.Object)
+		if pn, ok := t.Property.(*syntax.PrivateName); ok {
+			c.loadPrivateName(pn)
+			c.emit(opRot3)
+			c.emit(opRot3)
+			c.emit(opPutPrivate)
+		} else if t.Computed {
+			c.expr(t.Property)
+			c.emit(opRot3)
+			c.emit(opRot3)
+			c.emit(opPutElem)
+		} else {
+			c.emit(opSwap)
+			c.emit(opPutProp, c.name(t.Property.(*syntax.Identifier).Name), c.ic())
+		}
+		c.emit(opPop)
+	case *syntax.SuperMember:
+		c.loadThis()
+		c.superKey(t)
+		c.emit(opRot3)
+		c.emit(opRot3)
+		c.emit(opPutSuper)
+		c.emit(opPop)
+	case *syntax.AssignPattern:
+		l := c.newLabel()
+		c.emitJumpOp(opJumpIfNotUndef, l)
+		name := ""
+		if id, ok := t.Target.(*syntax.Identifier); ok {
+			name = id.Name
+		}
+		c.exprNamed(t.Default, name)
+		c.bind(l)
+		c.destructure(t.Target, kind)
+	case *syntax.ObjectPattern:
+		c.objectPattern(t, kind)
+	case *syntax.ArrayPattern:
+		c.arrayPattern(t, kind)
+	case *syntax.ParenExpr:
+		c.destructure(t.X.(syntax.Pattern), kind)
+	default:
+		c.errorf(p.Pos(), "Invalid destructuring target")
+	}
+}
+
+func (c *compiler) objectPattern(t *syntax.ObjectPattern, kind string) {
+	c.emit(opCheckCoercible)
+	saveRegs := c.nextReg
+	var keyRegs []int
+	for _, pr := range t.Props {
+		c.emit(opDup)
+		if pr.Computed {
+			c.expr(pr.Key)
+			c.emit(opToPropertyKey)
+			if t.Rest != nil {
+				r := c.allocReg()
+				keyRegs = append(keyRegs, r)
+				c.emit(opDup)
+				c.emit(opPutLocal, int32(r))
+			}
+			c.emit(opGetElem)
+		} else {
+			name, _ := propKeyString(pr.Key)
+			c.emit(opGetProp, c.name(name), c.ic())
+		}
+		c.destructure(pr.Value, kind)
+	}
+	if t.Rest != nil {
+		c.emit(opDup)
+		ki := 0
+		for _, pr := range t.Props {
+			if pr.Computed {
+				c.emit(opGetLocal, int32(keyRegs[ki]))
+				ki++
+			} else {
+				name, _ := propKeyString(pr.Key)
+				c.pushString(name)
+			}
+		}
+		c.emit(opCopyDataExcl, int32(len(t.Props)))
+		c.destructure(t.Rest, kind)
+	}
+	c.emit(opPop)
+	c.freeRegs(saveRegs)
+}
+
+func (c *compiler) arrayPattern(t *syntax.ArrayPattern, kind string) {
+	c.emit(opGetIterator)
+	r := c.allocRegs(3)
+	c.emit(opPutLocal, int32(r+1))
+	c.emit(opPutLocal, int32(r))
+	c.emit(opFalse)
+	c.emit(opPutLocal, int32(r+2))
+	handler := c.newLabel()
+	end := c.newLabel()
+	c.emitJumpOp(opTryEnter, handler)
+	c.ctl = &control{kind: ctlTry, parent: c.ctl, iterReg: -1}
+	for _, el := range t.Elems {
+		c.emit(opDestructStep, int32(r))
+		if el == nil {
+			c.emit(opPop)
+			continue
+		}
+		c.destructure(el, kind)
+	}
+	if t.Rest != nil {
+		c.emit(opDestructRest, int32(r))
+		c.destructure(t.Rest, kind)
+	}
+	c.ctl = c.ctl.parent
+	c.emit(opTryExit)
+	c.emit(opDestructClose, int32(r))
+	c.jump(end)
+	c.bind(handler)
+	c.emit(opIterCloseQuiet, int32(r))
+	c.emit(opThrow)
+	c.bind(end)
+	c.freeRegs(r)
+}
+
+// ---- classes ----
+
+func (c *compiler) classExpr(cl *syntax.Class, name string) {
+	if name == syntax.DefaultBinding {
+		name = "default"
+	}
+	ci := c.an.classes[cl]
+	cs := ci.scope
+	saveStrict := c.strict
+	c.strict = true
+	c.markPos(cl.Start)
+	c.enterScope(cs)
+	c.classStack = append(c.classStack, &classCtx{c: cl, ci: ci})
+	// private names (declaration order)
+	for _, b := range cs.order {
+		if b.kind == bPrivate {
+			c.emit(opNewPrivateName, c.name(b.name))
+			c.storeBinding(b, true)
+		}
+	}
+	flags := int32(0)
+	if cl.Super != nil {
+		c.expr(cl.Super)
+	} else {
+		flags |= 1
+	}
+	// constructor
+	var ctorCode *FuncCode
+	if cl.Ctor != nil {
+		ctorCode = c.compileFunction(cl.Ctor, name)
+	} else {
+		ctorCode = c.defaultCtor(cl, name)
+	}
+	ctorCode.srcStart, ctorCode.srcEnd = cl.Start, cl.End
+	c.fc.funcs = append(c.fc.funcs, ctorCode)
+	if cl.Super == nil {
+		c.emit(opClass, int32(len(c.fc.funcs)-1), flags)
+	} else {
+		c.emit(opClass, int32(len(c.fc.funcs)-1), flags)
+		// opClass pops heritage and pushes ctor proto
+	}
+	// stack: [ctor proto]
+	for _, m := range cl.Members {
+		switch m.Kind {
+		case syntax.MemberField:
+			if m.Computed {
+				c.expr(m.Key)
+				c.emit(opToPropertyKey)
+				c.storeBinding(ci.fieldKeys[m], true)
+			}
+			continue
+		case syntax.MemberStaticBlock:
+			continue
+		}
+		if m.Static {
+			c.emit(opPick, 1)
+		} else {
+			c.emit(opDup)
+		}
+		kind := int32(dmMethod)
+		prefix := ""
+		if m.Kind == syntax.MemberGetter {
+			kind = dmGetter
+			prefix = "get "
+		} else if m.Kind == syntax.MemberSetter {
+			kind = dmSetter
+			prefix = "set "
+		}
+		if pn, ok := m.Key.(*syntax.PrivateName); ok {
+			c.closure(m.Func, prefix+"#"+pn.Name)
+			c.emit(opSwap)
+			c.emit(opSetHome)
+			c.storeBinding(ci.privMethods[m], true)
+			continue
+		}
+		if m.Computed {
+			c.expr(m.Key)
+			c.emit(opToPropertyKey)
+			c.closure(m.Func, "")
+		} else {
+			kn, _ := propKeyString(m.Key)
+			c.pushString(kn)
+			c.closure(m.Func, kn)
+		}
+		c.emit(opDefineMethod, kind, 0)
+		c.emit(opPop)
+	}
+	if ci.fieldInit != nil {
+		c.closure(ci.fieldInit, "<instance_members_initializer>")
+		c.emit(opSetClassFields)
+	}
+	c.emit(opPop) // proto
+	// inner class name binding
+	if cl.Name != nil {
+		if b := cs.names[cl.Name.Name]; b != nil {
+			c.emit(opDup)
+			c.storeBinding(b, true)
+		}
+	}
+	if ci.staticInit != nil {
+		c.emit(opDup)
+		c.closure(ci.staticInit, "<static_initializer>")
+		c.emit(opSwap)
+		c.emit(opCallInit)
+	}
+	c.classStack = c.classStack[:len(c.classStack)-1]
+	c.exitScope(cs)
+	c.strict = saveStrict
+}
+
+// defaultCtor synthesizes an implicit class constructor.
+func (c *compiler) defaultCtor(cl *syntax.Class, name string) *FuncCode {
+	fc := &FuncCode{name: name, strict: true, isClassCtor: true, isMethod: true, source: c.an.src,
+		kind: syntax.FuncClassConstructor, isDefaultCtor: true, simpleParams: true}
+	if cl.Super != nil {
+		fc.isDerived = true
+		fc.kind = syntax.FuncDerivedConstructor
+		fc.code = []int32{opNewTarget, opSuperCallFwd, opInitFields, opReturn}
+		fc.maxStack = 4
+	} else {
+		fc.code = []int32{opUndef, opReturn}
+		fc.maxStack = 2
+	}
+	fc.lines = []pcPos{{0, int32(cl.Start)}}
+	return fc
+}
+
+// fieldInitBody compiles the body of a synthetic field initializer.
+func (c *compiler) fieldInitBody(f *syntax.Function) {
+	cl := f.Class
+	ci := c.an.classes[cl]
+	static := ci.staticInit == f
+	// private methods / accessors first
+	for _, m := range cl.Members {
+		if m.Static != static || m.Kind == syntax.MemberField || m.Kind == syntax.MemberStaticBlock {
+			continue
+		}
+		pn, ok := m.Key.(*syntax.PrivateName)
+		if !ok {
+			continue
+		}
+		c.emit(opThis)
+		c.loadPrivateName(pn)
+		c.resolveAndLoad(ci.privMethods[m])
+		kind := int32(1)
+		if m.Kind == syntax.MemberGetter {
+			kind = 2
+		} else if m.Kind == syntax.MemberSetter {
+			kind = 3
+		}
+		c.emit(opAddPrivMethod, kind)
+		c.emit(opPop)
+	}
+	for _, m := range cl.Members {
+		if m.Static != static {
+			continue
+		}
+		switch m.Kind {
+		case syntax.MemberStaticBlock:
+			if !static {
+				continue
+			}
+			c.closure(m.Func, "")
+			c.emit(opThis)
+			c.emit(opCallInit)
+		case syntax.MemberField:
+			c.markPos(m.Start)
+			c.emit(opThis)
+			name := ""
+			if pn, ok := m.Key.(*syntax.PrivateName); ok {
+				c.loadPrivateName(pn)
+				name = "#" + pn.Name
+				if m.Init != nil {
+					c.exprNamed(m.Init, name)
+				} else {
+					c.emit(opUndef)
+				}
+				c.emit(opDefPrivate)
+				c.emit(opPop)
+				continue
+			}
+			if m.Computed {
+				c.resolveAndLoad(ci.fieldKeys[m])
+			} else {
+				name, _ = propKeyString(m.Key)
+				c.pushString(name)
+			}
+			if m.Init != nil {
+				if m.Computed && isAnonFn(m.Init) {
+					c.expr(m.Init)
+					c.emit(opSetFuncName)
+				} else {
+					c.exprNamed(m.Init, name)
+				}
+			} else {
+				c.emit(opUndef)
+			}
+			c.emit(opDefineField)
+			c.emit(opPop)
+		}
+	}
+}
+
+// resolveAndLoad loads a binding from an enclosing scope by identity.
+func (c *compiler) resolveAndLoad(b *binding) {
+	r := c.resolve(b.name)
+	if r.b != b {
+		c.errorf(0, "internal error: hidden binding not visible")
+	}
+	c.loadBinding(b, false)
+}

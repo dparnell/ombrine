@@ -1,0 +1,28 @@
+Smith, John (\w+)\s(\w+)  false /(\w+)\s(\w+)/ 0
+true 2 true 3 false 0
+false 0 true 2
+true true xyxy aaa a
+42 17 50 5
+true true true false true true
+true false true true héllo true
+2024 05 3 3,7 8,10 on 2024-05
+aBBc a,b,c a,b, a,1,b,2, 4 1
+ a[a|c|b]c $0$0$0 ab$2b1c a<b>c
+["12","34"] null ["bc","b","c"] -1
+1,2,3 bbb
+TypeError
+g gi y /\// /(?:)/ /\n/
+SyntaxError
+SyntaxError
+SyntaxError
+true true true true true true true
+3 undefined true undefined zaacbbbcac,z,ac,a,,c
+/a/g [object RegExp] true object true
+bbb 0
+custom:str!
+,,,,, b
+true |a|b| 3
+-a-b-c- -😀-😀- 5
+true me,x
+\x61\.b true false true
+v-flag false true true

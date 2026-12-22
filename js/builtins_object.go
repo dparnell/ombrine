@@ -1,0 +1,766 @@
+package js
+
+func (rt *Runtime) toObjectArg(v Value) (*Object, error) {
+	return rt.ToObject(v)
+}
+
+// setIntegrity implements SetIntegrityLevel (sealed or frozen).
+func (rt *Runtime) setIntegrity(o *Object, frozen bool) (bool, error) {
+	ok, err := o.preventExtensions(rt)
+	if err != nil || !ok {
+		return false, err
+	}
+	if o.ex == nil {
+		// fast path for ordinary objects
+		if len(o.elems) > 0 {
+			o.moveElemsToShape()
+		}
+		o.flags |= ofNoElems
+		o.ensureDict()
+		for i := range o.shape.props {
+			p := &o.shape.props[i]
+			if p.flags&pDeleted != 0 {
+				continue
+			}
+			p.flags &^= pConfigurable
+			if frozen && p.flags&pAccessor == 0 {
+				p.flags &^= pWritable
+			}
+		}
+		o.shape.version++
+		if o.class == classArray && frozen {
+			o.flags |= ofLengthRO
+		}
+		return true, nil
+	}
+	keys, err := o.ownKeys(rt)
+	if err != nil {
+		return false, err
+	}
+	for _, k := range keys {
+		var d PropertyDescriptor
+		if frozen {
+			cur, ok, err := o.getOwnProperty(rt, k)
+			if err != nil {
+				return false, err
+			}
+			if !ok {
+				continue
+			}
+			if cur.isAccessor() {
+				d = PropertyDescriptor{Configurable: false, HasConfigurable: true}
+			} else {
+				d = PropertyDescriptor{Configurable: false, HasConfigurable: true, Writable: false, HasWritable: true}
+			}
+		} else {
+			d = PropertyDescriptor{Configurable: false, HasConfigurable: true}
+		}
+		if err := rt.definePropertyOrThrow(o, k, d); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// testIntegrity implements TestIntegrityLevel.
+func (rt *Runtime) testIntegrity(o *Object, frozen bool) (bool, error) {
+	ext, err := o.isExtensibleM(rt)
+	if err != nil || ext {
+		return false, err
+	}
+	keys, err := o.ownKeys(rt)
+	if err != nil {
+		return false, err
+	}
+	for _, k := range keys {
+		d, ok, err := o.getOwnProperty(rt, k)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			continue
+		}
+		if d.Configurable {
+			return false, nil
+		}
+		if frozen && d.isData() && d.Writable {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// enumerableOwn implements EnumerableOwnProperties (kind 0 keys, 1 values, 2 entries).
+func (rt *Runtime) enumerableOwn(o *Object, kind int) ([]Value, error) {
+	keys, err := o.ownKeys(rt)
+	if err != nil {
+		return nil, err
+	}
+	var out []Value
+	for _, k := range keys {
+		if k.sym != nil {
+			continue
+		}
+		if o.ex == nil {
+			// fast path
+			d, ok := o.ordinaryGetOwn(k)
+			if !ok || !d.Enumerable {
+				continue
+			}
+		} else {
+			d, ok, err := o.getOwnProperty(rt, k)
+			if err != nil {
+				return nil, err
+			}
+			if !ok || !d.Enumerable {
+				continue
+			}
+		}
+		if kind == 0 {
+			out = append(out, k.toValue())
+			continue
+		}
+		v, err := o.get(rt, k, o.Value())
+		if err != nil {
+			return nil, err
+		}
+		if kind == 1 {
+			out = append(out, v)
+		} else {
+			out = append(out, rt.NewArray(k.toValue(), v).Value())
+		}
+	}
+	return out, nil
+}
+
+func (rt *Runtime) objectDefineProperties(o *Object, props Value) error {
+	po, err := rt.ToObject(props)
+	if err != nil {
+		return err
+	}
+	keys, err := po.ownKeys(rt)
+	if err != nil {
+		return err
+	}
+	type kd struct {
+		k PropertyKey
+		d PropertyDescriptor
+	}
+	var list []kd
+	for _, k := range keys {
+		pd, ok, err := po.getOwnProperty(rt, k)
+		if err != nil {
+			return err
+		}
+		if !ok || !pd.Enumerable {
+			continue
+		}
+		dv, err := po.get(rt, k, po.Value())
+		if err != nil {
+			return err
+		}
+		d, err := rt.toPropertyDescriptor(dv)
+		if err != nil {
+			return err
+		}
+		list = append(list, kd{k, d})
+	}
+	for _, e := range list {
+		if err := rt.definePropertyOrThrow(o, e.k, e.d); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (rt *Runtime) builtinTag(o *Object) (string, error) {
+	isArr, err := rt.isArrayValue(o.Value())
+	if err != nil {
+		return "", err
+	}
+	if isArr {
+		return "Array", nil
+	}
+	switch o.class {
+	case classArguments:
+		return "Arguments", nil
+	case classError:
+		return "Error", nil
+	case classBoolean:
+		return "Boolean", nil
+	case classNumber:
+		return "Number", nil
+	case classString:
+		return "String", nil
+	case classDate:
+		return "Date", nil
+	case classRegExp:
+		return "RegExp", nil
+	}
+	if o.isCallable() {
+		return "Function", nil
+	}
+	return "Object", nil
+}
+
+func (rt *Runtime) initObject() {
+	op := rt.objectProto
+	ctor := rt.newNativeCtor("Object", 1, func(rt *Runtime, this Value, args []Value, nt *Object) (Value, error) {
+		if nt != nil && nt != rt.objectCtor {
+			o, err := rt.ordinaryCreateFromCtor(nt, rt.objectProto, classObject)
+			if err != nil {
+				return Undefined, err
+			}
+			return o.Value(), nil
+		}
+		v := arg(args, 0)
+		if v.IsNullish() {
+			return rt.NewObject().Value(), nil
+		}
+		o, err := rt.ToObject(v)
+		if err != nil {
+			return Undefined, err
+		}
+		return o.Value(), nil
+	}, op)
+	rt.objectCtor = ctor
+	rt.setGlobal("Object", ctor.Value())
+
+	m := func(name string, n int, f nativeFn) { rt.defineMethod(ctor, name, n, f) }
+	m("assign", 2, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		to, err := rt.ToObject(arg(args, 0))
+		if err != nil {
+			return Undefined, err
+		}
+		for _, src := range args[min(1, len(args)):] {
+			if src.IsNullish() {
+				continue
+			}
+			from, _ := rt.ToObject(src)
+			keys, err := from.ownKeys(rt)
+			if err != nil {
+				return Undefined, err
+			}
+			for _, k := range keys {
+				d, ok, err := from.getOwnProperty(rt, k)
+				if err != nil {
+					return Undefined, err
+				}
+				if !ok || !d.Enumerable {
+					continue
+				}
+				v, err := from.get(rt, k, from.Value())
+				if err != nil {
+					return Undefined, err
+				}
+				if err := rt.setProp(to, k, v); err != nil {
+					return Undefined, err
+				}
+			}
+		}
+		return to.Value(), nil
+	})
+	m("create", 2, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		p := arg(args, 0)
+		if p.kind != KindObject && p.kind != KindNull {
+			return Undefined, rt.typeError("Object prototype may only be an Object or null: %s", rt.describeValue(p))
+		}
+		var proto *Object
+		if p.kind == KindObject {
+			proto = p.obj()
+		}
+		o := rt.newObjectProto(proto)
+		if props := arg(args, 1); props.kind != KindUndefined {
+			if err := rt.objectDefineProperties(o, props); err != nil {
+				return Undefined, err
+			}
+		}
+		return o.Value(), nil
+	})
+	m("defineProperties", 2, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		o := arg(args, 0)
+		if o.kind != KindObject {
+			return Undefined, rt.typeError("Object.defineProperties called on non-object")
+		}
+		return o, rt.objectDefineProperties(o.obj(), arg(args, 1))
+	})
+	m("defineProperty", 3, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		o := arg(args, 0)
+		if o.kind != KindObject {
+			return Undefined, rt.typeError("Object.defineProperty called on non-object")
+		}
+		k, err := rt.toPropertyKey(arg(args, 1))
+		if err != nil {
+			return Undefined, err
+		}
+		d, err := rt.toPropertyDescriptor(arg(args, 2))
+		if err != nil {
+			return Undefined, err
+		}
+		return o, rt.definePropertyOrThrow(o.obj(), k, d)
+	})
+	for i, name := range []string{"keys", "values", "entries"} {
+		kind := i
+		m(name, 1, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+			o, err := rt.ToObject(arg(args, 0))
+			if err != nil {
+				return Undefined, err
+			}
+			l, err := rt.enumerableOwn(o, kind)
+			if err != nil {
+				return Undefined, err
+			}
+			return rt.newArrayFromSlice(l).Value(), nil
+		})
+	}
+	m("freeze", 1, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		o := arg(args, 0)
+		if o.kind != KindObject {
+			return o, nil
+		}
+		ok, err := rt.setIntegrity(o.obj(), true)
+		if err != nil {
+			return Undefined, err
+		}
+		if !ok {
+			return Undefined, rt.typeError("Cannot freeze")
+		}
+		return o, nil
+	})
+	m("seal", 1, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		o := arg(args, 0)
+		if o.kind != KindObject {
+			return o, nil
+		}
+		ok, err := rt.setIntegrity(o.obj(), false)
+		if err != nil {
+			return Undefined, err
+		}
+		if !ok {
+			return Undefined, rt.typeError("Cannot seal")
+		}
+		return o, nil
+	})
+	m("preventExtensions", 1, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		o := arg(args, 0)
+		if o.kind != KindObject {
+			return o, nil
+		}
+		ok, err := o.obj().preventExtensions(rt)
+		if err != nil {
+			return Undefined, err
+		}
+		if !ok {
+			return Undefined, rt.typeError("Cannot prevent extensions")
+		}
+		return o, nil
+	})
+	m("isFrozen", 1, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		o := arg(args, 0)
+		if o.kind != KindObject {
+			return valTrue, nil
+		}
+		r, err := rt.testIntegrity(o.obj(), true)
+		return Bool(r), err
+	})
+	m("isSealed", 1, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		o := arg(args, 0)
+		if o.kind != KindObject {
+			return valTrue, nil
+		}
+		r, err := rt.testIntegrity(o.obj(), false)
+		return Bool(r), err
+	})
+	m("isExtensible", 1, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		o := arg(args, 0)
+		if o.kind != KindObject {
+			return valFalse, nil
+		}
+		r, err := o.obj().isExtensibleM(rt)
+		return Bool(r), err
+	})
+	m("fromEntries", 1, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		it := arg(args, 0)
+		if it.IsNullish() {
+			return Undefined, rt.typeError("%s is not iterable", rt.describeValue(it))
+		}
+		o := rt.NewObject()
+		err := rt.iterate(it, func(e Value) error {
+			if e.kind != KindObject {
+				return rt.typeError("Iterator value %s is not an entry object", rt.describeValue(e))
+			}
+			k, err := e.obj().getV(rt, idxKey(0))
+			if err != nil {
+				return err
+			}
+			v, err := e.obj().getV(rt, idxKey(1))
+			if err != nil {
+				return err
+			}
+			pk, err := rt.toPropertyKey(k)
+			if err != nil {
+				return err
+			}
+			_, err = rt.createDataProperty(o, pk, v)
+			return err
+		})
+		return o.Value(), err
+	})
+	m("getOwnPropertyDescriptor", 2, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		o, err := rt.ToObject(arg(args, 0))
+		if err != nil {
+			return Undefined, err
+		}
+		k, err := rt.toPropertyKey(arg(args, 1))
+		if err != nil {
+			return Undefined, err
+		}
+		d, ok, err := o.getOwnProperty(rt, k)
+		if err != nil || !ok {
+			return Undefined, err
+		}
+		return rt.fromPropertyDescriptor(d).Value(), nil
+	})
+	m("getOwnPropertyDescriptors", 1, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		o, err := rt.ToObject(arg(args, 0))
+		if err != nil {
+			return Undefined, err
+		}
+		keys, err := o.ownKeys(rt)
+		if err != nil {
+			return Undefined, err
+		}
+		res := rt.NewObject()
+		for _, k := range keys {
+			d, ok, err := o.getOwnProperty(rt, k)
+			if err != nil {
+				return Undefined, err
+			}
+			if ok {
+				rt.createDataProperty(res, k, rt.fromPropertyDescriptor(d).Value())
+			}
+		}
+		return res.Value(), nil
+	})
+	ownKeysOf := func(rt *Runtime, v Value, syms bool) (Value, error) {
+		o, err := rt.ToObject(v)
+		if err != nil {
+			return Undefined, err
+		}
+		keys, err := o.ownKeys(rt)
+		if err != nil {
+			return Undefined, err
+		}
+		var out []Value
+		for _, k := range keys {
+			if (k.sym != nil) == syms {
+				out = append(out, k.toValue())
+			}
+		}
+		return rt.newArrayFromSlice(out).Value(), nil
+	}
+	m("getOwnPropertyNames", 1, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		return ownKeysOf(rt, arg(args, 0), false)
+	})
+	m("getOwnPropertySymbols", 1, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		return ownKeysOf(rt, arg(args, 0), true)
+	})
+	m("getPrototypeOf", 1, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		o, err := rt.ToObject(arg(args, 0))
+		if err != nil {
+			return Undefined, err
+		}
+		p, err := o.getPrototypeOf(rt)
+		if err != nil {
+			return Undefined, err
+		}
+		if p == nil {
+			return Null, nil
+		}
+		return p.Value(), nil
+	})
+	m("setPrototypeOf", 2, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		ov := arg(args, 0)
+		if ov.IsNullish() {
+			return Undefined, rt.typeError("Object.setPrototypeOf called on null or undefined")
+		}
+		p := arg(args, 1)
+		if p.kind != KindObject && p.kind != KindNull {
+			return Undefined, rt.typeError("Object prototype may only be an Object or null: %s", rt.describeValue(p))
+		}
+		if ov.kind != KindObject {
+			return ov, nil
+		}
+		var proto *Object
+		if p.kind == KindObject {
+			proto = p.obj()
+		}
+		ok, err := ov.obj().setPrototypeOf(rt, proto)
+		if err != nil {
+			return Undefined, err
+		}
+		if !ok {
+			return Undefined, rt.typeError("Cyclic __proto__ value or object not extensible")
+		}
+		return ov, nil
+	})
+	m("hasOwn", 2, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		o, err := rt.ToObject(arg(args, 0))
+		if err != nil {
+			return Undefined, err
+		}
+		k, err := rt.toPropertyKey(arg(args, 1))
+		if err != nil {
+			return Undefined, err
+		}
+		r, err := o.hasOwnProperty(rt, k)
+		return Bool(r), err
+	})
+	m("is", 2, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		return Bool(sameValue(arg(args, 0), arg(args, 1))), nil
+	})
+	m("groupBy", 2, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		res := rt.newObjectProto(nil)
+		var order []PropertyKey
+		groups := map[PropertyKey]*Object{}
+		err := rt.groupBy(arg(args, 0), arg(args, 1), true, func(k Value, v Value) error {
+			pk, _ := rt.toPropertyKey(k)
+			g := groups[pk]
+			if g == nil {
+				g = rt.newArray(0)
+				groups[pk] = g
+				order = append(order, pk)
+			}
+			g.elems = append(g.elems, v)
+			g.alen++
+			return nil
+		})
+		if err != nil {
+			return Undefined, err
+		}
+		for _, k := range order {
+			rt.createDataProperty(res, k, groups[k].Value())
+		}
+		return res.Value(), nil
+	})
+
+	// Object.prototype
+	pm := func(name string, n int, f nativeFn) { rt.defineMethod(op, name, n, f) }
+	pm("hasOwnProperty", 1, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		k, err := rt.toPropertyKey(arg(args, 0))
+		if err != nil {
+			return Undefined, err
+		}
+		o, err := rt.ToObject(this)
+		if err != nil {
+			return Undefined, err
+		}
+		r, err := o.hasOwnProperty(rt, k)
+		return Bool(r), err
+	})
+	pm("isPrototypeOf", 1, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		v := arg(args, 0)
+		if v.kind != KindObject {
+			return valFalse, nil
+		}
+		o, err := rt.ToObject(this)
+		if err != nil {
+			return Undefined, err
+		}
+		p := v.obj()
+		for i := 0; i < 1000000; i++ {
+			p, err = p.getPrototypeOf(rt)
+			if err != nil {
+				return Undefined, err
+			}
+			if p == nil {
+				return valFalse, nil
+			}
+			if p == o {
+				return valTrue, nil
+			}
+		}
+		return valFalse, nil
+	})
+	pm("propertyIsEnumerable", 1, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		k, err := rt.toPropertyKey(arg(args, 0))
+		if err != nil {
+			return Undefined, err
+		}
+		o, err := rt.ToObject(this)
+		if err != nil {
+			return Undefined, err
+		}
+		d, ok, err := o.getOwnProperty(rt, k)
+		if err != nil {
+			return Undefined, err
+		}
+		return Bool(ok && d.Enumerable), nil
+	})
+	pm("toLocaleString", 0, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		return rt.invoke(this, wkey("toString"))
+	})
+	pm("toString", 0, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		return rt.objectToString(this)
+	})
+	pm("valueOf", 0, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		o, err := rt.ToObject(this)
+		if err != nil {
+			return Undefined, err
+		}
+		return o.Value(), nil
+	})
+	protoGet := rt.newNativeFunc("get __proto__", 0, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		o, err := rt.ToObject(this)
+		if err != nil {
+			return Undefined, err
+		}
+		p, err := o.getPrototypeOf(rt)
+		if err != nil || p == nil {
+			return Null, err
+		}
+		return p.Value(), nil
+	})
+	protoSet := rt.newNativeFunc("set __proto__", 1, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		if this.IsNullish() {
+			return Undefined, rt.typeError("Object.prototype.__proto__ called on null or undefined")
+		}
+		p := arg(args, 0)
+		if (p.kind != KindObject && p.kind != KindNull) || this.kind != KindObject {
+			return Undefined, nil
+		}
+		var proto *Object
+		if p.kind == KindObject {
+			proto = p.obj()
+		}
+		ok, err := this.obj().setPrototypeOf(rt, proto)
+		if err != nil {
+			return Undefined, err
+		}
+		if !ok {
+			return Undefined, rt.typeError("Cyclic __proto__ value")
+		}
+		return Undefined, nil
+	})
+	op.setOwnAccessor(wkey("__proto__"), protoGet, protoSet, pConfigurable)
+	defAcc := func(name string, getter bool) {
+		pm(name, 2, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+			o, err := rt.ToObject(this)
+			if err != nil {
+				return Undefined, err
+			}
+			f := arg(args, 1)
+			if !f.IsCallable() {
+				return Undefined, rt.typeError("Object.prototype.%s: Expecting function", name)
+			}
+			k, err := rt.toPropertyKey(arg(args, 0))
+			if err != nil {
+				return Undefined, err
+			}
+			d := PropertyDescriptor{Enumerable: true, HasEnumerable: true, Configurable: true, HasConfigurable: true}
+			if getter {
+				d.Get, d.HasGet = f, true
+			} else {
+				d.Set, d.HasSet = f, true
+			}
+			return Undefined, rt.definePropertyOrThrow(o, k, d)
+		})
+	}
+	defAcc("__defineGetter__", true)
+	defAcc("__defineSetter__", false)
+	lookAcc := func(name string, getter bool) {
+		pm(name, 1, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+			o, err := rt.ToObject(this)
+			if err != nil {
+				return Undefined, err
+			}
+			k, err := rt.toPropertyKey(arg(args, 0))
+			if err != nil {
+				return Undefined, err
+			}
+			for i := 0; o != nil && i < 1000000; i++ {
+				d, ok, err := o.getOwnProperty(rt, k)
+				if err != nil {
+					return Undefined, err
+				}
+				if ok {
+					if d.isAccessor() {
+						if getter {
+							return d.Get, nil
+						}
+						return d.Set, nil
+					}
+					return Undefined, nil
+				}
+				o, err = o.getPrototypeOf(rt)
+				if err != nil {
+					return Undefined, err
+				}
+			}
+			return Undefined, nil
+		})
+	}
+	lookAcc("__lookupGetter__", true)
+	lookAcc("__lookupSetter__", false)
+}
+
+func (rt *Runtime) objectToString(this Value) (Value, error) {
+	switch this.kind {
+	case KindUndefined:
+		return strVal(newFlatString("[object Undefined]")), nil
+	case KindNull:
+		return strVal(newFlatString("[object Null]")), nil
+	}
+	o, err := rt.ToObject(this)
+	if err != nil {
+		return Undefined, err
+	}
+	tag, err := rt.builtinTag(o)
+	if err != nil {
+		return Undefined, err
+	}
+	t, err := o.get(rt, SymKey(SymToStringTag), o.Value())
+	if err != nil {
+		return Undefined, err
+	}
+	if t.kind == KindString {
+		b := newStringBuilder()
+		b.appendASCII("[object ")
+		b.appendStr(t.str())
+		b.appendASCII("]")
+		return strVal(b.String()), nil
+	}
+	if tag == "Object" {
+		return strVal(strObjectObj), nil
+	}
+	return strVal(newFlatString("[object " + tag + "]")), nil
+}
+
+// groupBy implements GroupBy; cb receives (key, value).
+func (rt *Runtime) groupBy(items, cbv Value, propKeys bool, add func(k, v Value) error) error {
+	if items.IsNullish() {
+		return rt.typeError("groupBy called on null or undefined")
+	}
+	if !cbv.IsCallable() {
+		return rt.typeError("%s is not a function", rt.describeValue(cbv))
+	}
+	cb := cbv.obj()
+	k := 0
+	return rt.iterate(items, func(v Value) error {
+		key, err := rt.call(cb, Undefined, []Value{v, Int(k)})
+		if err != nil {
+			return err
+		}
+		if propKeys {
+			pk, err := rt.toPropertyKey(key)
+			if err != nil {
+				return err
+			}
+			key = pk.toValue()
+		} else if key.kind == KindNumber && key.num == 0 {
+			key = Number(0)
+		}
+		k++
+		return add(key, v)
+	})
+}

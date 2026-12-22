@@ -1,0 +1,453 @@
+package js
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+
+	"browser/js/syntax"
+)
+
+// Opcodes. Each instruction is an opcode followed by a fixed number of
+// int32 operands (see opInfo).
+const (
+	opNop int32 = iota
+	opPop
+	opDup
+	opDup2
+	opSwap
+	opRot3 // a b c -> c a b
+	opRot4 // a b c d -> d a b c
+	opPick // n: push copy of stack[top-n]
+	opUndef
+	opNull
+	opTrue
+	opFalse
+	opEmpty
+	opInt   // imm
+	opConst // k
+
+	opGetLocal    // r
+	opSetLocal    // r (keeps value)
+	opPutLocal    // r (pops)
+	opGetLocalChk // r nameK
+	opPutLocalChk // r nameK (assignment; throws if uninitialized)
+	opGetArg      // i
+	opPutArg      // i
+	opGetEnv      // depth slot
+	opPutEnv      // depth slot
+	opGetEnvChk   // depth slot nameK
+	opPutEnvChk   // depth slot nameK
+	opPushScope   // descK
+	opPopScope
+	opCopyScope
+	opPushWith
+
+	opGetGlobal       // nameK ic
+	opGetGlobalTypeof // nameK
+	opPutGlobal       // nameK strict ic
+	opGetName         // nameK
+	opPutName         // nameK strict
+	opTypeofName      // nameK
+	opDeleteName      // nameK
+	opGetNameThis     // nameK : pushes fn this
+	opDeclareGlobals  // k
+	opInitGlobalLex   // nameK
+	opDeclareEvalVar  // nameK
+	opPutEvalFunc     // nameK
+
+	opGetProp       // nameK ic
+	opPutProp       // nameK ic   obj v -> v
+	opGetElem       // obj key -> v
+	opPutElem       // obj key v -> v
+	opGetMethod     // nameK ic   obj -> fn obj
+	opGetElemMethod // obj key -> fn obj
+	opDeleteProp    // nameK
+	opDeleteElem
+	opIn
+	opPrivateIn      // pn obj -> bool
+	opGetSuper       // key -> v
+	opPutSuper       // key v -> v
+	opGetSuperMethod // key -> fn this
+	opGetPrivate     // obj pn -> v
+	opPutPrivate     // obj pn v -> v
+	opDefPrivate     // obj pn v -> obj  (field add)
+	opAddPrivMethod  // obj pn fn kind -> obj  ... kind operand
+	opNewPrivateName // nameK
+
+	opNewObject
+	opNewArray        // n hint
+	opArrayPush       // arr v -> arr
+	opArrayHole       // arr -> arr
+	opArraySpread     // arr iterable -> arr
+	opDefineField     // obj key v -> obj
+	opDefineFieldName // nameK  obj v -> obj
+	opDefineMethod    // kind flags: obj key fn -> obj
+	opCopyData        // obj src -> obj
+	opCopyDataExcl    // n: src k1..kn -> newobj
+	opSetProtoLit     // obj v -> obj
+	opToPropertyKey
+	opRegExp      // k
+	opTemplateObj // k
+
+	opClosure        // funcK
+	opClass          // funcK flags : [heritage] -> ctor proto
+	opSetHome        // fn home -> fn  (internal)
+	opSetFuncName    // fn key -> fn
+	opSetClassFields // ctor fieldsFn -> ctor
+	opCallInit       // fn this -> (calls fn with this, discards result)
+
+	opCall       // argc
+	opCallSpread // fn this arr -> v
+	opNew        // argc
+	opNewSpread  // fn arr -> v
+	opSuperCall  // argc
+	opSuperCallSpread
+	opSuperCallFwd // default derived constructor
+	opCallEval     // argc
+	opReturn
+	opReturnDerived // v thisv -> return
+	opThis
+	opNewTarget
+	opCallee
+	opArguments
+	opRestArgs // from
+	opArgc
+
+	opAdd
+	opSub
+	opMul
+	opDiv
+	opMod
+	opExp
+	opNeg
+	opPos
+	opBitNot
+	opBitAnd
+	opBitOr
+	opBitXor
+	opShl
+	opSar
+	opShr
+	opNot
+	opInc
+	opDec
+	opToNumeric
+	opEq
+	opNe
+	opSeq
+	opSne
+	opLt
+	opGt
+	opLe
+	opGe
+	opInstanceOf
+	opTypeof
+	opToString
+	opVoid
+
+	opJump                 // t
+	opJumpIfFalse          // t
+	opJumpIfTrue           // t
+	opJumpIfFalseKeep      // t
+	opJumpIfTrueKeep       // t
+	opJumpIfNotNullishKeep // t  (keeps & jumps if not nullish, else pops)
+	opJumpIfNullish        // t  (pops & jumps if nullish, else keeps)
+	opJumpIfNotUndef       // t  (keeps & jumps if not undefined, else pops)
+	opJumpIfEqInt          // r imm t : if locals[r] == imm jump
+
+	opThrow
+	opTryEnter // catchT
+	opTryExit
+	opThrowRef       // nameK
+	opThrowConst     // nameK
+	opThrowTypeError // msgK
+	opCheckCoercible
+
+	opGetIterator      // obj -> iter next
+	opGetAsyncIterator // obj -> iter next
+	opIterStep         // r doneT : -> value (or jump)
+	opIterClose        // r
+	opIterCloseQuiet   // r
+	opIterCallNext     // r : -> result
+	opIterResult       // doneT : result -> value (or jump, popping)
+	opDestructStep     // r : -> value (undefined when done); r+2 holds done flag
+	opDestructRest     // r : -> array
+	opDestructClose    // r : close if not done
+	opForInStart       // obj -> enumerator
+	opForInNext        // r doneT
+
+	opInitialYield
+	opYield          // value -> (suspend) -> received mode
+	opYieldRaw       // innerResult -> (suspend) -> received mode
+	opAwait          // value -> (suspend) -> received mode
+	opResumeGen      // retT : received mode -> received (throws / jumps on return)
+	opResumeAwait    // received mode -> received
+	opDelegateCall   // r modeR : received -> innerResult   (r: iter, r+1: next)
+	opDelegateCheck  // doneT : innerResult -> innerResult (not done) | value (jump)
+	opAsyncGenResult // for async generator yield* unwrap: result -> value done(bool)
+
+	opDebugger
+	opCheckThisInit // v -> v
+	opThrowSuperTwice
+	opLoopHint
+	opInitFields        // obj -> obj : run active function's field initializers
+	opJumpIfNullishCall // t : [fn this] -> if fn nullish: [undefined] & jump
+	opGetImport         // idx nameK : -> value (module import binding)
+	opImportCall        // spec options -> promise
+	opImportMeta        // -> import.meta object
+
+	numOps
+)
+
+type opDesc struct {
+	name string
+	n    int // operand count
+}
+
+var opInfo = [numOps]opDesc{
+	opNop: {"nop", 0}, opPop: {"pop", 0}, opDup: {"dup", 0}, opDup2: {"dup2", 0}, opSwap: {"swap", 0},
+	opRot3: {"rot3", 0}, opRot4: {"rot4", 0}, opPick: {"pick", 1},
+	opUndef: {"undef", 0}, opNull: {"null", 0}, opTrue: {"true", 0}, opFalse: {"false", 0}, opEmpty: {"empty", 0},
+	opInt: {"int", 1}, opConst: {"const", 1},
+	opGetLocal: {"getlocal", 1}, opSetLocal: {"setlocal", 1}, opPutLocal: {"putlocal", 1},
+	opGetLocalChk: {"getlocalchk", 2}, opPutLocalChk: {"putlocalchk", 2},
+	opGetArg: {"getarg", 1}, opPutArg: {"putarg", 1},
+	opGetEnv: {"getenv", 2}, opPutEnv: {"putenv", 2}, opGetEnvChk: {"getenvchk", 3}, opPutEnvChk: {"putenvchk", 3},
+	opPushScope: {"pushscope", 1}, opPopScope: {"popscope", 0}, opCopyScope: {"copyscope", 0}, opPushWith: {"pushwith", 0},
+	opGetGlobal: {"getglobal", 2}, opGetGlobalTypeof: {"getglobaltypeof", 1}, opPutGlobal: {"putglobal", 3},
+	opGetName: {"getname", 1}, opPutName: {"putname", 2}, opTypeofName: {"typeofname", 1}, opDeleteName: {"deletename", 1},
+	opGetNameThis: {"getnamethis", 1}, opDeclareGlobals: {"declareglobals", 1}, opInitGlobalLex: {"initgloballex", 1},
+	opDeclareEvalVar: {"declareevalvar", 1}, opPutEvalFunc: {"putevalfunc", 1},
+	opGetProp: {"getprop", 2}, opPutProp: {"putprop", 2}, opGetElem: {"getelem", 0}, opPutElem: {"putelem", 0},
+	opGetMethod: {"getmethod", 2}, opGetElemMethod: {"getelemmethod", 0}, opDeleteProp: {"deleteprop", 1},
+	opDeleteElem: {"deleteelem", 0}, opIn: {"in", 0}, opPrivateIn: {"privatein", 0},
+	opGetSuper: {"getsuper", 0}, opPutSuper: {"putsuper", 0}, opGetSuperMethod: {"getsupermethod", 0},
+	opGetPrivate: {"getprivate", 0}, opPutPrivate: {"putprivate", 0}, opDefPrivate: {"defprivate", 0},
+	opAddPrivMethod: {"addprivmethod", 1}, opNewPrivateName: {"newprivatename", 1},
+	opNewObject: {"newobject", 0}, opNewArray: {"newarray", 1}, opArrayPush: {"arraypush", 0}, opArrayHole: {"arrayhole", 0},
+	opArraySpread: {"arrayspread", 0}, opDefineField: {"definefield", 0}, opDefineFieldName: {"definefieldname", 1},
+	opDefineMethod: {"definemethod", 2}, opCopyData: {"copydata", 0}, opCopyDataExcl: {"copydataexcl", 1},
+	opSetProtoLit: {"setprotolit", 0}, opToPropertyKey: {"topropertykey", 0}, opRegExp: {"regexp", 1}, opTemplateObj: {"templateobj", 1},
+	opClosure: {"closure", 1}, opClass: {"class", 2}, opSetHome: {"sethome", 0}, opSetFuncName: {"setfuncname", 0},
+	opSetClassFields: {"setclassfields", 0}, opCallInit: {"callinit", 0},
+	opCall: {"call", 1}, opCallSpread: {"callspread", 0}, opNew: {"new", 1}, opNewSpread: {"newspread", 0},
+	opSuperCall: {"supercall", 1}, opSuperCallSpread: {"supercallspread", 0}, opSuperCallFwd: {"supercallfwd", 0},
+	opCallEval: {"calleval", 1}, opReturn: {"return", 0}, opReturnDerived: {"returnderived", 0},
+	opThis: {"this", 0}, opNewTarget: {"newtarget", 0}, opCallee: {"callee", 0}, opArguments: {"arguments", 0},
+	opRestArgs: {"restargs", 1}, opArgc: {"argc", 0},
+	opAdd: {"add", 0}, opSub: {"sub", 0}, opMul: {"mul", 0}, opDiv: {"div", 0}, opMod: {"mod", 0}, opExp: {"exp", 0},
+	opNeg: {"neg", 0}, opPos: {"pos", 0}, opBitNot: {"bitnot", 0}, opBitAnd: {"bitand", 0}, opBitOr: {"bitor", 0},
+	opBitXor: {"bitxor", 0}, opShl: {"shl", 0}, opSar: {"sar", 0}, opShr: {"shr", 0}, opNot: {"not", 0},
+	opInc: {"inc", 0}, opDec: {"dec", 0}, opToNumeric: {"tonumeric", 0},
+	opEq: {"eq", 0}, opNe: {"ne", 0}, opSeq: {"seq", 0}, opSne: {"sne", 0}, opLt: {"lt", 0}, opGt: {"gt", 0},
+	opLe: {"le", 0}, opGe: {"ge", 0}, opInstanceOf: {"instanceof", 0}, opTypeof: {"typeof", 0}, opToString: {"tostring", 0},
+	opVoid: {"void", 0},
+	opJump: {"jump", 1}, opJumpIfFalse: {"jumpiffalse", 1}, opJumpIfTrue: {"jumpiftrue", 1},
+	opJumpIfFalseKeep: {"jumpiffalsekeep", 1}, opJumpIfTrueKeep: {"jumpiftruekeep", 1},
+	opJumpIfNotNullishKeep: {"jumpifnotnullishkeep", 1}, opJumpIfNullish: {"jumpifnullish", 1},
+	opJumpIfNotUndef: {"jumpifnotundef", 1}, opJumpIfEqInt: {"jumpifeqint", 3},
+	opThrow: {"throw", 0}, opTryEnter: {"tryenter", 1}, opTryExit: {"tryexit", 0}, opThrowRef: {"throwref", 1},
+	opThrowConst: {"throwconst", 1}, opThrowTypeError: {"throwtypeerror", 1}, opCheckCoercible: {"checkcoercible", 0},
+	opGetIterator: {"getiterator", 0}, opGetAsyncIterator: {"getasynciterator", 0}, opIterStep: {"iterstep", 2},
+	opIterClose: {"iterclose", 1}, opIterCloseQuiet: {"itercloseq", 1}, opIterCallNext: {"itercallnext", 1},
+	opIterResult: {"iterresult", 1}, opDestructStep: {"destructstep", 1}, opDestructRest: {"destructrest", 1},
+	opDestructClose: {"destructclose", 1}, opForInStart: {"forinstart", 0}, opForInNext: {"forinnext", 2},
+	opInitialYield: {"initialyield", 0}, opYield: {"yield", 0}, opYieldRaw: {"yieldraw", 0}, opAwait: {"await", 0},
+	opResumeGen: {"resumegen", 1}, opResumeAwait: {"resumeawait", 0}, opDelegateCall: {"delegatecall", 2},
+	opDelegateCheck: {"delegatecheck", 2}, opAsyncGenResult: {"asyncgenresult", 0},
+	opDebugger: {"debugger", 0}, opCheckThisInit: {"checkthisinit", 0}, opThrowSuperTwice: {"throwsupertwice", 0},
+	opLoopHint: {"loophint", 0}, opInitFields: {"initfields", 0}, opJumpIfNullishCall: {"jumpifnullishcall", 1},
+	opGetImport: {"getimport", 2}, opImportCall: {"importcall", 0}, opImportMeta: {"importmeta", 0},
+}
+
+// resume modes
+const (
+	resumeNext   = 0
+	resumeThrow  = 1
+	resumeReturn = 2
+)
+
+// define-method kinds
+const (
+	dmMethod = 0
+	dmGetter = 1
+	dmSetter = 2
+)
+
+// scopeDesc describes a runtime environment layout.
+type scopeDesc struct {
+	names       []string // slot names
+	tdz         []bool   // slot starts uninitialized
+	consts      []bool   // slot is immutable (const / class inner name)
+	strictC     []bool   // assignment to immutable throws even in sloppy mode
+	isFuncScope bool     // function var scope (eval var target)
+	size        int
+}
+
+// propIC is an inline cache entry for property access.
+type propIC struct {
+	shape   *Shape
+	version uint32
+	slot    int32
+	holder  *Object // non-nil: property found on this prototype
+	hshape  *Shape
+	hver    uint32
+	trans   *transIC // add-property transition cache (put sites)
+	deep    *protoIC // property found deeper in the prototype chain (get sites)
+}
+
+// protoIC caches a property found on a prototype at depth 1..maxTransProtos
+// (data or accessor), validated by the identity and shape of every object
+// on the path.
+type protoIC struct {
+	n      int
+	protos [maxTransProtos]*Object
+	shapes [maxTransProtos]*Shape
+	vers   [maxTransProtos]uint32
+	slot   int32
+}
+
+// deepSentinel marks a propIC holding a protoIC.
+var deepSentinel = &Object{}
+
+// transIC caches "add a new own data property" for objects of a given
+// shape whose prototype chain is unchanged and lacks the key.
+type transIC struct {
+	newShape *Shape
+	nprotos  int
+	protos   [maxTransProtos]*Object
+	pshapes  [maxTransProtos]*Shape
+	pvers    [maxTransProtos]uint32
+}
+
+const maxTransProtos = 4
+
+// transSentinel marks a propIC that holds a transition (so the own-slot
+// fast path in the interpreter loop does not match it).
+var transSentinel = &Object{}
+
+// globalIC caches global lookups.
+type globalIC struct {
+	shape   *Shape
+	version uint32
+	slot    int32
+	lex     *globalBinding
+}
+
+type pcPos struct {
+	pc  int32
+	pos int32
+}
+
+// FuncCode is compiled bytecode for a function or script.
+type FuncCode struct {
+	name          string
+	code          []int32
+	consts        []Value
+	names         []PropertyKey
+	funcs         []*FuncCode
+	descs         []*scopeDesc
+	templates     []*templateSite
+	regexps       []*regexpSite
+	globals       []*globalDecls
+	nparams       int // formal parameter slots (args area size)
+	length        int // function .length
+	nlocals       int
+	maxStack      int
+	nics          int
+	ngics         int
+	strict        bool
+	isArrow       bool
+	isGen         bool
+	isAsync       bool
+	isTopLevel    bool
+	isEval        bool
+	isClassCtor   bool
+	isDerived     bool
+	isMethod      bool // has home object (methods/getters/setters/ctors)
+	needsArgs     bool
+	simpleParams  bool
+	isDefaultCtor bool
+	kind          syntax.FuncKind
+	source        *syntax.Source
+	srcStart      int
+	srcEnd        int
+	lines         []pcPos
+	callNames     map[int]string
+	argMap        []int32 // mapped arguments: param index -> env slot (-1 unmapped)
+	// modules
+	module      *moduleRecord // owning module (all functions of a module)
+	moduleDesc  *scopeDesc    // module body: environment layout
+	moduleFuncs []moduleFunc  // module body: hoisted function declarations
+	ics         []propIC
+	gics        []globalIC
+}
+
+type moduleFunc struct {
+	fn   int32 // index into funcs
+	slot int32 // module environment slot
+}
+
+type templateSite struct {
+	cooked []Value
+	raw    []Value
+	obj    *Object
+}
+
+type regexpSite struct {
+	pattern  string
+	flags    string
+	compiled any
+	armed    bool // step limit / interrupt hook installed
+}
+
+type globalDecls struct {
+	vars   []string
+	funcs  []string
+	lets   []string
+	consts []string
+}
+
+// position maps a pc to source line/col.
+func (fc *FuncCode) position(pc int) (int, int) {
+	if fc.source == nil || len(fc.lines) == 0 {
+		return 0, 0
+	}
+	i := sort.Search(len(fc.lines), func(i int) bool { return int(fc.lines[i].pc) > pc }) - 1
+	if i < 0 {
+		i = 0
+	}
+	return fc.source.Position(int(fc.lines[i].pos))
+}
+
+// disassemble renders bytecode for debugging.
+func (fc *FuncCode) disassemble() string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "function %s (params=%d locals=%d stack=%d)\n", fc.name, fc.nparams, fc.nlocals, fc.maxStack)
+	for pc := 0; pc < len(fc.code); {
+		op := fc.code[pc]
+		if op < 0 || op >= numOps {
+			fmt.Fprintf(&sb, "%5d ??? %d\n", pc, op)
+			pc++
+			continue
+		}
+		d := opInfo[op]
+		fmt.Fprintf(&sb, "%5d %s", pc, d.name)
+		for i := 1; i <= d.n; i++ {
+			fmt.Fprintf(&sb, " %d", fc.code[pc+i])
+		}
+		switch op {
+		case opGetProp, opPutProp, opGetMethod, opGetGlobal, opPutGlobal, opGetName, opPutName, opDeleteProp, opDefineFieldName:
+			fmt.Fprintf(&sb, "  ; %s", fc.names[fc.code[pc+1]].String())
+		case opConst:
+			fmt.Fprintf(&sb, "  ; %v", fc.consts[fc.code[pc+1]].Export())
+		}
+		sb.WriteByte('\n')
+		pc += 1 + d.n
+	}
+	for _, f := range fc.funcs {
+		sb.WriteString(f.disassemble())
+	}
+	return sb.String()
+}

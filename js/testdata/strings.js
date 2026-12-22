@@ -1,0 +1,24 @@
+var s = "Hello, World";
+print(s.length, s.toUpperCase(), s.toLowerCase(), s.indexOf("o"), s.lastIndexOf("o"), s.indexOf("o", 5), s.includes("World"), s.startsWith("Hell"), s.endsWith("ld"));
+print(s.slice(-5), s.slice(2, -2), s.substring(5, 2), s.substr(-5, 3), s.charAt(1), s.charCodeAt(1), s.codePointAt(1), s.at(-1));
+print(s.split(", ").join("|"), "a-b-c".split("-", 2).join(), "".split("").length, "abc".split("").join("."), "a,b,".split(",").length);
+print(" \t x \n".trim() + "|", " x ".trimStart() + "|", " x ".trimEnd() + "|", "abc".padStart(6, "12") , "abc".padEnd(5, "*"), "x".repeat(3), "ab".concat("cd", 1));
+print("aaa".replace("a", "b"), "aaa".replaceAll("a", "b"), "abc".replace("b", "$&$&"), "abc".replace("b", (m, i) => m.toUpperCase() + i), "x".replace("x", "$$"));
+print("😀".length, [..."😀a"].length, "😀".codePointAt(0), "😀".charCodeAt(0), String.fromCodePoint(128512) === "😀", String.fromCharCode(72, 105));
+print("\u00e9" === "\u0065\u0301".normalize("NFC"), "\u00e9".normalize("NFD").length, "straße".toUpperCase(), "İ".toLowerCase().length, "ΣΑΣ".toLowerCase());
+print("b".localeCompare("a"), "a".localeCompare("b"), "a".localeCompare("a"), ["c", "a", "B"].sort().join(), ["c", "a", "B"].sort((x, y) => x.localeCompare(y)).join());
+print("abc" < "abd", "a" < "B", "Z" < "a", "\ud800" < "\uffff", "\ud83d\ude00" > "\uffff");
+var lone = "\ud800"; print(lone.length, lone.isWellFormed(), lone.toWellFormed().charCodeAt(0), encodeURIComponent("a b&c=d/é"), decodeURIComponent("%E2%82%AC"), encodeURI("http://x/y z?q=1#f"));
+try { encodeURIComponent("\ud800"); } catch (e) { print(e.name); } try { decodeURIComponent("%"); } catch (e) { print(e.name); }
+print(escape("a b+é"), unescape("%u0041%41"), "abc".anchor("x"), "x".big());
+print(String(123), String(-0), String(1e-7), String(123456789.123), String(0.000001), String(2 ** 70), String(-1.5e-10), (1e21).toString(), (12345.6789).toString(36));
+print("abc"[5], "abc"["length"], Object("abc").length, typeof new String("x"), new String("x") == "x", new String("x") === "x");
+var cnt = 0; for (var ch of "a😀b") cnt++; print(cnt, Array.from("a😀b").join("|"));
+print("%d".length, "tab\there", "nl\\n", 'q"uote', "uni\u0041", "\x41", "\101".length);
+print("abcdef".match(/c(d)/).index, "abcabc".match(/b/g).length, "abc".search(/c/), "a1b2c3".replace(/\d/g, n => n * 2), "aXbXc".split(/x/i).join());
+print([..."a1b22c333".matchAll(/\d+/g)].map(m => m[0] + "@" + m.index).join());
+print("2020-01-15".replace(/(?<y>\d+)-(?<m>\d+)-(?<d>\d+)/, "$<d>/$<m>/$<y>"), "aaa".lastIndexOf("a", 1), "abc".localeCompare("abd"));
+print("Hello".split("").reverse().join(""), "a".codePointAt(5), "abc".substring(-1, 10), "abc".slice(10), "ab".at(5));
+var longS = "x".repeat(1000); print(longS.length, (longS + longS).length);
+print("ß".localeCompare("ss") !== undefined, "A".toLowerCase() === "a", "ǅ".toUpperCase(), "ﬀ".toUpperCase());
+print(JSON.stringify("\u2028\u2029\ud800"), JSON.stringify({ "\n": 1 }), "\0".length);

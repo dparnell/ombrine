@@ -1,0 +1,1761 @@
+package js
+
+import (
+	"math"
+	"math/big"
+
+	"browser/js/syntax"
+)
+
+type privateName struct {
+	desc string
+}
+
+func (o *Object) findPriv(pn *privateName) int {
+	for i := range o.priv {
+		if o.priv[i].name == pn {
+			return i
+		}
+	}
+	return -1
+}
+
+func (vm *vm) tdzError(name string) error {
+	if name == "this" {
+		return vm.rt.referenceError("Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
+	}
+	return vm.rt.referenceError("Cannot access '%s' before initialization", name)
+}
+
+func (vm *vm) notCallable(code *FuncCode, pc int, v Value) error {
+	if n, ok := code.callNames[pc]; ok {
+		return vm.rt.typeError("%s is not a function", n)
+	}
+	return vm.rt.typeError("%s is not a function", vm.rt.describeValue(v))
+}
+
+func (vm *vm) notConstructor(code *FuncCode, pc int, v Value) error {
+	if n, ok := code.callNames[pc]; ok {
+		return vm.rt.typeError("%s is not a constructor", n)
+	}
+	return vm.rt.typeError("%s is not a constructor", vm.rt.describeValue(v))
+}
+
+// ---- globals ----
+
+func (vm *vm) getGlobal(code *FuncCode, ni, ici int32) (Value, error) {
+	rt := vm.rt
+	ic := &code.gics[ici]
+	if ic.lex != nil {
+		v := ic.lex.v
+		if v.kind == kindEmpty {
+			return Undefined, vm.tdzError(code.names[ni].name)
+		}
+		return v, nil
+	}
+	g := rt.global
+	if g.shape == ic.shape && g.shape.version == ic.version {
+		return g.slots[ic.slot], nil
+	}
+	k := code.names[ni]
+	if b, ok := rt.globalLex[k.name]; ok {
+		ic.lex = b
+		if b.v.kind == kindEmpty {
+			return Undefined, vm.tdzError(k.name)
+		}
+		return b.v, nil
+	}
+	if g.ex == nil {
+		if s := g.shape.lookup(k); s >= 0 && g.shape.props[s].flags&pAccessor == 0 {
+			ic.shape = g.shape
+			ic.version = g.shape.version
+			ic.slot = int32(s)
+			return g.slots[s], nil
+		}
+	}
+	has, err := g.hasProperty(rt, k)
+	if err != nil {
+		return Undefined, err
+	}
+	if !has {
+		return Undefined, rt.referenceError("%s is not defined", k.String())
+	}
+	return g.get(rt, k, g.Value())
+}
+
+func (vm *vm) getGlobalTypeof(k PropertyKey) (Value, error) {
+	rt := vm.rt
+	if b, ok := rt.globalLex[k.name]; ok {
+		if b.v.kind == kindEmpty {
+			return Undefined, vm.tdzError(k.name)
+		}
+		return b.v, nil
+	}
+	g := rt.global
+	has, err := g.hasProperty(rt, k)
+	if err != nil || !has {
+		return Undefined, err
+	}
+	return g.get(rt, k, g.Value())
+}
+
+// putGlobalIC is putGlobal with an inline cache for plain assignments.
+func (vm *vm) putGlobalIC(code *FuncCode, ni, mode, ici int32, v Value) error {
+	ic := &code.gics[ici]
+	if mode != 2 {
+		if b := ic.lex; b != nil {
+			if b.v.kind != kindEmpty && !b.isConst {
+				b.v = v
+				return nil
+			}
+		} else if g := vm.rt.global; g.shape == ic.shape && g.shape.version == ic.version {
+			g.slots[ic.slot] = v
+			return nil
+		}
+	}
+	k := code.names[ni]
+	if mode != 2 {
+		rt := vm.rt
+		if b, ok := rt.globalLex[k.name]; ok {
+			ic.lex = b
+		} else if g := rt.global; g.ex == nil {
+			if s := g.shape.lookup(k); s >= 0 && g.shape.props[s].flags&(pAccessor|pWritable) == pWritable {
+				ic.shape = g.shape
+				ic.version = g.shape.version
+				ic.slot = int32(s)
+				g.slots[s] = v
+				return nil
+			}
+		}
+	}
+	return vm.putGlobal(k, v, mode)
+}
+
+func (vm *vm) putGlobal(k PropertyKey, v Value, mode int32) error {
+	rt := vm.rt
+	if b, ok := rt.globalLex[k.name]; ok {
+		if b.v.kind == kindEmpty && mode != 2 {
+			return vm.tdzError(k.name)
+		}
+		if b.isConst {
+			return rt.typeError("Assignment to constant variable.")
+		}
+		b.v = v
+		return nil
+	}
+	g := rt.global
+	if mode == 2 {
+		d, has, err := g.getOwnProperty(rt, k)
+		if err != nil {
+			return err
+		}
+		if !has || d.Configurable {
+			return rt.definePropertyOrThrow(g, k, dataDesc(v, true, true, false))
+		}
+		return rt.definePropertyOrThrow(g, k, PropertyDescriptor{Value: v, HasValue: true})
+	}
+	if g.ex == nil {
+		if s := g.shape.lookup(k); s >= 0 && g.shape.props[s].flags&(pAccessor|pWritable) == pWritable {
+			g.slots[s] = v
+			return nil
+		}
+	}
+	if mode == 1 {
+		has, err := g.hasProperty(rt, k)
+		if err != nil {
+			return err
+		}
+		if !has {
+			return rt.referenceError("%s is not defined", k.String())
+		}
+		return rt.setProp(g, k, v)
+	}
+	_, err := g.set(rt, k, v, g.Value())
+	return err
+}
+
+func (vm *vm) declareGlobals(gd *globalDecls) error {
+	rt := vm.rt
+	g := rt.global
+	for _, names := range [][]string{gd.lets, gd.consts} {
+		for _, n := range names {
+			k := PropertyKey{name: n}
+			if _, ok := rt.globalLex[n]; ok {
+				return rt.NewError(SyntaxErrorKind, "Identifier '%s' has already been declared", n)
+			}
+			if d, has, _ := g.getOwnProperty(rt, k); has && !d.Configurable {
+				return rt.NewError(SyntaxErrorKind, "Identifier '%s' has already been declared", n)
+			}
+		}
+	}
+	for _, n := range gd.vars {
+		if _, ok := rt.globalLex[n]; ok {
+			return rt.NewError(SyntaxErrorKind, "Identifier '%s' has already been declared", n)
+		}
+	}
+	for _, n := range gd.vars {
+		k := PropertyKey{name: n}
+		has, err := g.hasOwnProperty(rt, k)
+		if err != nil {
+			return err
+		}
+		if !has {
+			if err := rt.definePropertyOrThrow(g, k, dataDesc(Undefined, true, true, false)); err != nil {
+				return err
+			}
+		}
+	}
+	for _, n := range gd.lets {
+		rt.globalLex[n] = &globalBinding{v: empty}
+	}
+	for _, n := range gd.consts {
+		rt.globalLex[n] = &globalBinding{v: empty, isConst: true}
+	}
+	if len(gd.lets)+len(gd.consts) > 0 {
+		g.ensureDict()
+		g.shape.version++
+	}
+	return nil
+}
+
+// ---- dynamic name resolution ----
+
+type nameRef struct {
+	env  *Env
+	slot int
+	obj  *Object // with object or global object
+	lex  *globalBinding
+	vars bool
+}
+
+func (vm *vm) lookupName(env *Env, name string) (nameRef, bool, error) {
+	rt := vm.rt
+	k := PropertyKey{name: name}
+	for e := env; e != nil; e = e.parent {
+		if e.with != nil {
+			has, err := e.with.hasProperty(rt, k)
+			if err != nil {
+				return nameRef{}, false, err
+			}
+			if has {
+				u, err := e.with.get(rt, SymKey(SymUnscopables), e.with.Value())
+				if err != nil {
+					return nameRef{}, false, err
+				}
+				if u.kind == KindObject {
+					bv, err := u.obj().get(rt, k, u)
+					if err != nil {
+						return nameRef{}, false, err
+					}
+					if toBoolean(bv) {
+						continue
+					}
+				}
+				return nameRef{obj: e.with}, true, nil
+			}
+			continue
+		}
+		if e.desc != nil {
+			for i, n := range e.desc.names {
+				if n == name {
+					return nameRef{env: e, slot: i}, true, nil
+				}
+			}
+		}
+		if e.vars != nil {
+			if _, ok := e.vars[name]; ok {
+				return nameRef{env: e, vars: true}, true, nil
+			}
+		}
+	}
+	if b, ok := rt.globalLex[name]; ok {
+		return nameRef{lex: b}, true, nil
+	}
+	has, err := rt.global.hasProperty(rt, k)
+	if err != nil {
+		return nameRef{}, false, err
+	}
+	if has {
+		return nameRef{obj: rt.global}, true, nil
+	}
+	return nameRef{}, false, nil
+}
+
+func (vm *vm) getName(env *Env, name string, typeofMode bool) (Value, error) {
+	rt := vm.rt
+	r, ok, err := vm.lookupName(env, name)
+	if err != nil {
+		return Undefined, err
+	}
+	if !ok {
+		if typeofMode {
+			return Undefined, nil
+		}
+		return Undefined, rt.referenceError("%s is not defined", name)
+	}
+	switch {
+	case r.lex != nil:
+		if r.lex.v.kind == kindEmpty {
+			return Undefined, vm.tdzError(name)
+		}
+		return r.lex.v, nil
+	case r.obj != nil:
+		return r.obj.get(rt, PropertyKey{name: name}, r.obj.Value())
+	case r.vars:
+		return r.env.vars[name], nil
+	default:
+		v := r.env.slots[r.slot]
+		if v.kind == kindEmpty {
+			return Undefined, vm.tdzError(name)
+		}
+		return v, nil
+	}
+}
+
+func (vm *vm) getNameThis(env *Env, name string) (Value, Value, error) {
+	rt := vm.rt
+	r, ok, err := vm.lookupName(env, name)
+	if err != nil {
+		return Undefined, Undefined, err
+	}
+	if !ok {
+		return Undefined, Undefined, rt.referenceError("%s is not defined", name)
+	}
+	if r.obj != nil && r.obj != rt.global {
+		v, err := r.obj.get(rt, PropertyKey{name: name}, r.obj.Value())
+		return v, r.obj.Value(), err
+	}
+	v, err := vm.getName(env, name, false)
+	return v, Undefined, err
+}
+
+func (vm *vm) putName(env *Env, name string, v Value, strict bool) error {
+	rt := vm.rt
+	r, ok, err := vm.lookupName(env, name)
+	if err != nil {
+		return err
+	}
+	k := PropertyKey{name: name}
+	if !ok {
+		if strict {
+			return rt.referenceError("%s is not defined", name)
+		}
+		_, err := rt.global.set(rt, k, v, rt.global.Value())
+		return err
+	}
+	switch {
+	case r.lex != nil:
+		if r.lex.v.kind == kindEmpty {
+			return vm.tdzError(name)
+		}
+		if r.lex.isConst {
+			return rt.typeError("Assignment to constant variable.")
+		}
+		r.lex.v = v
+	case r.obj != nil:
+		okSet, err := r.obj.set(rt, k, v, r.obj.Value())
+		if err != nil {
+			return err
+		}
+		if !okSet && strict {
+			return rt.typeError("Cannot assign to read only property '%s'", name)
+		}
+	case r.vars:
+		r.env.vars[name] = v
+	default:
+		d := r.env.desc
+		if r.env.slots[r.slot].kind == kindEmpty {
+			return vm.tdzError(name)
+		}
+		if d.consts[r.slot] {
+			if d.strictC[r.slot] || strict {
+				return rt.typeError("Assignment to constant variable.")
+			}
+			return nil
+		}
+		r.env.slots[r.slot] = v
+	}
+	return nil
+}
+
+func (vm *vm) deleteName(env *Env, name string) (bool, error) {
+	rt := vm.rt
+	r, ok, err := vm.lookupName(env, name)
+	if err != nil || !ok {
+		return true, err
+	}
+	switch {
+	case r.obj != nil:
+		return r.obj.deleteProp(rt, PropertyKey{name: name})
+	case r.vars:
+		delete(r.env.vars, name)
+		return true, nil
+	}
+	return false, nil
+}
+
+// evalVarEnv finds the variable environment a sloppy eval declares into.
+func (vm *vm) evalVarEnv(env *Env) *Env {
+	for e := env; e != nil; e = e.parent {
+		if e.desc != nil && e.desc.isFuncScope {
+			return e
+		}
+	}
+	return nil
+}
+
+func (vm *vm) declareEvalVar(env *Env, name string) error {
+	rt := vm.rt
+	ve := vm.evalVarEnv(env)
+	if ve == nil {
+		if b, ok := rt.globalLex[name]; ok && b != nil {
+			return rt.NewError(SyntaxErrorKind, "Identifier '%s' has already been declared", name)
+		}
+		k := PropertyKey{name: name}
+		has, err := rt.global.hasOwnProperty(rt, k)
+		if err != nil {
+			return err
+		}
+		if !has {
+			return rt.definePropertyOrThrow(rt.global, k, dataDesc(Undefined, true, true, true))
+		}
+		return nil
+	}
+	for _, n := range ve.desc.names {
+		if n == name {
+			return nil
+		}
+	}
+	if ve.vars == nil {
+		ve.vars = map[string]Value{}
+	}
+	if _, ok := ve.vars[name]; !ok {
+		ve.vars[name] = Undefined
+	}
+	return nil
+}
+
+func (vm *vm) putEvalFunc(env *Env, name string, v Value) error {
+	rt := vm.rt
+	ve := vm.evalVarEnv(env)
+	if ve == nil {
+		k := PropertyKey{name: name}
+		d, has, err := rt.global.getOwnProperty(rt, k)
+		if err != nil {
+			return err
+		}
+		if !has || d.Configurable {
+			return rt.definePropertyOrThrow(rt.global, k, dataDesc(v, true, true, true))
+		}
+		return rt.setProp(rt.global, k, v)
+	}
+	for i, n := range ve.desc.names {
+		if n == name {
+			ve.slots[i] = v
+			return nil
+		}
+	}
+	if ve.vars == nil {
+		ve.vars = map[string]Value{}
+	}
+	ve.vars[name] = v
+	return nil
+}
+
+// ---- property access ----
+
+func (vm *vm) getPropSlow(o *Object, k PropertyKey, ic *propIC) (Value, error) {
+	rt := vm.rt
+	if o.ex == nil {
+		if d := ic.deep; d != nil && ic.holder == deepSentinel && o.shape == ic.shape && o.shape.version == ic.version {
+			p := o.proto
+			i := 0
+			for ; i < d.n; i++ {
+				if p == nil || p != d.protos[i] || p.shape != d.shapes[i] || p.shape.version != d.vers[i] {
+					break
+				}
+				if i < d.n-1 {
+					p = p.proto
+				}
+			}
+			if i == d.n {
+				v := p.slots[d.slot]
+				if v.kind == kindAccessor {
+					g := v.ref.(*accessor).get
+					if g == nil {
+						return Undefined, nil
+					}
+					return rt.call(g, o.Value(), nil)
+				}
+				return v, nil
+			}
+		}
+		if s := o.shape.lookup(k); s >= 0 {
+			if o.shape.props[s].flags&pAccessor == 0 {
+				ic.shape, ic.version, ic.slot, ic.holder = o.shape, o.shape.version, int32(s), nil
+				return o.slots[s], nil
+			}
+		} else if p := o.proto; p != nil && p.ex == nil && (k.sym != nil || !maybeIndex(k.name)) && !(o.class == classArray && k.sym == nil && k.name == "length") {
+			if s := p.shape.lookup(k); s >= 0 && p.shape.props[s].flags&pAccessor == 0 {
+				ic.shape, ic.version, ic.slot = o.shape, o.shape.version, int32(s)
+				ic.holder, ic.hshape, ic.hver, ic.deep = p, p.shape, p.shape.version, nil
+				return p.slots[s], nil
+			}
+			fillDeepIC(ic, o, k)
+		}
+	}
+	return o.get(rt, k, o.Value())
+}
+
+// fillDeepIC caches a property found on the prototype chain (beyond the
+// depth-1 data case handled inline) when every object on the path is
+// ordinary.
+func fillDeepIC(ic *propIC, o *Object, k PropertyKey) {
+	d := &protoIC{}
+	for p := o.proto; p != nil; p = p.proto {
+		if d.n == maxTransProtos || p.ex != nil || p.class == classArray && k.sym == nil && k.name == "length" {
+			return
+		}
+		d.protos[d.n] = p
+		d.shapes[d.n] = p.shape
+		d.vers[d.n] = p.shape.version
+		d.n++
+		if s := p.shape.lookup(k); s >= 0 {
+			d.slot = int32(s)
+			ic.shape, ic.version, ic.holder, ic.deep = o.shape, o.shape.version, deepSentinel, d
+			return
+		}
+	}
+}
+
+func (vm *vm) getPrimitiveProp(v Value, k PropertyKey) (Value, error) {
+	rt := vm.rt
+	if v.IsNullish() {
+		return Undefined, rt.typeError("Cannot read properties of %s (reading '%s')", rt.describeValue(v), k.String())
+	}
+	return rt.getV(v, k)
+}
+
+func (vm *vm) putPropSlow(o *Object, k PropertyKey, v Value, ic *propIC, strict bool) error {
+	rt := vm.rt
+	if o.ex == nil {
+		if t := ic.trans; t != nil && ic.holder == transSentinel && o.shape == ic.shape && o.flags&ofNonExtensible == 0 && t.chainValid(o) {
+			o.shape = t.newShape
+			o.slots = append(o.slots, v)
+			return nil
+		}
+		if s := o.shape.lookup(k); s >= 0 {
+			if o.shape.props[s].flags&(pAccessor|pWritable) == pWritable {
+				ic.shape, ic.version, ic.slot, ic.holder, ic.trans = o.shape, o.shape.version, int32(s), nil, nil
+				o.slots[s] = v
+				return nil
+			}
+		}
+	}
+	before := o.shape
+	ok, err := o.set(rt, k, v, o.Value())
+	if err != nil {
+		return err
+	}
+	if ok && o.ex == nil && !before.dict && o.shape != before {
+		fillTransIC(ic, o, before, k)
+	}
+	if !ok && strict {
+		return rt.typeError("Cannot assign to read only property '%s' of object", k.String())
+	}
+	return nil
+}
+
+func (vm *vm) putPrimitiveProp(ov Value, k PropertyKey, v Value, strict bool) error {
+	rt := vm.rt
+	if ov.IsNullish() {
+		return rt.typeError("Cannot set properties of %s (setting '%s')", rt.describeValue(ov), k.String())
+	}
+	proto := rt.wrapPrimitive(ov)
+	ok, err := proto.set(rt, k, v, ov)
+	if err != nil {
+		return err
+	}
+	if !ok && strict {
+		return rt.typeError("Cannot create property '%s' on %s '%s'", k.String(), typeOf(ov).GoString(), rt.describeValue(ov))
+	}
+	return nil
+}
+
+func (vm *vm) getElem(ov, kv Value) (Value, error) {
+	rt := vm.rt
+	if ov.kind == KindString && kv.kind == KindNumber {
+		s := ov.str()
+		if i := int(kv.num); float64(i) == kv.num && i >= 0 && i < s.n {
+			return strVal(unitString(s.At(i))), nil
+		}
+	}
+	if ov.kind == KindObject && kv.kind == KindNumber {
+		o := ov.obj()
+		if o.class == classTypedArray {
+			if ta, ok := o.internal.(*typedArray); ok {
+				if i := int(kv.num); float64(i) == kv.num && i >= 0 && i < ta.length() {
+					return ta.get(i), nil
+				}
+			}
+		}
+	}
+	if ov.IsNullish() {
+		k, _ := rt.toPropertyKey(kv)
+		return Undefined, rt.typeError("Cannot read properties of %s (reading '%s')", rt.describeValue(ov), k.String())
+	}
+	k, err := rt.toPropertyKey(kv)
+	if err != nil {
+		return Undefined, err
+	}
+	if ov.kind == KindObject {
+		return ov.obj().get(rt, k, ov)
+	}
+	return rt.getV(ov, k)
+}
+
+func (vm *vm) protoHasIndexed(o *Object) bool {
+	for p := o.proto; p != nil; p = p.proto {
+		if p.ex != nil || len(p.elems) > 0 || p.shape.idxKeys > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (vm *vm) putElem(ov, kv, v Value, strict bool) error {
+	rt := vm.rt
+	if ov.kind == KindObject && kv.kind == KindNumber {
+		o := ov.obj()
+		if o.class == classTypedArray {
+			if ta, ok := o.internal.(*typedArray); ok {
+				if i := int(kv.num); float64(i) == kv.num && i >= 0 {
+					if i < ta.length() {
+						return ta.set(rt, i, v)
+					}
+					// out of bounds: still converts value
+					if _, err := rt.toNumericForTA(ta, v); err != nil {
+						return err
+					}
+					return nil
+				}
+			}
+		}
+	}
+	if ov.IsNullish() {
+		k, _ := rt.toPropertyKey(kv)
+		return rt.typeError("Cannot set properties of %s (setting '%s')", rt.describeValue(ov), k.String())
+	}
+	k, err := rt.toPropertyKey(kv)
+	if err != nil {
+		return err
+	}
+	if ov.kind != KindObject {
+		return vm.putPrimitiveProp(ov, k, v, strict)
+	}
+	ok, err := ov.obj().set(rt, k, v, ov)
+	if err != nil {
+		return err
+	}
+	if !ok && strict {
+		return rt.typeError("Cannot assign to read only property '%s' of object", k.String())
+	}
+	return nil
+}
+
+func (vm *vm) deleteProp(ov, kv Value, strict bool) (bool, error) {
+	rt := vm.rt
+	if ov.IsNullish() {
+		return false, rt.typeError("Cannot convert undefined or null to object")
+	}
+	k, err := rt.toPropertyKey(kv)
+	if err != nil {
+		return false, err
+	}
+	o, err := rt.ToObject(ov)
+	if err != nil {
+		return false, err
+	}
+	ok, err := o.deleteProp(rt, k)
+	if err != nil {
+		return false, err
+	}
+	if !ok && strict {
+		return false, rt.typeError("Cannot delete property '%s' of %s", k.String(), rt.describeValue(ov))
+	}
+	return ok, nil
+}
+
+// ---- super ----
+
+func (vm *vm) superBase(f *frame) (*Object, error) {
+	af := activeFunc(f)
+	if af == nil || af.fn == nil || af.fn.home == nil {
+		return nil, vm.rt.NewError(SyntaxErrorKind, "'super' keyword unexpected here")
+	}
+	return af.fn.home.getPrototypeOf(vm.rt)
+}
+
+func (vm *vm) getSuper(f *frame, this, kv Value) (Value, error) {
+	rt := vm.rt
+	if this.kind == kindEmpty {
+		return Undefined, vm.tdzError("this")
+	}
+	base, err := vm.superBase(f)
+	if err != nil {
+		return Undefined, err
+	}
+	k, err := rt.toPropertyKey(kv)
+	if err != nil {
+		return Undefined, err
+	}
+	if base == nil {
+		return Undefined, rt.typeError("Cannot read properties of null (reading '%s')", k.String())
+	}
+	return base.get(rt, k, this)
+}
+
+func (vm *vm) putSuper(f *frame, this, kv, v Value) error {
+	rt := vm.rt
+	if this.kind == kindEmpty {
+		return vm.tdzError("this")
+	}
+	base, err := vm.superBase(f)
+	if err != nil {
+		return err
+	}
+	k, err := rt.toPropertyKey(kv)
+	if err != nil {
+		return err
+	}
+	if base == nil {
+		return rt.typeError("Cannot set properties of null")
+	}
+	ok, err := base.set(rt, k, v, this)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return rt.typeError("Cannot assign to read only property '%s' of object", k.String())
+	}
+	return nil
+}
+
+func (vm *vm) superCall(f *frame, nt Value, args []Value) (Value, error) {
+	rt := vm.rt
+	af := activeFunc(f)
+	if af == nil {
+		return Undefined, rt.NewError(SyntaxErrorKind, "'super' keyword unexpected here")
+	}
+	sc, err := af.getPrototypeOf(rt)
+	if err != nil {
+		return Undefined, err
+	}
+	if sc == nil || !sc.isConstructor() {
+		return Undefined, rt.typeError("Super constructor %s of anonymous class is not a constructor", rt.describeValue(sc.Value()))
+	}
+	var ntObj *Object
+	if nt.kind == KindObject {
+		ntObj = nt.obj()
+	}
+	return rt.construct(sc, args, ntObj)
+}
+
+// ---- private members ----
+
+func (vm *vm) privError(pn *privateName, verb string) error {
+	return vm.rt.typeError("Cannot %s private member %s from an object whose class did not declare it", verb, pn.desc)
+}
+
+func (vm *vm) getPrivate(ov Value, pn *privateName) (Value, error) {
+	if ov.kind != KindObject {
+		return Undefined, vm.privError(pn, "read")
+	}
+	o := ov.obj()
+	i := o.findPriv(pn)
+	if i < 0 {
+		return Undefined, vm.privError(pn, "read")
+	}
+	e := &o.priv[i]
+	switch e.kind {
+	case 2:
+		if e.get == nil {
+			return Undefined, vm.rt.typeError("'%s' was defined without a getter", pn.desc)
+		}
+		return vm.rt.call(e.get, ov, nil)
+	}
+	return e.value, nil
+}
+
+func (vm *vm) putPrivate(ov Value, pn *privateName, v Value) error {
+	if ov.kind != KindObject {
+		return vm.privError(pn, "write")
+	}
+	o := ov.obj()
+	i := o.findPriv(pn)
+	if i < 0 {
+		return vm.privError(pn, "write")
+	}
+	e := &o.priv[i]
+	switch e.kind {
+	case 0:
+		e.value = v
+		return nil
+	case 1:
+		return vm.rt.typeError("Private method '%s' is not writable", pn.desc)
+	default:
+		if e.set == nil {
+			return vm.rt.typeError("'%s' was defined without a setter", pn.desc)
+		}
+		_, err := vm.rt.call(e.set, ov, []Value{v})
+		return err
+	}
+}
+
+func (vm *vm) defPrivate(ov Value, pn *privateName, v Value) error {
+	o := ov.obj()
+	if o.findPriv(pn) >= 0 {
+		return vm.rt.typeError("Cannot initialize %s twice on the same object", pn.desc)
+	}
+	o.priv = append(o.priv, privEntry{name: pn, value: v})
+	return nil
+}
+
+func (vm *vm) addPrivMethod(ov Value, pn *privateName, fn *Object, kind int32) error {
+	o := ov.obj()
+	i := o.findPriv(pn)
+	switch kind {
+	case 1:
+		if i >= 0 {
+			return vm.rt.typeError("Cannot initialize private methods of class twice on the same object")
+		}
+		o.priv = append(o.priv, privEntry{name: pn, value: fn.Value(), kind: 1})
+	default:
+		if i < 0 {
+			o.priv = append(o.priv, privEntry{name: pn, kind: 2})
+			i = len(o.priv) - 1
+		} else if o.priv[i].kind != 2 {
+			return vm.rt.typeError("Cannot initialize private methods of class twice on the same object")
+		}
+		if kind == 2 {
+			if o.priv[i].get != nil {
+				return vm.rt.typeError("Cannot initialize private methods of class twice on the same object")
+			}
+			o.priv[i].get = fn
+		} else {
+			if o.priv[i].set != nil {
+				return vm.rt.typeError("Cannot initialize private methods of class twice on the same object")
+			}
+			o.priv[i].set = fn
+		}
+	}
+	return nil
+}
+
+// ---- literals / classes ----
+
+func (rt *Runtime) isPlainArray(o *Object) bool {
+	if o.class != classArray || o.ex != nil || o.proto != rt.arrayProto || o.flags&ofNoElems != 0 {
+		return false
+	}
+	if o.shape.lookup(SymKey(SymIterator)) >= 0 {
+		return false
+	}
+	return rt.arrayIterIntact()
+}
+
+func (rt *Runtime) arrayIterIntact() bool {
+	ap := rt.arrayProto
+	s := ap.shape.lookup(SymKey(SymIterator))
+	if s < 0 || ap.slots[s].ref != any(rt.arrayProtoValues) {
+		return false
+	}
+	ip := rt.arrayIteratorProto
+	s = ip.shape.lookup(wkey("next"))
+	return s >= 0 && ip.slots[s].ref == any(rt.arrayIterNext)
+}
+
+func (vm *vm) spreadInto(a *Object, v Value) error {
+	rt := vm.rt
+	if v.kind == KindObject {
+		src := v.obj()
+		if rt.isPlainArray(src) && src.shape.idxKeys == 0 {
+			n := int(src.alen)
+			if err := rt.chargeMem(n * 32); err != nil {
+				return err
+			}
+			for i := 0; i < n; i++ {
+				if i < len(src.elems) && src.elems[i].kind != kindEmpty {
+					a.elems = append(a.elems, src.elems[i])
+				} else {
+					ev, err := src.get(rt, idxKey(uint32(i)), v)
+					if err != nil {
+						return err
+					}
+					a.elems = append(a.elems, ev)
+				}
+			}
+			a.alen = uint32(len(a.elems))
+			return nil
+		}
+	}
+	return rt.iterate(v, func(x Value) error {
+		if len(a.elems) >= maxDenseElems {
+			return rt.rangeError("Invalid array length")
+		}
+		if len(a.elems)&1023 == 1023 {
+			if err := rt.chargeMem(1024 * 32); err != nil {
+				return err
+			}
+		}
+		a.elems = append(a.elems, x)
+		a.alen++
+		return nil
+	})
+}
+
+func (vm *vm) defineMethod(o *Object, kv Value, fn *Object, kind, flags int32) error {
+	rt := vm.rt
+	k, err := rt.toPropertyKey(kv)
+	if err != nil {
+		return err
+	}
+	fn.fn.home = o
+	enum := flags&1 != 0
+	switch kind {
+	case dmMethod:
+		rt.setFunctionName(fn, k, "")
+		return rt.definePropertyOrThrow(o, k, dataDesc(fn.Value(), true, enum, true))
+	case dmGetter:
+		rt.setFunctionName(fn, k, "get")
+		return rt.definePropertyOrThrow(o, k, PropertyDescriptor{Get: fn.Value(), HasGet: true, Enumerable: enum, HasEnumerable: true, Configurable: true, HasConfigurable: true})
+	default:
+		rt.setFunctionName(fn, k, "set")
+		return rt.definePropertyOrThrow(o, k, PropertyDescriptor{Set: fn.Value(), HasSet: true, Enumerable: enum, HasEnumerable: true, Configurable: true, HasConfigurable: true})
+	}
+}
+
+// copyDataProperties implements CopyDataProperties.
+func (rt *Runtime) copyDataProperties(target *Object, src Value, excl []PropertyKey) error {
+	if src.IsNullish() {
+		return nil
+	}
+	from, err := rt.ToObject(src)
+	if err != nil {
+		return err
+	}
+	keys, err := from.ownKeys(rt)
+	if err != nil {
+		return err
+	}
+outer:
+	for _, k := range keys {
+		for _, e := range excl {
+			if e == k {
+				continue outer
+			}
+		}
+		d, ok, err := from.getOwnProperty(rt, k)
+		if err != nil {
+			return err
+		}
+		if !ok || !d.Enumerable {
+			continue
+		}
+		v, err := from.get(rt, k, from.Value())
+		if err != nil {
+			return err
+		}
+		if _, err := rt.createDataProperty(target, k, v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (rt *Runtime) templateObject(site *templateSite) *Object {
+	if site.obj != nil {
+		return site.obj
+	}
+	raw := rt.NewArray(site.raw...)
+	cooked := rt.NewArray(site.cooked...)
+	rt.setIntegrity(raw, true)
+	cooked.setOwn(wkey("raw"), raw.Value(), 0)
+	rt.setIntegrity(cooked, true)
+	site.obj = cooked
+	return cooked
+}
+
+func (vm *vm) createClass(f *frame, ctorCode *FuncCode, flags int32) error {
+	rt := vm.rt
+	protoParent := rt.objectProto
+	ctorParent := rt.functionProto
+	if flags&1 == 0 {
+		h := vm.pop()
+		if h.kind == KindNull {
+			protoParent = nil
+		} else {
+			if h.kind != KindObject || !h.obj().isConstructor() {
+				return rt.typeError("Class extends value %s is not a constructor or null", rt.describeValue(h))
+			}
+			pp, err := h.obj().get(rt, wkey("prototype"), h)
+			if err != nil {
+				return err
+			}
+			switch pp.kind {
+			case KindObject:
+				protoParent = pp.obj()
+			case KindNull:
+				protoParent = nil
+			default:
+				return rt.typeError("Class extends value does not have valid prototype property %s", rt.describeValue(pp))
+			}
+			ctorParent = h.obj()
+		}
+	}
+	proto := rt.newObjectProto(protoParent)
+	ctor := rt.makeClosure(ctorCode, f.env, f.fn)
+	ctor.proto = ctorParent
+	ctor.fn.home = proto
+	ctor.setOwn(wkey("prototype"), proto.Value(), 0)
+	proto.setOwn(wkey("constructor"), ctor.Value(), pWritable|pConfigurable)
+	vm.push(ctor.Value())
+	vm.push(proto.Value())
+	return nil
+}
+
+// createArguments builds an (unmapped) arguments object for the frame.
+func (vm *vm) createArguments(f *frame) *Object {
+	if f.argsObj != nil {
+		return f.argsObj
+	}
+	rt := vm.rt
+	elems := append([]Value(nil), vm.stack[f.base:f.base+f.argc]...)
+	o := &Object{shape: rt.emptyShape, proto: rt.objectProto, class: classArguments, elems: elems}
+	o.addSlot(wkey("length"), pWritable|pConfigurable, Int(f.argc))
+	o.addSlot(SymKey(SymIterator), pWritable|pConfigurable, rt.arrayProtoValues.Value())
+	if f.code.strict || !f.code.simpleParams {
+		o.addSlot(wkey("callee"), pAccessor, Value{kind: kindAccessor, ref: &accessor{get: rt.throwTypeErrorFn, set: rt.throwTypeErrorFn}})
+	} else if f.fn != nil {
+		o.addSlot(wkey("callee"), pWritable|pConfigurable, f.fn.Value())
+	}
+	if am := f.code.argMap; am != nil {
+		n := min(f.argc, len(am))
+		m := make([]int32, n)
+		copy(m, am[:n])
+		o.ex = &argsExotic{env: f.env, mapped: m}
+	}
+	f.argsObj = o
+	return o
+}
+
+// ---- eval ----
+
+func (vm *vm) directEval(f *frame, args []Value) (Value, error) {
+	rt := vm.rt
+	if len(args) == 0 {
+		return Undefined, nil
+	}
+	src := args[0]
+	if src.kind != KindString {
+		return src, nil
+	}
+	ctx := &evalContext{strict: f.code.strict, direct: true}
+	af := activeFunc(f)
+	if af != nil && af.fn != nil && af.fn.code != nil {
+		ctx.inFunction = true
+		ctx.inMethod = af.fn.home != nil
+		ctx.inDerivedCtor = af.fn.code.isDerived
+		ctx.inFieldInit = af.fn.code.kind == syntax.FuncClassFieldInit
+	} else if f.code.isEval && f.newTarget.kind == KindObject {
+		ctx.inFunction = true
+	}
+	for e := f.env; e != nil; e = e.parent {
+		if e.desc != nil {
+			for _, n := range e.desc.names {
+				if len(n) > 1 && n[0] == '#' {
+					if ctx.privateNames == nil {
+						ctx.privateNames = map[string]bool{}
+					}
+					ctx.privateNames[n[1:]] = true
+				}
+			}
+		}
+	}
+	code, err := rt.compileEval(src.str().flat(), ctx)
+	if err != nil {
+		return Undefined, err
+	}
+	this, nt := f.this, f.newTarget
+	if f.code.isArrow {
+		// arrows have no own this/new.target: use the captured bindings
+		if v, ok := envLookup(f.env, "this"); ok {
+			this = v
+		}
+		if v, ok := envLookup(f.env, "new.target"); ok {
+			nt = v
+		}
+	}
+	return vm.runCode(code, f.env, this, f.fn, nt)
+}
+
+// ---- arithmetic slow paths ----
+
+func (rt *Runtime) addSlow(a, b Value) (Value, error) {
+	lp, err := rt.toPrimitive(a, "default")
+	if err != nil {
+		return Undefined, err
+	}
+	rp, err := rt.toPrimitive(b, "default")
+	if err != nil {
+		return Undefined, err
+	}
+	if lp.kind == KindString || rp.kind == KindString {
+		ls, err := rt.toString(lp)
+		if err != nil {
+			return Undefined, err
+		}
+		rs, err := rt.toString(rp)
+		if err != nil {
+			return Undefined, err
+		}
+		if ls.n+rs.n > MaxStringLength {
+			return Undefined, rt.rangeError("Invalid string length")
+		}
+		return strVal(concatStrings(ls, rs)), nil
+	}
+	ln, err := rt.toNumeric(lp)
+	if err != nil {
+		return Undefined, err
+	}
+	rn, err := rt.toNumeric(rp)
+	if err != nil {
+		return Undefined, err
+	}
+	if ln.kind == KindNumber && rn.kind == KindNumber {
+		return Number(ln.num + rn.num), nil
+	}
+	if ln.kind == KindBigInt && rn.kind == KindBigInt {
+		return bigVal(new(big.Int).Add(ln.big(), rn.big())), nil
+	}
+	return Undefined, rt.typeError("Cannot mix BigInt and other types, use explicit conversions")
+}
+
+func (rt *Runtime) arith(op int32, a, b Value) (Value, error) {
+	ln, err := rt.toNumeric(a)
+	if err != nil {
+		return Undefined, err
+	}
+	rn, err := rt.toNumeric(b)
+	if err != nil {
+		return Undefined, err
+	}
+	if ln.kind == KindNumber && rn.kind == KindNumber {
+		return Number(numBinop(op, ln.num, rn.num)), nil
+	}
+	if ln.kind == KindBigInt && rn.kind == KindBigInt {
+		return rt.bigBinop(op, ln.big(), rn.big())
+	}
+	return Undefined, rt.typeError("Cannot mix BigInt and other types, use explicit conversions")
+}
+
+func (rt *Runtime) unaryArith(op int32, a Value) (Value, error) {
+	n, err := rt.toNumeric(a)
+	if err != nil {
+		return Undefined, err
+	}
+	if n.kind == KindNumber {
+		switch op {
+		case opNeg:
+			return Number(-n.num), nil
+		case opBitNot:
+			return Number(float64(^toInt32(n.num))), nil
+		case opInc:
+			return Number(n.num + 1), nil
+		case opDec:
+			return Number(n.num - 1), nil
+		}
+	}
+	b := n.big()
+	switch op {
+	case opNeg:
+		return bigVal(new(big.Int).Neg(b)), nil
+	case opBitNot:
+		return bigVal(new(big.Int).Not(b)), nil
+	case opInc:
+		return bigVal(new(big.Int).Add(b, big.NewInt(1))), nil
+	case opDec:
+		return bigVal(new(big.Int).Sub(b, big.NewInt(1))), nil
+	}
+	return Undefined, nil
+}
+
+func (rt *Runtime) bigBinop(op int32, a, b *big.Int) (Value, error) {
+	r := new(big.Int)
+	switch op {
+	case opSub:
+		r.Sub(a, b)
+	case opMul:
+		if a.BitLen()+b.BitLen() > 1<<20 {
+			return Undefined, rt.rangeError("Maximum BigInt size exceeded")
+		}
+		r.Mul(a, b)
+	case opDiv:
+		if b.Sign() == 0 {
+			return Undefined, rt.rangeError("Division by zero")
+		}
+		r.Quo(a, b)
+	case opMod:
+		if b.Sign() == 0 {
+			return Undefined, rt.rangeError("Division by zero")
+		}
+		r.Rem(a, b)
+	case opExp:
+		if b.Sign() < 0 {
+			return Undefined, rt.rangeError("Exponent must be non-negative")
+		}
+		if !b.IsInt64() || int64(a.BitLen())*b.Int64() > 1<<20 {
+			if a.BitLen() <= 1 {
+				// 0, 1, -1
+				if a.Sign() == 0 {
+					return bigVal(r), nil
+				}
+				if a.Sign() > 0 || b.Bit(0) == 0 {
+					return bigVal(big.NewInt(1)), nil
+				}
+				return bigVal(big.NewInt(-1)), nil
+			}
+			return Undefined, rt.rangeError("Maximum BigInt size exceeded")
+		}
+		r.Exp(a, b, nil)
+	case opBitAnd:
+		r.And(a, b)
+	case opBitOr:
+		r.Or(a, b)
+	case opBitXor:
+		r.Xor(a, b)
+	case opShl, opSar:
+		if !b.IsInt64() || b.Int64() > 1<<20 || b.Int64() < -(1<<20) {
+			return Undefined, rt.rangeError("Maximum BigInt size exceeded")
+		}
+		s := b.Int64()
+		if op == opSar {
+			s = -s
+		}
+		if s >= 0 {
+			r.Lsh(a, uint(s))
+		} else {
+			r.Rsh(a, uint(-s))
+		}
+	case opShr:
+		return Undefined, rt.typeError("BigInts have no unsigned right shift, use >> instead")
+	}
+	return bigVal(r), nil
+}
+
+func (rt *Runtime) compare(op int32, a, b Value) (bool, error) {
+	switch op {
+	case opLt:
+		r, undef, err := rt.lessThan(a, b, true)
+		return r && !undef, err
+	case opGt:
+		r, undef, err := rt.lessThan(b, a, false)
+		return r && !undef, err
+	case opLe:
+		r, undef, err := rt.lessThan(b, a, false)
+		return !r && !undef, err
+	default:
+		r, undef, err := rt.lessThan(a, b, true)
+		return !r && !undef, err
+	}
+}
+
+// ---- iteration ----
+
+type arrayIter struct {
+	obj  *Object // nil when exhausted
+	ta   *typedArray
+	idx  int64
+	kind int // 0 values, 1 keys, 2 entries
+}
+
+func (vm *vm) getIterator(v Value, async bool) (Value, Value, error) {
+	rt := vm.rt
+	if async {
+		m, err := rt.getMethod(v, SymKey(SymAsyncIterator))
+		if err != nil {
+			return Undefined, Undefined, err
+		}
+		if m == nil {
+			it, next, err := vm.getIterator(v, false)
+			if err != nil {
+				return Undefined, Undefined, err
+			}
+			ai := rt.createAsyncFromSyncIterator(it, next)
+			n, err := ai.getV(rt, wkey("next"))
+			return ai.Value(), n, err
+		}
+		it, err := rt.call(m, v, nil)
+		if err != nil {
+			return Undefined, Undefined, err
+		}
+		if it.kind != KindObject {
+			return Undefined, Undefined, rt.typeError("Result of the Symbol.asyncIterator method is not an object")
+		}
+		next, err := it.obj().getV(rt, wkey("next"))
+		return it, next, err
+	}
+	if v.kind == KindObject && rt.isPlainArray(v.obj()) {
+		it := rt.newArrayIterator(v.obj(), 0)
+		return it.Value(), rt.arrayIterNext.Value(), nil
+	}
+	m, err := rt.getMethod(v, SymKey(SymIterator))
+	if err != nil {
+		return Undefined, Undefined, err
+	}
+	if m == nil {
+		return Undefined, Undefined, rt.typeError("%s is not iterable", rt.describeValue(v))
+	}
+	it, err := rt.call(m, v, nil)
+	if err != nil {
+		return Undefined, Undefined, err
+	}
+	if it.kind != KindObject {
+		return Undefined, Undefined, rt.typeError("Result of the Symbol.iterator method is not an object")
+	}
+	next, err := it.obj().getV(rt, wkey("next"))
+	return it, next, err
+}
+
+// iterStepValues performs one step; returns (value, done).
+func (rt *Runtime) iterStepValues(it, next Value) (Value, bool, error) {
+	if next.kind == KindObject && next.obj() == rt.arrayIterNext && it.kind == KindObject {
+		if ai, ok := it.obj().internal.(*arrayIter); ok {
+			v, done, err := rt.arrayIterStep(ai)
+			return v, done, err
+		}
+	}
+	if next.kind == KindObject && it.kind == KindObject && rt.nativeIterNexts[next.obj()] {
+		if ni, ok := it.obj().internal.(*nativeIter); ok && it.obj().proto != nil {
+			if ni.next == nil {
+				return Undefined, true, nil
+			}
+			v, done, err := ni.next()
+			if err != nil {
+				return Undefined, true, err
+			}
+			if done {
+				ni.next = nil
+				return Undefined, true, nil
+			}
+			return v, false, nil
+		}
+	}
+	res, err := rt.callValue(next, it, nil)
+	if err != nil {
+		return Undefined, true, err
+	}
+	if res.kind != KindObject {
+		return Undefined, true, rt.typeError("Iterator result %s is not an object", rt.describeValue(res))
+	}
+	dv, err := res.obj().getV(rt, wkey("done"))
+	if err != nil {
+		return Undefined, true, err
+	}
+	if toBoolean(dv) {
+		return Undefined, true, nil
+	}
+	v, err := res.obj().getV(rt, wkey("value"))
+	if err != nil {
+		return Undefined, true, err
+	}
+	return v, false, nil
+}
+
+func (vm *vm) iterStep(r int) (Value, bool, error) {
+	v, done, err := vm.rt.iterStepValues(vm.stack[r], vm.stack[r+1])
+	if done || err != nil {
+		vm.stack[r+2] = valTrue
+	}
+	return v, done, err
+}
+
+func (vm *vm) iterClose(r int) error {
+	if toBoolean(vm.stack[r+2]) {
+		return nil
+	}
+	vm.stack[r+2] = valTrue
+	return vm.rt.iteratorClose(vm.stack[r])
+}
+
+// iteratorClose calls iterator.return() if present (normal completion).
+func (rt *Runtime) iteratorClose(it Value) error {
+	if it.kind == KindObject {
+		if _, ok := it.obj().internal.(*arrayIter); ok && rt.arrayIterIntact() {
+			return nil
+		}
+	}
+	m, err := rt.getMethod(it, wkey("return"))
+	if err != nil || m == nil {
+		return err
+	}
+	res, err := rt.call(m, it, nil)
+	if err != nil {
+		return err
+	}
+	if res.kind != KindObject {
+		return rt.typeError("Iterator result %s is not an object", rt.describeValue(res))
+	}
+	return nil
+}
+
+func (vm *vm) destructStep(r int) (Value, error) {
+	if toBoolean(vm.stack[r+2]) {
+		return Undefined, nil
+	}
+	v, done, err := vm.iterStep(r)
+	if err != nil {
+		return Undefined, err
+	}
+	if done {
+		return Undefined, nil
+	}
+	return v, nil
+}
+
+func (vm *vm) destructRest(r int) (Value, error) {
+	rt := vm.rt
+	a := rt.newArray(0)
+	for !toBoolean(vm.stack[r+2]) {
+		v, done, err := vm.iterStep(r)
+		if err != nil {
+			return Undefined, err
+		}
+		if done {
+			break
+		}
+		if len(a.elems) >= maxDenseElems {
+			return Undefined, rt.rangeError("Invalid array length")
+		}
+		a.elems = append(a.elems, v)
+		a.alen++
+		if a.alen&4095 == 0 {
+			if err := rt.checkInterrupt(); err != nil {
+				return Undefined, err
+			}
+			if err := rt.chargeMem(4096 * 32); err != nil {
+				return Undefined, err
+			}
+		}
+	}
+	return a.Value(), nil
+}
+
+// iterate calls fn for each value produced by iterable v.
+func (rt *Runtime) iterate(v Value, fn func(Value) error) error {
+	it, next, err := rt.vm.getIterator(v, false)
+	if err != nil {
+		return err
+	}
+	count := 0
+	for {
+		x, done, err := rt.iterStepValues(it, next)
+		if err != nil {
+			return err
+		}
+		if done {
+			return nil
+		}
+		if err := fn(x); err != nil {
+			if isCatchable(err) {
+				rt.iteratorCloseQuiet(it)
+			}
+			return err
+		}
+		count++
+		if count&1023 == 0 {
+			if err := rt.checkInterrupt(); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (rt *Runtime) iteratorCloseQuiet(it Value) {
+	m, err := rt.getMethod(it, wkey("return"))
+	if err != nil || m == nil {
+		return
+	}
+	rt.call(m, it, nil)
+}
+
+type forInIter struct {
+	obj  *Object
+	keys []PropertyKey
+	i    int
+}
+
+func (vm *vm) forInStart(v Value) (Value, error) {
+	rt := vm.rt
+	it := &forInIter{}
+	if v.IsNullish() {
+		return Value{kind: kindInternal, ref: it}, nil
+	}
+	o, err := rt.ToObject(v)
+	if err != nil {
+		return Undefined, err
+	}
+	it.obj = o
+	seen := map[PropertyKey]bool{}
+	depth := 0
+	for p := o; p != nil; {
+		keys, err := p.ownKeys(rt)
+		if err != nil {
+			return Undefined, err
+		}
+		next, err := p.getPrototypeOf(rt)
+		if err != nil {
+			return Undefined, err
+		}
+		for _, k := range keys {
+			if k.sym != nil || seen[k] {
+				continue
+			}
+			seen[k] = true
+			d, ok, err := p.getOwnProperty(rt, k)
+			if err != nil {
+				return Undefined, err
+			}
+			if ok && d.Enumerable {
+				it.keys = append(it.keys, k)
+			}
+		}
+		p = next
+		depth++
+		if depth > 10000 {
+			return Undefined, rt.rangeError("prototype chain too long")
+		}
+	}
+	return Value{kind: kindInternal, ref: it}, nil
+}
+
+func (vm *vm) forInNext(iv Value) (Value, bool, error) {
+	it := iv.ref.(*forInIter)
+	for it.i < len(it.keys) {
+		k := it.keys[it.i]
+		it.i++
+		// skip properties deleted during iteration (not observable
+		// for ordinary objects; proxies are not re-queried, like V8)
+		if _, isProxy := it.obj.ex.(*proxyHandler); isProxy {
+			return wstr(k.name), false, nil
+		}
+		has, err := it.obj.hasProperty(vm.rt, k)
+		if err != nil {
+			return Undefined, true, err
+		}
+		if has {
+			return wstr(k.name), false, nil
+		}
+	}
+	return Undefined, true, nil
+}
+
+func (vm *vm) delegateCall(r int, recv Value, f *frame) (Value, error) {
+	rt := vm.rt
+	it := vm.stack[r]
+	next := vm.stack[r+1]
+	mode := int(vm.stack[r+3].num)
+	switch mode {
+	case resumeNext:
+		return rt.callValue(next, it, []Value{recv})
+	case resumeThrow:
+		m, err := rt.getMethod(it, wkey("throw"))
+		if err != nil {
+			return Undefined, err
+		}
+		if m == nil {
+			if err := rt.iteratorClose(it); err != nil {
+				return Undefined, err
+			}
+			return Undefined, rt.typeError("The iterator does not provide a 'throw' method")
+		}
+		return rt.call(m, it, []Value{recv})
+	default:
+		m, err := rt.getMethod(it, wkey("return"))
+		if err != nil {
+			return Undefined, err
+		}
+		if m == nil {
+			return rt.iterResult(recv, true).Value(), nil
+		}
+		return rt.call(m, it, []Value{recv})
+	}
+}
+
+// iterResult creates {value, done}.
+func (rt *Runtime) iterResult(v Value, done bool) *Object {
+	o := &Object{shape: rt.emptyShape, proto: rt.objectProto}
+	o.addSlot(wkey("value"), pDefault, v)
+	o.addSlot(wkey("done"), pDefault, Bool(done))
+	return o
+}
+
+// jsPowInt avoids importing math in callers.
+var _ = math.Pow
+
+// argsExotic implements mapped (sloppy) arguments objects.
+type argsExotic struct {
+	env    *Env
+	mapped []int32 // index -> env slot, -1 if unmapped
+}
+
+func (a *argsExotic) slot(k PropertyKey) int {
+	if k.sym != nil {
+		return -1
+	}
+	i, ok := arrayIndex(k.name)
+	if !ok || int(i) >= len(a.mapped) {
+		return -1
+	}
+	return int(a.mapped[i])
+}
+
+func (a *argsExotic) unmap(k PropertyKey) {
+	i, _ := arrayIndex(k.name)
+	a.mapped[i] = -1
+}
+
+func (a *argsExotic) getOwn(rt *Runtime, o *Object, k PropertyKey) (PropertyDescriptor, bool, error) {
+	d, ok := o.ordinaryGetOwn(k)
+	if !ok {
+		return d, false, nil
+	}
+	if s := a.slot(k); s >= 0 {
+		d.Value = a.env.slots[s]
+	}
+	return d, true, nil
+}
+
+func (a *argsExotic) defineOwn(rt *Runtime, o *Object, k PropertyKey, d PropertyDescriptor) (bool, error) {
+	s := a.slot(k)
+	nd := d
+	if s >= 0 && d.isData() && !d.HasValue && d.HasWritable && !d.Writable {
+		nd.Value = a.env.slots[s]
+		nd.HasValue = true
+	}
+	ok, err := rt.ordinaryDefineOwn(o, k, nd)
+	if err != nil || !ok {
+		return ok, err
+	}
+	if s >= 0 {
+		if d.isAccessor() {
+			a.unmap(k)
+		} else {
+			if d.HasValue {
+				a.env.slots[s] = d.Value
+			}
+			if d.HasWritable && !d.Writable {
+				a.unmap(k)
+			}
+		}
+	}
+	return true, nil
+}
+
+func (a *argsExotic) has(rt *Runtime, o *Object, k PropertyKey) (bool, error) {
+	if _, ok := o.ordinaryGetOwn(k); ok {
+		return true, nil
+	}
+	if o.proto == nil {
+		return false, nil
+	}
+	return o.proto.hasProperty(rt, k)
+}
+
+func (a *argsExotic) get(rt *Runtime, o *Object, k PropertyKey, recv Value) (Value, error) {
+	if s := a.slot(k); s >= 0 {
+		if _, ok := o.ordinaryGetOwn(k); ok {
+			return a.env.slots[s], nil
+		}
+	}
+	return ordinaryGetFrom(rt, o, k, recv)
+}
+
+func (a *argsExotic) set(rt *Runtime, o *Object, k PropertyKey, v Value, recv Value) (bool, error) {
+	if recv.kind == KindObject && recv.obj() == o {
+		if s := a.slot(k); s >= 0 {
+			if d, ok := o.ordinaryGetOwn(k); ok && d.Writable {
+				a.env.slots[s] = v
+				if i, ok := o.findElem(k); ok {
+					o.elems[i] = v
+					return true, nil
+				}
+			}
+		}
+	}
+	return rt.ordinarySetGeneric(o, k, v, recv)
+}
+
+func (a *argsExotic) del(rt *Runtime, o *Object, k PropertyKey) (bool, error) {
+	ok := o.ordinaryDelete(k)
+	if ok && a.slot(k) >= 0 {
+		a.unmap(k)
+	}
+	return ok, nil
+}
+
+func (a *argsExotic) keys(rt *Runtime, o *Object) ([]PropertyKey, error) {
+	return o.ordinaryOwnKeys(), nil
+}
+
+func (t *transIC) chainValid(o *Object) bool {
+	p := o.proto
+	for i := 0; i < t.nprotos; i++ {
+		if p != t.protos[i] || p.shape != t.pshapes[i] || p.shape.version != t.pvers[i] {
+			return false
+		}
+		p = p.proto
+	}
+	return p == nil
+}
+
+// fillTransIC records an add-property transition if it is safe to replay.
+func fillTransIC(ic *propIC, o *Object, before *Shape, k PropertyKey) {
+	after := o.shape
+	if after.dict || len(after.props) != len(before.props)+1 || len(o.slots) != len(after.props) {
+		return
+	}
+	last := after.props[len(after.props)-1]
+	if last.key != k || last.flags != pWritable|pEnumerable|pConfigurable {
+		return
+	}
+	t := &transIC{newShape: after}
+	for p := o.proto; p != nil; p = p.proto {
+		if t.nprotos == maxTransProtos || p.ex != nil || p.shape.lookup(k) >= 0 {
+			return
+		}
+		if k.sym == nil && p.class == classArray && k.name == "length" {
+			return
+		}
+		t.protos[t.nprotos] = p
+		t.pshapes[t.nprotos] = p.shape
+		t.pvers[t.nprotos] = p.shape.version
+		t.nprotos++
+	}
+	ic.shape, ic.version, ic.holder, ic.trans = before, before.version, transSentinel, t
+}
+
+// envLookup finds a binding by name in a declarative environment chain.
+func envLookup(env *Env, name string) (Value, bool) {
+	for e := env; e != nil; e = e.parent {
+		if e.desc == nil {
+			continue
+		}
+		for i, n := range e.desc.names {
+			if n == name && i < len(e.slots) {
+				return e.slots[i], true
+			}
+		}
+	}
+	return Undefined, false
+}

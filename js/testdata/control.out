@@ -1,0 +1,46 @@
+[1,3] [1,3]
+[{"value":1,"done":false},{"value":3,"done":false},{"value":2,"done":true},{"done":true}]
+0,f0,f1,2,f2
+11,21
+inner ret:Y
+caught E
+g5 finally
+{"done":true}
+{"value":5,"done":true}
+early throw: early
+inner return
+{"value":"R","done":true}
+a 1
+b 2
+1 9
+2 3
+for-destr 1 2
+for-destr 2 2
+7 1
+zero,one,after1,other,after2
+BtoString
+base+derived sbase+s 20 6
+12
+true false
+evaled this
+F Fields
+1,2 1,2 a,b 1,2
+0 1 closed,closed,closed
+512 4 0.5
+get,set,get2,static,async,await,yield,let g
+5
+3
+a,b
+01
+15511210043330985984000000
+deep deep undefined
+1
+object object
+17
+2
+symval regular {"regular":1} true
+true x => x * 2 async (a) => { } function* gen() { }
+constructor,m
+1,10,3 1,3,10 a,B,C
+abc abc 2
+base async

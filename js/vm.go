@@ -1,0 +1,1840 @@
+package js
+
+import (
+	"math"
+	"math/big"
+)
+
+type frame struct {
+	code      *FuncCode
+	fn        *Object
+	pc        int
+	base      int
+	argc      int
+	lb        int
+	env       *Env
+	this      Value
+	newTarget Value
+	hbase     int
+	ret       int
+	entry     bool
+	construct bool
+	gen       *generator
+	argsObj   *Object
+}
+
+type handler struct {
+	pc  int
+	sp  int
+	env *Env
+}
+
+type vm struct {
+	rt       *Runtime
+	stack    []Value
+	sp       int
+	frames   []*frame
+	handlers []handler
+	pool     []*frame
+	reentry  int
+}
+
+func newVM(rt *Runtime) *vm {
+	return &vm{rt: rt, stack: make([]Value, 4096)}
+}
+
+func (vm *vm) resetIfIdle() {
+	if len(vm.frames) == 0 {
+		vm.sp = 0
+		vm.handlers = vm.handlers[:0]
+		vm.reentry = 0
+		vm.rt.callDepth = 0
+	}
+}
+
+func (vm *vm) truncateFrames(n int) {
+	for len(vm.frames) > n {
+		f := vm.frames[len(vm.frames)-1]
+		vm.frames = vm.frames[:len(vm.frames)-1]
+		vm.freeFrame(f)
+	}
+}
+
+func (vm *vm) newFrame() *frame {
+	if n := len(vm.pool); n > 0 {
+		f := vm.pool[n-1]
+		vm.pool = vm.pool[:n-1]
+		return f
+	}
+	return &frame{}
+}
+
+func (vm *vm) freeFrame(f *frame) {
+	if f.gen != nil {
+		return // owned by the generator
+	}
+	*f = frame{}
+	if len(vm.pool) < 256 {
+		vm.pool = append(vm.pool, f)
+	}
+}
+
+// ensure guarantees room for n more stack slots above index top.
+func (vm *vm) ensure(top int) error {
+	if top <= len(vm.stack) {
+		return nil
+	}
+	if top > maxStackSlots {
+		return vm.rt.rangeError("Maximum call stack size exceeded")
+	}
+	n := len(vm.stack) * 2
+	for n < top {
+		n *= 2
+	}
+	if n > maxStackSlots {
+		n = maxStackSlots
+	}
+	ns := make([]Value, n)
+	copy(ns, vm.stack[:vm.sp])
+	vm.stack = ns
+	return nil
+}
+
+func (vm *vm) push(v Value) {
+	vm.stack[vm.sp] = v
+	vm.sp++
+}
+
+func (vm *vm) pop() Value {
+	vm.sp--
+	v := vm.stack[vm.sp]
+	vm.stack[vm.sp] = Undefined
+	return v
+}
+
+func (vm *vm) top() Value { return vm.stack[vm.sp-1] }
+
+// setupFrame initializes f for code whose args already occupy
+// stack[base:base+argc]. vm.sp must equal base+argc.
+func (vm *vm) setupFrame(f *frame, fn *Object, code *FuncCode, base, argc int, this Value, nt Value) error {
+	nargs := argc
+	if nargs < code.nparams {
+		nargs = code.nparams
+	}
+	lb := base + nargs
+	if err := vm.ensure(lb + code.nlocals + code.maxStack); err != nil {
+		return err
+	}
+	s := vm.stack
+	for i := base + argc; i < lb; i++ {
+		s[i] = Undefined
+	}
+	for i := lb; i < lb+code.nlocals; i++ {
+		s[i] = Undefined
+	}
+	f.code = code
+	f.fn = fn
+	f.pc = 0
+	f.base = base
+	f.argc = argc
+	f.lb = lb
+	if fn != nil && fn.fn != nil {
+		f.env = fn.fn.env
+	}
+	if !code.strict && !code.isArrow {
+		if this.kind == KindUndefined || this.kind == KindNull {
+			this = vm.rt.global.Value()
+		} else if this.kind != KindObject && this.kind != kindEmpty {
+			o, _ := vm.rt.ToObject(this)
+			this = o.Value()
+		}
+	}
+	f.this = this
+	f.newTarget = nt
+	f.hbase = len(vm.handlers)
+	f.argsObj = nil
+	f.gen = nil
+	vm.sp = lb + code.nlocals
+	return nil
+}
+
+// callClosure runs a closure to completion via a nested interpreter loop.
+func (vm *vm) callClosure(fn *Object, this Value, args []Value, newTarget *Object, construct bool) (Value, error) {
+	rt := vm.rt
+	if err := rt.enterCall(); err != nil {
+		return Undefined, err
+	}
+	if vm.reentry >= maxGoReentry {
+		rt.callDepth--
+		return Undefined, rt.rangeError("Maximum call stack size exceeded")
+	}
+	code := fn.fn.code
+	base := vm.sp
+	if err := vm.ensure(base + len(args) + code.nparams + code.nlocals + code.maxStack); err != nil {
+		rt.callDepth--
+		return Undefined, err
+	}
+	copy(vm.stack[base:], args)
+	vm.sp = base + len(args)
+	f := vm.newFrame()
+	nt := Undefined
+	if newTarget != nil {
+		nt = newTarget.Value()
+	}
+	if err := vm.setupFrame(f, fn, code, base, len(args), this, nt); err != nil {
+		vm.sp = base
+		vm.freeFrame(f)
+		rt.callDepth--
+		return Undefined, err
+	}
+	f.entry = true
+	f.construct = construct
+	f.ret = -1
+	vm.frames = append(vm.frames, f)
+	vm.reentry++
+	v, err := vm.run()
+	vm.reentry--
+	return v, err
+}
+
+// runCode runs top-level code (script/eval) as an entry frame.
+func (vm *vm) runCode(code *FuncCode, env *Env, this Value, fn *Object, nt Value) (Value, error) {
+	rt := vm.rt
+	if err := rt.enterCall(); err != nil {
+		return Undefined, err
+	}
+	if vm.reentry >= maxGoReentry {
+		rt.callDepth--
+		return Undefined, rt.rangeError("Maximum call stack size exceeded")
+	}
+	base := vm.sp
+	f := vm.newFrame()
+	if err := vm.setupFrame(f, nil, code, base, 0, this, nt); err != nil {
+		vm.freeFrame(f)
+		rt.callDepth--
+		return Undefined, err
+	}
+	f.fn = fn
+	f.env = env
+	f.entry = true
+	f.ret = -1
+	vm.frames = append(vm.frames, f)
+	vm.reentry++
+	v, err := vm.run()
+	vm.reentry--
+	return v, err
+}
+
+// activeFunc returns the function whose [[HomeObject]]/[[Fields]] apply.
+func activeFunc(f *frame) *Object {
+	fn := f.fn
+	if fn != nil && fn.fn != nil && fn.fn.code != nil && fn.fn.code.isArrow {
+		return fn.fn.lexFunc
+	}
+	return fn
+}
+
+func (vm *vm) envAt(env *Env, depth int32) *Env {
+	for ; depth > 0; depth-- {
+		env = env.parent
+	}
+	return env
+}
+
+func newEnv(desc *scopeDesc, parent *Env) *Env {
+	e := &Env{parent: parent, desc: desc}
+	if desc.size > 0 {
+		e.slots = make([]Value, desc.size)
+		for i, t := range desc.tdz {
+			if t {
+				e.slots[i] = empty
+			}
+		}
+	}
+	return e
+}
+
+// run executes the top frame until the entry frame returns.
+func (vm *vm) run() (Value, error) {
+	rt := vm.rt
+	f := vm.frames[len(vm.frames)-1]
+	code := f.code
+	insns := code.code
+	pc := f.pc
+	var err error
+	var v Value
+
+	for {
+		f.pc = pc
+		op := insns[pc]
+		switch op {
+		case opNop, opLoopHint, opDebugger:
+			pc++
+		case opPop:
+			vm.sp--
+			vm.stack[vm.sp] = Undefined
+			pc++
+		case opDup:
+			vm.stack[vm.sp] = vm.stack[vm.sp-1]
+			vm.sp++
+			pc++
+		case opDup2:
+			vm.stack[vm.sp] = vm.stack[vm.sp-2]
+			vm.stack[vm.sp+1] = vm.stack[vm.sp-1]
+			vm.sp += 2
+			pc++
+		case opSwap:
+			s := vm.stack
+			s[vm.sp-1], s[vm.sp-2] = s[vm.sp-2], s[vm.sp-1]
+			pc++
+		case opRot3:
+			s := vm.stack
+			sp := vm.sp
+			c := s[sp-1]
+			s[sp-1] = s[sp-2]
+			s[sp-2] = s[sp-3]
+			s[sp-3] = c
+			pc++
+		case opRot4:
+			s := vm.stack
+			sp := vm.sp
+			d := s[sp-1]
+			s[sp-1] = s[sp-2]
+			s[sp-2] = s[sp-3]
+			s[sp-3] = s[sp-4]
+			s[sp-4] = d
+			pc++
+		case opPick:
+			vm.stack[vm.sp] = vm.stack[vm.sp-1-int(insns[pc+1])]
+			vm.sp++
+			pc += 2
+		case opUndef:
+			vm.stack[vm.sp] = Undefined
+			vm.sp++
+			pc++
+		case opNull:
+			vm.stack[vm.sp] = Null
+			vm.sp++
+			pc++
+		case opTrue:
+			vm.stack[vm.sp] = valTrue
+			vm.sp++
+			pc++
+		case opFalse:
+			vm.stack[vm.sp] = valFalse
+			vm.sp++
+			pc++
+		case opEmpty:
+			vm.stack[vm.sp] = empty
+			vm.sp++
+			pc++
+		case opInt:
+			vm.stack[vm.sp] = Value{kind: KindNumber, num: float64(insns[pc+1])}
+			vm.sp++
+			pc += 2
+		case opConst:
+			vm.stack[vm.sp] = code.consts[insns[pc+1]]
+			vm.sp++
+			pc += 2
+
+		case opGetLocal:
+			vm.stack[vm.sp] = vm.stack[f.lb+int(insns[pc+1])]
+			vm.sp++
+			pc += 2
+		case opSetLocal:
+			vm.stack[f.lb+int(insns[pc+1])] = vm.stack[vm.sp-1]
+			pc += 2
+		case opPutLocal:
+			vm.sp--
+			vm.stack[f.lb+int(insns[pc+1])] = vm.stack[vm.sp]
+			pc += 2
+		case opGetLocalChk:
+			v = vm.stack[f.lb+int(insns[pc+1])]
+			if v.kind == kindEmpty {
+				err = vm.tdzError(code.names[insns[pc+2]].name)
+				goto throw
+			}
+			vm.stack[vm.sp] = v
+			vm.sp++
+			pc += 3
+		case opPutLocalChk:
+			if vm.stack[f.lb+int(insns[pc+1])].kind == kindEmpty {
+				err = vm.tdzError(code.names[insns[pc+2]].name)
+				goto throw
+			}
+			vm.sp--
+			vm.stack[f.lb+int(insns[pc+1])] = vm.stack[vm.sp]
+			pc += 3
+		case opGetArg:
+			vm.stack[vm.sp] = vm.stack[f.base+int(insns[pc+1])]
+			vm.sp++
+			pc += 2
+		case opPutArg:
+			vm.sp--
+			vm.stack[f.base+int(insns[pc+1])] = vm.stack[vm.sp]
+			pc += 2
+		case opGetEnv:
+			e := f.env
+			for d := insns[pc+1]; d > 0; d-- {
+				e = e.parent
+			}
+			vm.stack[vm.sp] = e.slots[insns[pc+2]]
+			vm.sp++
+			pc += 3
+		case opPutEnv:
+			e := f.env
+			for d := insns[pc+1]; d > 0; d-- {
+				e = e.parent
+			}
+			vm.sp--
+			e.slots[insns[pc+2]] = vm.stack[vm.sp]
+			pc += 3
+		case opGetEnvChk:
+			e := vm.envAt(f.env, insns[pc+1])
+			v = e.slots[insns[pc+2]]
+			if v.kind == kindEmpty {
+				err = vm.tdzError(code.names[insns[pc+3]].name)
+				goto throw
+			}
+			vm.stack[vm.sp] = v
+			vm.sp++
+			pc += 4
+		case opPutEnvChk:
+			e := vm.envAt(f.env, insns[pc+1])
+			if e.slots[insns[pc+2]].kind == kindEmpty {
+				err = vm.tdzError(code.names[insns[pc+3]].name)
+				goto throw
+			}
+			vm.sp--
+			e.slots[insns[pc+2]] = vm.stack[vm.sp]
+			pc += 4
+		case opPushScope:
+			f.env = newEnv(code.descs[insns[pc+1]], f.env)
+			pc += 2
+		case opPopScope:
+			f.env = f.env.parent
+			pc++
+		case opCopyScope:
+			old := f.env
+			ne := &Env{parent: old.parent, desc: old.desc, slots: append([]Value(nil), old.slots...)}
+			f.env = ne
+			pc++
+		case opPushWith:
+			v = vm.pop()
+			var o *Object
+			o, err = rt.ToObject(v)
+			if err != nil {
+				goto throw
+			}
+			f.env = &Env{parent: f.env, with: o}
+			pc++
+
+		case opGetGlobal:
+			v, err = vm.getGlobal(code, insns[pc+1], insns[pc+2])
+			if err != nil {
+				goto throw
+			}
+			vm.stack[vm.sp] = v
+			vm.sp++
+			pc += 3
+		case opGetGlobalTypeof:
+			v, err = vm.getGlobalTypeof(code.names[insns[pc+1]])
+			if err != nil {
+				goto throw
+			}
+			vm.push(v)
+			pc += 2
+		case opPutGlobal:
+			v = vm.pop()
+			if err = vm.putGlobalIC(code, insns[pc+1], insns[pc+2], insns[pc+3], v); err != nil {
+				goto throw
+			}
+			pc += 4
+		case opGetName:
+			v, err = vm.getName(f.env, code.names[insns[pc+1]].name, false)
+			if err != nil {
+				goto throw
+			}
+			vm.push(v)
+			pc += 2
+		case opPutName:
+			v = vm.pop()
+			if err = vm.putName(f.env, code.names[insns[pc+1]].name, v, insns[pc+2] != 0); err != nil {
+				goto throw
+			}
+			pc += 3
+		case opTypeofName:
+			v, err = vm.getName(f.env, code.names[insns[pc+1]].name, true)
+			if err != nil {
+				goto throw
+			}
+			vm.push(strVal(typeOf(v)))
+			pc += 2
+		case opDeleteName:
+			var ok bool
+			ok, err = vm.deleteName(f.env, code.names[insns[pc+1]].name)
+			if err != nil {
+				goto throw
+			}
+			vm.push(Bool(ok))
+			pc += 2
+		case opGetNameThis:
+			var this Value
+			v, this, err = vm.getNameThis(f.env, code.names[insns[pc+1]].name)
+			if err != nil {
+				goto throw
+			}
+			vm.push(v)
+			vm.push(this)
+			pc += 2
+		case opDeclareGlobals:
+			if err = vm.declareGlobals(code.globals[insns[pc+1]]); err != nil {
+				goto throw
+			}
+			pc += 2
+		case opInitGlobalLex:
+			v = vm.pop()
+			name := code.names[insns[pc+1]].name
+			if b := rt.globalLex[name]; b != nil {
+				b.v = v
+			}
+			pc += 2
+		case opDeclareEvalVar:
+			if err = vm.declareEvalVar(f.env, code.names[insns[pc+1]].name); err != nil {
+				goto throw
+			}
+			pc += 2
+		case opPutEvalFunc:
+			v = vm.pop()
+			if err = vm.putEvalFunc(f.env, code.names[insns[pc+1]].name, v); err != nil {
+				goto throw
+			}
+			pc += 2
+
+		case opGetProp:
+			ov := vm.stack[vm.sp-1]
+			if ov.kind == KindObject {
+				o := ov.ref.(*Object)
+				ic := &code.ics[insns[pc+2]]
+				if o.shape == ic.shape && o.shape.version == ic.version && o.ex == nil {
+					if ic.holder == nil {
+						vm.stack[vm.sp-1] = o.slots[ic.slot]
+						pc += 3
+						continue
+					}
+					h := ic.holder
+					if o.proto == h && h.shape == ic.hshape && h.shape.version == ic.hver {
+						vm.stack[vm.sp-1] = h.slots[ic.slot]
+						pc += 3
+						continue
+					}
+				}
+				k := code.names[insns[pc+1]]
+				if o.class == classArray && k.name == "length" && k.sym == nil {
+					vm.stack[vm.sp-1] = Number(float64(o.alen))
+					pc += 3
+					continue
+				}
+				v, err = vm.getPropSlow(o, k, ic)
+			} else {
+				v, err = vm.getPrimitiveProp(ov, code.names[insns[pc+1]])
+			}
+			if err != nil {
+				goto throw
+			}
+			vm.stack[vm.sp-1] = v
+			pc += 3
+		case opGetMethod:
+			ov := vm.stack[vm.sp-1]
+			if ov.kind == KindObject {
+				o := ov.ref.(*Object)
+				ic := &code.ics[insns[pc+2]]
+				if o.shape == ic.shape && o.shape.version == ic.version && o.ex == nil {
+					if ic.holder == nil {
+						v = o.slots[ic.slot]
+						goto gotMethod
+					}
+					h := ic.holder
+					if o.proto == h && h.shape == ic.hshape && h.shape.version == ic.hver {
+						v = h.slots[ic.slot]
+						goto gotMethod
+					}
+				}
+				v, err = vm.getPropSlow(o, code.names[insns[pc+1]], ic)
+			} else {
+				v, err = vm.getPrimitiveProp(ov, code.names[insns[pc+1]])
+			}
+			if err != nil {
+				goto throw
+			}
+		gotMethod:
+			vm.stack[vm.sp-1] = v
+			vm.stack[vm.sp] = ov
+			vm.sp++
+			pc += 3
+		case opPutProp:
+			ov := vm.stack[vm.sp-2]
+			v = vm.stack[vm.sp-1]
+			if ov.kind == KindObject {
+				o := ov.ref.(*Object)
+				ic := &code.ics[insns[pc+2]]
+				if o.shape == ic.shape && o.shape.version == ic.version && ic.holder == nil && o.ex == nil {
+					o.slots[ic.slot] = v
+				} else if err = vm.putPropSlow(o, code.names[insns[pc+1]], v, ic, code.strict); err != nil {
+					goto throw
+				}
+			} else if err = vm.putPrimitiveProp(ov, code.names[insns[pc+1]], v, code.strict); err != nil {
+				goto throw
+			}
+			vm.sp--
+			vm.stack[vm.sp-1] = v
+			vm.stack[vm.sp] = Undefined
+			pc += 3
+		case opGetElem:
+			ov := vm.stack[vm.sp-2]
+			kv := vm.stack[vm.sp-1]
+			if ov.kind == KindObject && kv.kind == KindNumber {
+				o := ov.ref.(*Object)
+				if i := int(kv.num); float64(i) == kv.num && i >= 0 && i < len(o.elems) && o.ex == nil {
+					if ev := o.elems[i]; ev.kind != kindEmpty {
+						vm.sp--
+						vm.stack[vm.sp-1] = ev
+						pc++
+						continue
+					}
+				}
+			}
+			v, err = vm.getElem(ov, kv)
+			if err != nil {
+				goto throw
+			}
+			vm.sp--
+			vm.stack[vm.sp-1] = v
+			pc++
+		case opGetElemMethod:
+			ov := vm.stack[vm.sp-2]
+			kv := vm.stack[vm.sp-1]
+			v, err = vm.getElem(ov, kv)
+			if err != nil {
+				goto throw
+			}
+			vm.stack[vm.sp-2] = v
+			vm.stack[vm.sp-1] = ov
+			pc++
+		case opPutElem:
+			ov := vm.stack[vm.sp-3]
+			kv := vm.stack[vm.sp-2]
+			v = vm.stack[vm.sp-1]
+			if ov.kind == KindObject && kv.kind == KindNumber {
+				o := ov.ref.(*Object)
+				if i := int(kv.num); float64(i) == kv.num && i >= 0 && o.ex == nil {
+					if i < len(o.elems) && o.elems[i].kind != kindEmpty {
+						o.elems[i] = v
+						goto putElemDone
+					}
+					if i == len(o.elems) && o.class == classArray && o.extensible() && o.flags&(ofNoElems|ofLengthRO) == 0 && uint32(i) >= o.alen && i < maxDenseElems && !vm.protoHasIndexed(o) {
+						if cap(o.elems) == len(o.elems) {
+							if err = rt.chargeMem((len(o.elems) + 4) * 32); err != nil {
+								goto throw
+							}
+						}
+						o.elems = append(o.elems, v)
+						o.alen = uint32(i + 1)
+						goto putElemDone
+					}
+				}
+			}
+			if err = vm.putElem(ov, kv, v, code.strict); err != nil {
+				goto throw
+			}
+		putElemDone:
+			vm.sp -= 2
+			vm.stack[vm.sp-1] = v
+			vm.stack[vm.sp] = Undefined
+			vm.stack[vm.sp+1] = Undefined
+			pc++
+		case opDeleteProp:
+			ov := vm.pop()
+			var ok bool
+			ok, err = vm.deleteProp(ov, Value{kind: KindString, ref: newFlatString(code.names[insns[pc+1]].name)}, code.strict)
+			if err != nil {
+				goto throw
+			}
+			vm.push(Bool(ok))
+			pc += 2
+		case opDeleteElem:
+			kv := vm.pop()
+			ov := vm.pop()
+			var ok bool
+			ok, err = vm.deleteProp(ov, kv, code.strict)
+			if err != nil {
+				goto throw
+			}
+			vm.push(Bool(ok))
+			pc++
+		case opIn:
+			ov := vm.pop()
+			kv := vm.pop()
+			if ov.kind != KindObject {
+				err = rt.typeError("Cannot use 'in' operator to search for '%s' in %s", rt.describeValue(kv), rt.describeValue(ov))
+				goto throw
+			}
+			var k PropertyKey
+			k, err = rt.toPropertyKey(kv)
+			if err != nil {
+				goto throw
+			}
+			var ok bool
+			ok, err = ov.obj().hasProperty(rt, k)
+			if err != nil {
+				goto throw
+			}
+			vm.push(Bool(ok))
+			pc++
+		case opPrivateIn:
+			ov := vm.pop()
+			pv := vm.pop()
+			if ov.kind != KindObject {
+				err = rt.typeError("Cannot use 'in' operator to search for a private field in a non-object")
+				goto throw
+			}
+			vm.push(Bool(ov.obj().findPriv(pv.ref.(*privateName)) >= 0))
+			pc++
+		case opGetSuper:
+			kv := vm.pop()
+			this := vm.pop()
+			v, err = vm.getSuper(f, this, kv)
+			if err != nil {
+				goto throw
+			}
+			vm.push(v)
+			pc++
+		case opGetSuperMethod:
+			kv := vm.stack[vm.sp-1]
+			this := vm.stack[vm.sp-2]
+			v, err = vm.getSuper(f, this, kv)
+			if err != nil {
+				goto throw
+			}
+			vm.stack[vm.sp-2] = v
+			vm.stack[vm.sp-1] = this
+			pc++
+		case opPutSuper:
+			v = vm.pop()
+			kv := vm.pop()
+			this := vm.pop()
+			if err = vm.putSuper(f, this, kv, v); err != nil {
+				goto throw
+			}
+			vm.push(v)
+			pc++
+		case opGetPrivate:
+			pv := vm.pop()
+			ov := vm.pop()
+			v, err = vm.getPrivate(ov, pv.ref.(*privateName))
+			if err != nil {
+				goto throw
+			}
+			vm.push(v)
+			pc++
+		case opPutPrivate:
+			v = vm.pop()
+			pv := vm.pop()
+			ov := vm.pop()
+			if err = vm.putPrivate(ov, pv.ref.(*privateName), v); err != nil {
+				goto throw
+			}
+			vm.push(v)
+			pc++
+		case opDefPrivate:
+			v = vm.pop()
+			pv := vm.pop()
+			ov := vm.stack[vm.sp-1]
+			if err = vm.defPrivate(ov, pv.ref.(*privateName), v); err != nil {
+				goto throw
+			}
+			pc++
+		case opAddPrivMethod:
+			fv := vm.pop()
+			pv := vm.pop()
+			ov := vm.stack[vm.sp-1]
+			if err = vm.addPrivMethod(ov, pv.ref.(*privateName), fv.obj(), insns[pc+1]); err != nil {
+				goto throw
+			}
+			pc += 2
+		case opNewPrivateName:
+			name := code.names[insns[pc+1]].name
+			vm.push(Value{kind: kindInternal, ref: &privateName{desc: name}})
+			pc += 2
+
+		case opNewObject:
+			vm.push(Value{kind: KindObject, ref: &Object{shape: rt.emptyShape, proto: rt.objectProto}})
+			pc++
+		case opNewArray:
+			n := int(insns[pc+1])
+			vm.push(rt.newArray(n).Value())
+			pc += 2
+		case opArrayPush:
+			v = vm.pop()
+			a := vm.stack[vm.sp-1].ref.(*Object)
+			a.elems = append(a.elems, v)
+			a.alen++
+			pc++
+		case opArrayHole:
+			a := vm.stack[vm.sp-1].ref.(*Object)
+			a.elems = append(a.elems, empty)
+			a.alen++
+			pc++
+		case opArraySpread:
+			v = vm.pop()
+			a := vm.stack[vm.sp-1].ref.(*Object)
+			if err = vm.spreadInto(a, v); err != nil {
+				goto throw
+			}
+			pc++
+		case opDefineField:
+			v = vm.pop()
+			kv := vm.pop()
+			o := vm.stack[vm.sp-1].ref.(*Object)
+			var k PropertyKey
+			k, err = rt.toPropertyKey(kv)
+			if err != nil {
+				goto throw
+			}
+			if err = rt.createDataPropertyOrThrow(o, k, v); err != nil {
+				goto throw
+			}
+			pc++
+		case opDefineFieldName:
+			v = vm.pop()
+			o := vm.stack[vm.sp-1].ref.(*Object)
+			k := code.names[insns[pc+1]]
+			if o.ex == nil && (k.sym != nil || !maybeIndex(k.name)) && o.shape.lookup(k) < 0 && o.extensible() && !(o.class == classArray && k.name == "length") {
+				o.addSlot(k, pDefault, v)
+			} else if err = rt.createDataPropertyOrThrow(o, k, v); err != nil {
+				goto throw
+			}
+			pc += 2
+		case opDefineMethod:
+			fv := vm.pop()
+			kv := vm.pop()
+			o := vm.stack[vm.sp-1].ref.(*Object)
+			if err = vm.defineMethod(o, kv, fv.obj(), insns[pc+1], insns[pc+2]); err != nil {
+				goto throw
+			}
+			pc += 3
+		case opCopyData:
+			v = vm.pop()
+			o := vm.stack[vm.sp-1].ref.(*Object)
+			if err = rt.copyDataProperties(o, v, nil); err != nil {
+				goto throw
+			}
+			pc++
+		case opCopyDataExcl:
+			n := int(insns[pc+1])
+			excl := make([]PropertyKey, n)
+			for i := n - 1; i >= 0; i-- {
+				excl[i], err = rt.toPropertyKey(vm.pop())
+				if err != nil {
+					goto throw
+				}
+			}
+			src := vm.pop()
+			o := rt.NewObject()
+			if err = rt.copyDataProperties(o, src, excl); err != nil {
+				goto throw
+			}
+			vm.push(o.Value())
+			pc += 2
+		case opSetProtoLit:
+			v = vm.pop()
+			o := vm.stack[vm.sp-1].ref.(*Object)
+			if v.kind == KindObject {
+				o.proto = v.obj()
+			} else if v.kind == KindNull {
+				o.proto = nil
+			}
+			pc++
+		case opToPropertyKey:
+			kv := vm.stack[vm.sp-1]
+			if kv.kind != KindString && kv.kind != KindSymbol {
+				var k PropertyKey
+				k, err = rt.toPropertyKey(kv)
+				if err != nil {
+					goto throw
+				}
+				vm.stack[vm.sp-1] = k.toValue()
+			}
+			pc++
+		case opRegExp:
+			v, err = rt.regexpFromSite(code.regexps[insns[pc+1]])
+			if err != nil {
+				goto throw
+			}
+			vm.push(v)
+			pc += 2
+		case opTemplateObj:
+			vm.push(rt.templateObject(code.templates[insns[pc+1]]).Value())
+			pc += 2
+
+		case opClosure:
+			vm.push(rt.makeClosure(code.funcs[insns[pc+1]], f.env, f.fn).Value())
+			pc += 2
+		case opClass:
+			if err = vm.createClass(f, code.funcs[insns[pc+1]], insns[pc+2]); err != nil {
+				goto throw
+			}
+			pc += 3
+		case opSetHome:
+			h := vm.pop()
+			fo := vm.stack[vm.sp-1].ref.(*Object)
+			fo.fn.home = h.obj()
+			pc++
+		case opSetFuncName:
+			fo := vm.stack[vm.sp-1].ref.(*Object)
+			kv := vm.stack[vm.sp-2]
+			var k PropertyKey
+			k, err = rt.toPropertyKey(kv)
+			if err != nil {
+				goto throw
+			}
+			rt.setFunctionName(fo, k, "")
+			pc++
+		case opSetClassFields:
+			fv := vm.pop()
+			proto := vm.stack[vm.sp-1].ref.(*Object)
+			ctor := vm.stack[vm.sp-2].ref.(*Object)
+			fv.obj().fn.home = proto
+			ctor.fn.fields = fv.obj()
+			pc++
+		case opCallInit:
+			this := vm.pop()
+			fv := vm.pop()
+			fo := fv.obj()
+			if fo.fn.home == nil && this.kind == KindObject {
+				fo.fn.home = this.obj()
+			}
+			if _, err = rt.call(fo, this, nil); err != nil {
+				goto throw
+			}
+			pc++
+
+		case opCall:
+			argc := int(insns[pc+1])
+			fnIdx := vm.sp - argc - 2
+			fv := vm.stack[fnIdx]
+			if fv.kind == KindObject {
+				fo := fv.ref.(*Object)
+				if fd := fo.fn; fd != nil && fd.plain && fd.kind == fkClosure {
+					// inline JS-to-JS call
+					if rt.callDepth >= rt.maxCallDepth {
+						err = rt.rangeError("Maximum call stack size exceeded")
+						goto throw
+					}
+					if rt.interruptFlag.Load() != 0 {
+						err = rt.checkInterrupt()
+						goto throw
+					}
+					rt.callDepth++
+					f.pc = pc + 2
+					nf := vm.newFrame()
+					this := vm.stack[fnIdx+1]
+					if err = vm.setupFrame(nf, fo, fd.code, fnIdx+2, argc, this, Undefined); err != nil {
+						rt.callDepth--
+						vm.freeFrame(nf)
+						goto throw
+					}
+					nf.ret = fnIdx
+					nf.entry = false
+					nf.construct = false
+					vm.frames = append(vm.frames, nf)
+					f = nf
+					code = f.code
+					insns = code.code
+					pc = 0
+					continue
+				}
+			}
+			if fv.kind != KindObject || !fv.obj().isCallable() {
+				err = vm.notCallable(code, pc, fv)
+				goto throw
+			}
+			f.pc = pc
+			v, err = rt.call(fv.obj(), vm.stack[fnIdx+1], vm.stack[fnIdx+2:vm.sp])
+			if err != nil {
+				goto throw
+			}
+			for i := fnIdx + 1; i < vm.sp; i++ {
+				vm.stack[i] = Undefined
+			}
+			vm.sp = fnIdx + 1
+			vm.stack[fnIdx] = v
+			pc += 2
+		case opCallSpread:
+			av := vm.pop()
+			this := vm.pop()
+			fv := vm.pop()
+			if !fv.IsCallable() {
+				err = vm.notCallable(code, pc, fv)
+				goto throw
+			}
+			v, err = rt.call(fv.obj(), this, av.obj().elems)
+			if err != nil {
+				goto throw
+			}
+			vm.push(v)
+			pc++
+		case opCallEval:
+			argc := int(insns[pc+1])
+			fnIdx := vm.sp - argc - 2
+			fv := vm.stack[fnIdx]
+			args := append([]Value(nil), vm.stack[fnIdx+2:vm.sp]...)
+			this := vm.stack[fnIdx+1]
+			for i := fnIdx; i < vm.sp; i++ {
+				vm.stack[i] = Undefined
+			}
+			vm.sp = fnIdx
+			if fv.kind == KindObject && fv.obj() == rt.evalFn {
+				v, err = vm.directEval(f, args)
+			} else if !fv.IsCallable() {
+				err = vm.notCallable(code, pc, fv)
+			} else {
+				v, err = rt.call(fv.obj(), this, args)
+			}
+			if err != nil {
+				goto throw
+			}
+			vm.push(v)
+			pc += 2
+		case opNew:
+			argc := int(insns[pc+1])
+			fnIdx := vm.sp - argc - 1
+			fv := vm.stack[fnIdx]
+			if fv.kind != KindObject || !fv.obj().isConstructor() {
+				err = vm.notConstructor(code, pc, fv)
+				goto throw
+			}
+			v, err = rt.construct(fv.obj(), vm.stack[fnIdx+1:vm.sp], nil)
+			if err != nil {
+				goto throw
+			}
+			for i := fnIdx + 1; i < vm.sp; i++ {
+				vm.stack[i] = Undefined
+			}
+			vm.sp = fnIdx + 1
+			vm.stack[fnIdx] = v
+			pc += 2
+		case opNewSpread:
+			av := vm.pop()
+			fv := vm.pop()
+			if fv.kind != KindObject || !fv.obj().isConstructor() {
+				err = vm.notConstructor(code, pc, fv)
+				goto throw
+			}
+			v, err = rt.construct(fv.obj(), av.obj().elems, nil)
+			if err != nil {
+				goto throw
+			}
+			vm.push(v)
+			pc++
+		case opSuperCall:
+			argc := int(insns[pc+1])
+			ntIdx := vm.sp - argc - 1
+			args := append([]Value(nil), vm.stack[ntIdx+1:vm.sp]...)
+			nt := vm.stack[ntIdx]
+			for i := ntIdx; i < vm.sp; i++ {
+				vm.stack[i] = Undefined
+			}
+			vm.sp = ntIdx
+			v, err = vm.superCall(f, nt, args)
+			if err != nil {
+				goto throw
+			}
+			vm.push(v)
+			pc += 2
+		case opSuperCallSpread:
+			av := vm.pop()
+			nt := vm.pop()
+			v, err = vm.superCall(f, nt, av.obj().elems)
+			if err != nil {
+				goto throw
+			}
+			vm.push(v)
+			pc++
+		case opSuperCallFwd:
+			nt := vm.pop()
+			args := append([]Value(nil), vm.stack[f.base:f.base+f.argc]...)
+			v, err = vm.superCall(f, nt, args)
+			if err != nil {
+				goto throw
+			}
+			vm.push(v)
+			pc++
+		case opInitFields:
+			ov := vm.stack[vm.sp-1]
+			if af := activeFunc(f); af != nil && af.fn != nil && af.fn.fields != nil {
+				if _, err = rt.call(af.fn.fields, ov, nil); err != nil {
+					goto throw
+				}
+			}
+			pc++
+		case opThrowSuperTwice:
+			tv := vm.pop()
+			if tv.kind != kindEmpty {
+				err = rt.referenceError("Super constructor may only be called once")
+				goto throw
+			}
+			pc++
+
+		case opReturn, opReturnDerived:
+			if op == opReturnDerived {
+				tv := vm.pop()
+				v = vm.pop()
+				if v.kind != KindObject {
+					if v.kind != KindUndefined {
+						err = rt.typeError("Derived constructors may only return object or undefined")
+						goto throw
+					}
+					if tv.kind == kindEmpty {
+						err = rt.referenceError("Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
+						goto throw
+					}
+					v = tv
+				}
+			} else {
+				v = vm.pop()
+				if f.construct && v.kind != KindObject {
+					if code.isDerived {
+						if v.kind != KindUndefined {
+							err = rt.typeError("Derived constructors may only return object or undefined")
+							goto throw
+						}
+					}
+					v = f.this
+				}
+			}
+			vm.handlers = vm.handlers[:f.hbase]
+			rt.callDepth--
+			if f.entry {
+				for i := f.base; i < vm.sp; i++ {
+					vm.stack[i] = Undefined
+				}
+				vm.sp = f.base
+				vm.frames = vm.frames[:len(vm.frames)-1]
+				if f.gen != nil {
+					f.gen.state = genCompleted
+				}
+				vm.freeFrame(f)
+				return v, nil
+			}
+			ret := f.ret
+			for i := ret; i < vm.sp; i++ {
+				vm.stack[i] = Undefined
+			}
+			vm.frames = vm.frames[:len(vm.frames)-1]
+			vm.freeFrame(f)
+			f = vm.frames[len(vm.frames)-1]
+			code = f.code
+			insns = code.code
+			pc = f.pc
+			vm.stack[ret] = v
+			vm.sp = ret + 1
+		case opGetImport:
+			cell := &code.module.imports[insns[pc+1]]
+			v = cell.get()
+			if v.kind == kindEmpty {
+				err = vm.tdzError(code.names[insns[pc+2]].name)
+				goto throw
+			}
+			vm.push(v)
+			pc += 3
+		case opImportCall:
+			opts := vm.pop()
+			vm.stack[vm.sp-1] = rt.dynamicImport(code, vm.stack[vm.sp-1], opts)
+			pc++
+		case opImportMeta:
+			vm.push(rt.importMeta(code))
+			pc++
+		case opThis:
+			if f.this.kind == kindEmpty {
+				err = rt.referenceError("Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
+				goto throw
+			}
+			vm.push(f.this)
+			pc++
+		case opNewTarget:
+			vm.push(f.newTarget)
+			pc++
+		case opCallee:
+			vm.push(f.fn.Value())
+			pc++
+		case opArguments:
+			vm.push(vm.createArguments(f).Value())
+			pc++
+		case opRestArgs:
+			from := int(insns[pc+1])
+			var elems []Value
+			if f.argc > from {
+				elems = append([]Value(nil), vm.stack[f.base+from:f.base+f.argc]...)
+			}
+			vm.push(rt.newArrayFromSlice(elems).Value())
+			pc += 2
+		case opArgc:
+			vm.push(Int(f.argc))
+			pc++
+
+		case opAdd:
+			a := vm.stack[vm.sp-2]
+			b := vm.stack[vm.sp-1]
+			if a.kind == KindNumber && b.kind == KindNumber {
+				vm.stack[vm.sp-2] = Value{kind: KindNumber, num: a.num + b.num}
+			} else if a.kind == KindString && b.kind == KindString {
+				as, bs := a.ref.(*jsString), b.ref.(*jsString)
+				if as.n+bs.n > MaxStringLength {
+					err = rt.rangeError("Invalid string length")
+					goto throw
+				}
+				if bs.n > 256 || as.n > 256 {
+					if err = rt.chargeMem(bs.nb + 64); err != nil {
+						goto throw
+					}
+				}
+				vm.stack[vm.sp-2] = Value{kind: KindString, ref: concatStrings(as, bs)}
+			} else {
+				v, err = rt.addSlow(a, b)
+				if err != nil {
+					goto throw
+				}
+				vm.stack[vm.sp-2] = v
+			}
+			vm.sp--
+			vm.stack[vm.sp] = Undefined
+			pc++
+		case opSub, opMul, opDiv, opMod, opExp, opBitAnd, opBitOr, opBitXor, opShl, opSar, opShr:
+			a := vm.stack[vm.sp-2]
+			b := vm.stack[vm.sp-1]
+			if a.kind == KindNumber && b.kind == KindNumber {
+				vm.stack[vm.sp-2] = Value{kind: KindNumber, num: numBinop(op, a.num, b.num)}
+			} else {
+				v, err = rt.arith(op, a, b)
+				if err != nil {
+					goto throw
+				}
+				vm.stack[vm.sp-2] = v
+			}
+			vm.sp--
+			pc++
+		case opNeg:
+			a := vm.stack[vm.sp-1]
+			if a.kind == KindNumber {
+				vm.stack[vm.sp-1] = Value{kind: KindNumber, num: -a.num}
+			} else {
+				v, err = rt.unaryArith(op, a)
+				if err != nil {
+					goto throw
+				}
+				vm.stack[vm.sp-1] = v
+			}
+			pc++
+		case opPos:
+			a := vm.stack[vm.sp-1]
+			if a.kind != KindNumber {
+				var n float64
+				n, err = rt.ToNumber(a)
+				if err != nil {
+					goto throw
+				}
+				vm.stack[vm.sp-1] = Number(n)
+			}
+			pc++
+		case opBitNot:
+			a := vm.stack[vm.sp-1]
+			if a.kind == KindNumber {
+				vm.stack[vm.sp-1] = Value{kind: KindNumber, num: float64(^toInt32(a.num))}
+			} else {
+				v, err = rt.unaryArith(op, a)
+				if err != nil {
+					goto throw
+				}
+				vm.stack[vm.sp-1] = v
+			}
+			pc++
+		case opNot:
+			vm.stack[vm.sp-1] = Bool(!toBoolean(vm.stack[vm.sp-1]))
+			pc++
+		case opInc, opDec:
+			a := vm.stack[vm.sp-1]
+			if a.kind == KindNumber {
+				if op == opInc {
+					vm.stack[vm.sp-1] = Value{kind: KindNumber, num: a.num + 1}
+				} else {
+					vm.stack[vm.sp-1] = Value{kind: KindNumber, num: a.num - 1}
+				}
+			} else {
+				v, err = rt.unaryArith(op, a)
+				if err != nil {
+					goto throw
+				}
+				vm.stack[vm.sp-1] = v
+			}
+			pc++
+		case opToNumeric:
+			a := vm.stack[vm.sp-1]
+			if a.kind != KindNumber {
+				v, err = rt.toNumeric(a)
+				if err != nil {
+					goto throw
+				}
+				vm.stack[vm.sp-1] = v
+			}
+			pc++
+		case opSeq, opSne:
+			a := vm.stack[vm.sp-2]
+			b := vm.stack[vm.sp-1]
+			var eq bool
+			if a.kind == KindNumber && b.kind == KindNumber {
+				eq = a.num == b.num
+			} else {
+				eq = strictEquals(a, b)
+			}
+			if op == opSne {
+				eq = !eq
+			}
+			vm.sp--
+			vm.stack[vm.sp-1] = Bool(eq)
+			pc++
+		case opEq, opNe:
+			a := vm.stack[vm.sp-2]
+			b := vm.stack[vm.sp-1]
+			var eq bool
+			if a.kind == KindNumber && b.kind == KindNumber {
+				eq = a.num == b.num
+			} else {
+				eq, err = rt.looseEquals(a, b)
+				if err != nil {
+					goto throw
+				}
+			}
+			if op == opNe {
+				eq = !eq
+			}
+			vm.sp--
+			vm.stack[vm.sp-1] = Bool(eq)
+			pc++
+		case opLt, opGt, opLe, opGe:
+			a := vm.stack[vm.sp-2]
+			b := vm.stack[vm.sp-1]
+			var r bool
+			if a.kind == KindNumber && b.kind == KindNumber {
+				switch op {
+				case opLt:
+					r = a.num < b.num
+				case opGt:
+					r = a.num > b.num
+				case opLe:
+					r = a.num <= b.num
+				default:
+					r = a.num >= b.num
+				}
+			} else {
+				r, err = rt.compare(op, a, b)
+				if err != nil {
+					goto throw
+				}
+			}
+			vm.sp--
+			vm.stack[vm.sp-1] = Bool(r)
+			pc++
+		case opInstanceOf:
+			b := vm.pop()
+			a := vm.stack[vm.sp-1]
+			var r bool
+			r, err = rt.instanceOf(a, b)
+			if err != nil {
+				goto throw
+			}
+			vm.stack[vm.sp-1] = Bool(r)
+			pc++
+		case opTypeof:
+			vm.stack[vm.sp-1] = strVal(typeOf(vm.stack[vm.sp-1]))
+			pc++
+		case opToString:
+			a := vm.stack[vm.sp-1]
+			if a.kind != KindString {
+				var s *jsString
+				s, err = rt.toString(a)
+				if err != nil {
+					goto throw
+				}
+				vm.stack[vm.sp-1] = strVal(s)
+			}
+			pc++
+		case opVoid:
+			vm.stack[vm.sp-1] = Undefined
+			pc++
+
+		case opJump:
+			t := int(insns[pc+1])
+			if t <= pc && rt.interruptFlag.Load() != 0 {
+				err = rt.checkInterrupt()
+				goto throw
+			}
+			pc = t
+		case opJumpIfFalse:
+			vm.sp--
+			c := vm.stack[vm.sp]
+			var truthy bool
+			if c.kind == KindBool {
+				truthy = c.num != 0
+			} else {
+				truthy = toBoolean(c)
+			}
+			if !truthy {
+				t := int(insns[pc+1])
+				if t <= pc && rt.interruptFlag.Load() != 0 {
+					err = rt.checkInterrupt()
+					goto throw
+				}
+				pc = t
+			} else {
+				pc += 2
+			}
+		case opJumpIfTrue:
+			vm.sp--
+			c := vm.stack[vm.sp]
+			var truthy bool
+			if c.kind == KindBool {
+				truthy = c.num != 0
+			} else {
+				truthy = toBoolean(c)
+			}
+			if truthy {
+				t := int(insns[pc+1])
+				if t <= pc && rt.interruptFlag.Load() != 0 {
+					err = rt.checkInterrupt()
+					goto throw
+				}
+				pc = t
+			} else {
+				pc += 2
+			}
+		case opJumpIfFalseKeep:
+			if !toBoolean(vm.stack[vm.sp-1]) {
+				pc = int(insns[pc+1])
+			} else {
+				vm.sp--
+				pc += 2
+			}
+		case opJumpIfTrueKeep:
+			if toBoolean(vm.stack[vm.sp-1]) {
+				pc = int(insns[pc+1])
+			} else {
+				vm.sp--
+				pc += 2
+			}
+		case opJumpIfNotNullishKeep:
+			if !vm.stack[vm.sp-1].IsNullish() {
+				pc = int(insns[pc+1])
+			} else {
+				vm.sp--
+				pc += 2
+			}
+		case opJumpIfNullish:
+			if vm.stack[vm.sp-1].IsNullish() {
+				vm.stack[vm.sp-1] = Undefined
+				pc = int(insns[pc+1])
+			} else {
+				pc += 2
+			}
+		case opJumpIfNullishCall:
+			if vm.stack[vm.sp-2].IsNullish() {
+				vm.sp--
+				vm.stack[vm.sp-1] = Undefined
+				pc = int(insns[pc+1])
+			} else {
+				pc += 2
+			}
+		case opJumpIfNotUndef:
+			if vm.stack[vm.sp-1].kind != KindUndefined {
+				pc = int(insns[pc+1])
+			} else {
+				vm.sp--
+				pc += 2
+			}
+		case opJumpIfEqInt:
+			lv := vm.stack[f.lb+int(insns[pc+1])]
+			if lv.kind == KindNumber && lv.num == float64(insns[pc+2]) {
+				pc = int(insns[pc+3])
+			} else {
+				pc += 4
+			}
+
+		case opThrow:
+			v = vm.pop()
+			err = rt.makeException(v)
+			goto throw
+		case opTryEnter:
+			vm.handlers = append(vm.handlers, handler{pc: int(insns[pc+1]), sp: vm.sp, env: f.env})
+			pc += 2
+		case opTryExit:
+			vm.handlers = vm.handlers[:len(vm.handlers)-1]
+			pc++
+		case opThrowRef:
+			err = rt.referenceError("%s", code.names[insns[pc+1]].name)
+			goto throw
+		case opThrowConst:
+			err = rt.typeError("Assignment to constant variable.")
+			goto throw
+		case opThrowTypeError:
+			err = rt.typeError("%s", code.names[insns[pc+1]].name)
+			goto throw
+		case opCheckCoercible:
+			if a := vm.stack[vm.sp-1]; a.IsNullish() {
+				err = rt.typeError("Cannot destructure '%s' as it is %s.", rt.describeValue(a), rt.describeValue(a))
+				goto throw
+			}
+			pc++
+
+		case opGetIterator, opGetAsyncIterator:
+			ov := vm.pop()
+			var it, next Value
+			it, next, err = vm.getIterator(ov, op == opGetAsyncIterator)
+			if err != nil {
+				goto throw
+			}
+			vm.push(it)
+			vm.push(next)
+			pc++
+		case opIterStep:
+			r := f.lb + int(insns[pc+1])
+			var done bool
+			v, done, err = vm.iterStep(r)
+			if err != nil {
+				goto throw
+			}
+			if done {
+				pc = int(insns[pc+2])
+				if rt.interruptFlag.Load() != 0 {
+					err = rt.checkInterrupt()
+					goto throw
+				}
+			} else {
+				vm.push(v)
+				pc += 3
+			}
+		case opIterClose, opIterCloseQuiet:
+			r := f.lb + int(insns[pc+1])
+			e2 := vm.iterClose(r)
+			if e2 != nil && (op == opIterClose || !isCatchable(e2)) {
+				err = e2
+				goto throw
+			}
+			pc += 2
+		case opIterCallNext:
+			r := f.lb + int(insns[pc+1])
+			v, err = rt.callValue(vm.stack[r+1], vm.stack[r], nil)
+			if err != nil {
+				goto throw
+			}
+			vm.push(v)
+			pc += 2
+		case opIterResult:
+			res := vm.stack[vm.sp-1]
+			if res.kind != KindObject {
+				err = rt.typeError("Iterator result %s is not an object", rt.describeValue(res))
+				goto throw
+			}
+			var dv Value
+			dv, err = res.obj().getV(rt, wkey("done"))
+			if err != nil {
+				goto throw
+			}
+			if toBoolean(dv) {
+				vm.sp--
+				pc = int(insns[pc+1])
+			} else {
+				v, err = res.obj().getV(rt, wkey("value"))
+				if err != nil {
+					goto throw
+				}
+				vm.stack[vm.sp-1] = v
+				pc += 2
+			}
+		case opDestructStep:
+			r := f.lb + int(insns[pc+1])
+			v, err = vm.destructStep(r)
+			if err != nil {
+				goto throw
+			}
+			vm.push(v)
+			pc += 2
+		case opDestructRest:
+			r := f.lb + int(insns[pc+1])
+			v, err = vm.destructRest(r)
+			if err != nil {
+				goto throw
+			}
+			vm.push(v)
+			pc += 2
+		case opDestructClose:
+			r := f.lb + int(insns[pc+1])
+			if !toBoolean(vm.stack[r+2]) {
+				if err = vm.iterClose(r); err != nil {
+					goto throw
+				}
+			}
+			pc += 2
+		case opForInStart:
+			ov := vm.pop()
+			v, err = vm.forInStart(ov)
+			if err != nil {
+				goto throw
+			}
+			vm.push(v)
+			pc++
+		case opForInNext:
+			r := f.lb + int(insns[pc+1])
+			var done bool
+			v, done, err = vm.forInNext(vm.stack[r])
+			if err != nil {
+				goto throw
+			}
+			if done {
+				pc = int(insns[pc+2])
+			} else {
+				vm.push(v)
+				pc += 3
+				if rt.interruptFlag.Load() != 0 {
+					err = rt.checkInterrupt()
+					goto throw
+				}
+			}
+
+		case opInitialYield, opYield, opYieldRaw, opAwait:
+			if op == opInitialYield {
+				v = Undefined
+			} else {
+				v = vm.pop()
+			}
+			f.pc = pc + 1
+			vm.suspend(f, op)
+			return v, nil
+		case opResumeGen:
+			mode := vm.pop()
+			switch int(mode.num) {
+			case resumeNext:
+				pc = int(insns[pc+1])
+			case resumeThrow:
+				err = rt.makeException(vm.pop())
+				goto throw
+			default:
+				pc += 2
+			}
+		case opResumeAwait:
+			mode := vm.pop()
+			if int(mode.num) == resumeThrow {
+				err = rt.makeException(vm.pop())
+				goto throw
+			}
+			pc++
+		case opDelegateCall:
+			r := f.lb + int(insns[pc+1])
+			recv := vm.stack[vm.sp-1]
+			v, err = vm.delegateCall(r, recv, f)
+			if err != nil {
+				goto throw
+			}
+			vm.stack[vm.sp-1] = v
+			pc += 3
+		case opDelegateCheck:
+			res := vm.stack[vm.sp-1]
+			if res.kind != KindObject {
+				err = rt.typeError("Iterator result %s is not an object", rt.describeValue(res))
+				goto throw
+			}
+			var dv Value
+			dv, err = res.obj().getV(rt, wkey("done"))
+			if err != nil {
+				goto throw
+			}
+			if toBoolean(dv) {
+				v, err = res.obj().getV(rt, wkey("value"))
+				if err != nil {
+					goto throw
+				}
+				vm.stack[vm.sp-1] = v
+				pc = int(insns[pc+2])
+			} else {
+				pc += 3
+			}
+		case opCheckThisInit:
+			if vm.stack[vm.sp-1].kind == kindEmpty {
+				err = rt.referenceError("Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
+				goto throw
+			}
+			pc++
+		default:
+			err = rt.NewError(GenericError, "internal error: bad opcode %d", op)
+			goto throw
+		}
+		continue
+
+	throw:
+		// unwind to the nearest handler within this run invocation
+		f.pc = pc
+		if isCatchable(err) {
+			for {
+				if len(vm.handlers) > f.hbase {
+					h := vm.handlers[len(vm.handlers)-1]
+					vm.handlers = vm.handlers[:len(vm.handlers)-1]
+					for i := h.sp; i < vm.sp; i++ {
+						vm.stack[i] = Undefined
+					}
+					vm.sp = h.sp
+					f.env = h.env
+					vm.push(err.(*Exception).Value)
+					pc = h.pc
+					err = nil
+					break
+				}
+				rt.callDepth--
+				vm.frames = vm.frames[:len(vm.frames)-1]
+				if f.entry {
+					for i := f.base; i < vm.sp; i++ {
+						vm.stack[i] = Undefined
+					}
+					vm.sp = f.base
+					if f.gen != nil {
+						f.gen.state = genCompleted
+					}
+					vm.freeFrame(f)
+					return Undefined, err
+				}
+				vm.freeFrame(f)
+				f = vm.frames[len(vm.frames)-1]
+				code = f.code
+				insns = code.code
+				pc = f.pc
+			}
+			if err == nil {
+				continue
+			}
+		}
+		// uncatchable: unwind everything up to and including the entry frame
+		for {
+			vm.handlers = vm.handlers[:f.hbase]
+			rt.callDepth--
+			vm.frames = vm.frames[:len(vm.frames)-1]
+			entry := f.entry
+			if entry {
+				vm.sp = f.base
+				if f.gen != nil {
+					f.gen.state = genCompleted
+				}
+			}
+			vm.freeFrame(f)
+			if entry {
+				return Undefined, err
+			}
+			f = vm.frames[len(vm.frames)-1]
+		}
+	}
+}
+
+func numBinop(op int32, a, b float64) float64 {
+	switch op {
+	case opSub:
+		return a - b
+	case opMul:
+		return a * b
+	case opDiv:
+		return a / b
+	case opMod:
+		return jsMod(a, b)
+	case opExp:
+		return jsPow(a, b)
+	case opBitAnd:
+		return float64(toInt32(a) & toInt32(b))
+	case opBitOr:
+		return float64(toInt32(a) | toInt32(b))
+	case opBitXor:
+		return float64(toInt32(a) ^ toInt32(b))
+	case opShl:
+		return float64(toInt32(a) << (toUint32(b) & 31))
+	case opSar:
+		return float64(toInt32(a) >> (toUint32(b) & 31))
+	case opShr:
+		return float64(toUint32(a) >> (toUint32(b) & 31))
+	}
+	return math.NaN()
+}
+
+func jsMod(a, b float64) float64 {
+	if b == 0 || math.IsInf(a, 0) || a != a || b != b {
+		return math.NaN()
+	}
+	if math.IsInf(b, 0) {
+		return a
+	}
+	if a == 0 {
+		return a
+	}
+	if a >= 0 && b > 0 && a < 1<<53 && b < 1<<53 && a == math.Trunc(a) && b == math.Trunc(b) {
+		return float64(int64(a) % int64(b))
+	}
+	r := math.Mod(a, b)
+	if r == 0 && math.Signbit(a) {
+		return math.Copysign(0, -1)
+	}
+	return r
+}
+
+func jsPow(a, b float64) float64 {
+	if b != b {
+		return math.NaN()
+	}
+	if b == 0 {
+		return 1
+	}
+	if (a == 1 || a == -1) && math.IsInf(b, 0) {
+		return math.NaN()
+	}
+	switch b {
+	case 1:
+		return a
+	case 2:
+		return a * a
+	case -1:
+		return 1 / a
+	}
+	if b == math.Trunc(b) && math.Abs(b) <= 1100 && a != 0 && !math.IsInf(a, 0) && !math.IsNaN(a) {
+		return intPow(a, int(b))
+	}
+	return math.Pow(a, b)
+}
+
+// intPow computes a**n correctly rounded (math.Pow's repeated squaring
+// accumulates error for integer exponents).
+func intPow(a float64, n int) float64 {
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	const prec = 256
+	base := new(big.Float).SetPrec(prec).SetFloat64(a)
+	r := new(big.Float).SetPrec(prec).SetInt64(1)
+	for n > 0 {
+		if n&1 != 0 {
+			r.Mul(r, base)
+		}
+		n >>= 1
+		if n > 0 {
+			base.Mul(base, base)
+		}
+	}
+	if neg {
+		r.Quo(new(big.Float).SetPrec(prec).SetInt64(1), r)
+	}
+	f, _ := r.Float64()
+	return f
+}
