@@ -1,7 +1,7 @@
 /browser
 *.out.png
 /out/
-*.test
+/*.test
 /svgrender
 /render
 /canvasdemo
