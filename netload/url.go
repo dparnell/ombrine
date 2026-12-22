@@ -154,6 +154,9 @@ func Resolve(base *url.URL, ref string) (*url.URL, error) {
 			ref = scheme + "://" + strings.TrimLeft(rest, "/")
 		}
 	}
+	if scheme == "file" {
+		ref = fileDriveURL(ref)
+	}
 	if base == nil && scheme == "" {
 		return nil, ErrInvalidURL
 	}

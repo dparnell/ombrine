@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io/fs"
+	"io"
 	"os"
-	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -39,8 +39,10 @@ type faceEntry struct {
 	smax     int
 	path     string
 	index    int
-	data     []byte // in-memory font (embedded/web)
-	size     int64
+	data     []byte     // in-memory font (embedded/web)
+	size     int64      // file size, or the sfnt length at off
+	off      int64      // start of the sfnt within the file (.dfont resources)
+	extract  bool       // collection member: loaded as a standalone sfnt
 	cover    runeRanges // nil = not loaded yet
 	coverOK  bool
 	unicode  runeRanges // CSS unicode-range restriction (web fonts)
@@ -63,6 +65,7 @@ type FontDB struct {
 	system   bool
 	coverIdx bool // coverage of all system fonts loaded
 	fallback map[fallbackKey]*faceEntry
+	plat     *platformFonts // generic/alias/fallback family tables of the OS
 	seq      int
 	gen      uint64 // bumped whenever faces are added (see Generation)
 	// DefaultFamily is used when no family in a list matches (CSS UA default).
@@ -76,7 +79,8 @@ type fallbackKey struct {
 }
 
 // Generic family preferences (first available wins; Go fonts are the
-// guaranteed last resort).
+// guaranteed last resort). These are the Linux tables; platformFontsFor
+// (fontdisco.go) puts the native fonts of Windows and macOS in front.
 var genericFamilies = map[string][]string{
 	"serif":      {"DejaVu Serif", "Liberation Serif", "Noto Serif", "FreeSerif", "Times New Roman", "Tinos", "Nimbus Roman", "Go"},
 	"sans-serif": {"DejaVu Sans", "Liberation Sans", "Noto Sans", "FreeSans", "Arial", "Arimo", "Nimbus Sans", "Lato", "Go"},
@@ -126,21 +130,31 @@ var fallbackFamilies = []string{
 	"Noto Color Emoji",
 }
 
-// DefaultFontDirs are scanned for system fonts.
+// DefaultFontDirs are scanned for system fonts: /usr/share/fonts and
+// friends on Linux/BSD; %WINDIR%\Fonts and the per-user
+// %LOCALAPPDATA%\Microsoft\Windows\Fonts on Windows; /System/Library/Fonts
+// (+Supplemental), /Library/Fonts, ~/Library/Fonts and the OS font assets
+// on macOS. A '*' in the last element is a glob expanded at scan time.
 func DefaultFontDirs() []string {
-	dirs := []string{"/usr/share/fonts", "/usr/local/share/fonts"}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		dirs = append(dirs, filepath.Join(home, ".fonts"), filepath.Join(home, ".local", "share", "fonts"))
+	home, err := os.UserHomeDir()
+	if err != nil {
+		home = ""
 	}
-	return dirs
+	return fontDirsFor(runtime.GOOS, os.Getenv, home)
 }
 
 // NewFontDB returns a database containing the embedded Go fonts. System
 // fonts from DefaultFontDirs are indexed lazily on the first lookup that
 // needs them.
 func NewFontDB() *FontDB {
-	db := &FontDB{byKey: map[string][]*faceEntry{}, dirs: DefaultFontDirs(), system: true,
-		fallback: map[fallbackKey]*faceEntry{}, DefaultFamily: "serif"}
+	return newFontDB(runtime.GOOS, DefaultFontDirs())
+}
+
+// newFontDB builds a database that uses the family tables of goos and
+// scans dirs for system fonts.
+func newFontDB(goos string, dirs []string) *FontDB {
+	db := &FontDB{byKey: map[string][]*faceEntry{}, dirs: dirs, system: len(dirs) > 0,
+		fallback: map[fallbackKey]*faceEntry{}, plat: platformFontsFor(goos), DefaultFamily: "serif"}
 	for _, ef := range []struct {
 		data   []byte
 		family string
@@ -207,40 +221,7 @@ func (db *FontDB) ensureScanned() {
 	if !db.system {
 		return
 	}
-	const maxFiles = 20000
-	n := 0
-	seen := map[string]bool{}
-	for _, dir := range db.dirs {
-		filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				if d != nil && d.IsDir() {
-					return fs.SkipDir
-				}
-				return nil
-			}
-			if d.IsDir() {
-				if strings.Count(path, string(os.PathSeparator))-strings.Count(dir, string(os.PathSeparator)) > 8 {
-					return fs.SkipDir
-				}
-				return nil
-			}
-			if n >= maxFiles {
-				return fs.SkipAll
-			}
-			ext := strings.ToLower(filepath.Ext(path))
-			if ext != ".ttf" && ext != ".otf" && ext != ".ttc" && ext != ".otc" {
-				return nil
-			}
-			real, err := filepath.EvalSymlinks(path)
-			if err != nil || seen[real] {
-				return nil
-			}
-			seen[real] = true
-			n++
-			db.indexFile(real)
-			return nil
-		})
-	}
+	scanFontDirs(db.dirs, db.indexFile)
 }
 
 func (db *FontDB) indexFile(path string) {
@@ -250,18 +231,25 @@ func (db *FontDB) indexFile(path string) {
 	}
 	defer f.Close()
 	st, err := f.Stat()
-	if err != nil || st.Size() > maxFontBytes || st.Size() < 12 {
+	if err != nil || st.Size() > maxContainerBytes || st.Size() < 12 || !st.Mode().IsRegular() {
 		return
 	}
 	defer func() { recover() }()
-	cnt, err := numFontsInFile(f, st.Size())
+	locs, err := fontLocations(f, st.Size())
 	if err != nil {
 		return
 	}
-	for i := 0; i < cnt; i++ {
-		d, err := openDir(f, st.Size(), i)
+	for _, loc := range locs {
+		var r io.ReaderAt = f
+		if loc.off > 0 {
+			r = io.NewSectionReader(f, loc.off, loc.size)
+		}
+		d, err := openDir(r, loc.size, loc.index)
 		if err != nil {
 			continue
+		}
+		if loc.extract && extractedSize(d) > maxFontBytes {
+			continue // e.g. a huge shared sbix table: can't be loaded
 		}
 		// only outline fonts sfnt can render, or color fonts (bitmap-only
 		// emoji fonts such as Noto Color Emoji have CBDT but no outlines)
@@ -272,8 +260,8 @@ func (db *FontDB) indexFile(path string) {
 		if err != nil || m.Family == "" {
 			continue
 		}
-		e := &faceEntry{family: m.Family, weight: m.Weight, stretch: widthClassToPercent(m.Width), path: path, index: i,
-			size: st.Size(), origin: 1, metaInfo: m}
+		e := &faceEntry{family: m.Family, weight: m.Weight, stretch: widthClassToPercent(m.Width), path: path,
+			index: loc.index, size: loc.size, off: loc.off, extract: loc.extract, origin: 1, metaInfo: m}
 		if m.Italic {
 			e.style = StyleItalic
 		} else if m.Oblique {
@@ -291,20 +279,20 @@ func (db *FontDB) load(e *faceEntry) *sfntFace {
 	if e.face != nil || e.loadErr != nil {
 		return e.face
 	}
-	data := e.data
+	data, idx := e.data, e.index
 	if data == nil {
-		b, err := os.ReadFile(e.path)
+		b, i, err := readFaceData(e)
 		if err != nil {
 			e.loadErr = err
 			return nil
 		}
-		data = b
+		data, idx = b, i
 	}
 	var meta *fontMeta
 	if e.origin == 1 {
 		meta = &e.metaInfo
 	}
-	f, err := newSFNTFace(data, e.index, meta)
+	f, err := newSFNTFace(data, idx, meta)
 	if err != nil {
 		e.loadErr = err
 		return nil
@@ -334,12 +322,12 @@ func (db *FontDB) coverage(e *faceEntry) runeRanges {
 		if e.data != nil {
 			d, err = openDir(bytes.NewReader(e.data), int64(len(e.data)), e.index)
 		} else {
-			f, ferr := os.Open(e.path)
+			r, size, c, ferr := entryReader(e)
 			if ferr != nil {
 				return
 			}
-			defer f.Close()
-			d, err = openDir(f, e.size, e.index)
+			defer c.Close()
+			d, err = openDir(r, size, e.index)
 			if err == nil {
 				e.cover, _ = readCoverage(d)
 			}
@@ -465,7 +453,7 @@ func (db *FontDB) lookupFamily(name string) []*faceEntry {
 	if g, ok := genericAliases[key]; ok {
 		key = g
 	}
-	if prefs, ok := genericFamilies[key]; ok {
+	if prefs, ok := db.plat.generic[key]; ok {
 		for _, p := range prefs {
 			if fs := db.familyFaces(normKey(p)); len(fs) > 0 {
 				return fs
@@ -476,7 +464,7 @@ func (db *FontDB) lookupFamily(name string) []*faceEntry {
 	if fs := db.familyFaces(key); len(fs) > 0 {
 		return fs
 	}
-	for _, a := range familyAliases[key] {
+	for _, a := range db.plat.aliases[key] {
 		if fs := db.familyFaces(normKey(a)); len(fs) > 0 {
 			return fs
 		}
@@ -595,7 +583,7 @@ func (db *FontDB) fallbackFor(r rune, weight int, style Style, stretch int) Face
 		return matchInFamily(cov, weight, style, stretch)
 	}
 	var found *faceEntry
-	for _, fam := range fallbackFamilies {
+	for _, fam := range db.plat.fallback {
 		if found = try(db.byKey[normKey(fam)]); found != nil {
 			break
 		}

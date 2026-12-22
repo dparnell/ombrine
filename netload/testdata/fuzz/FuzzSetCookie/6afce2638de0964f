@@ -1,0 +1,4 @@
+go test fuzz v1
+string("1781008702=0; SeCure\n8=\"07z112\"")
+string("https:.0")
+byte('\x01')

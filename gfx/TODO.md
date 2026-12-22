@@ -85,6 +85,43 @@
   ligatures) takes about 3.2 ms CPU, single-threaded
   (BenchmarkShapeLatin10k).
 
+## gfx/text system font discovery (fontdisco.go)
+- Directories: Linux/BSD /usr/share/fonts, /usr/local/share/fonts, ~/.fonts,
+  ~/.local/share/fonts; Windows %WINDIR%\Fonts plus
+  %LOCALAPPDATA%\Microsoft\Windows\Fonts (no registry); macOS
+  /System/Library/Fonts(+/Supplemental), /Library/Fonts, ~/Library/Fonts and
+  /System/Library/AssetsV2/com_apple_MobileAsset_Font* (glob, 16 dirs max).
+  The OS is chosen by runtime.GOOS and there are no build tags.
+  `newFontDB(goos, dirs)` and `fontDirsFor(goos, getenv, home)` let the
+  tests run the Windows and macOS behaviour on Linux with a fake tree.
+- Generic families, aliases and fallback lists are per OS
+  (`platformFontsFor`): native fonts come first, followed by the Linux
+  lists. On Windows sans-serif is Arial then Segoe UI (Chrome/Edge/Firefox
+  default to Arial; system-ui is Segoe UI), serif is Times New Roman,
+  monospace is Consolas, and emoji is Segoe UI Emoji. On macOS they are
+  Helvetica/Arial, Times, Menlo and Apple Color Emoji. CJK fallback order is
+  YaHei > Yu Gothic > Malgun Gothic on Windows and PingFang SC > Hiragino >
+  Apple SD Gothic Neo on macOS.
+- Containers: TTC/OTC members are indexed from headers and loaded as a
+  standalone sfnt holding only their own tables (`extractSFNT`), so a
+  collection larger than 64 MiB still works when one member fits.
+  .dfont (Mac resource fork) 'sfnt' resources are supported.
+- Bounds: 20000 font files, 200000 directory entries, depth 8, containers
+  ≤ 1 GiB (only headers are read at scan time), faces ≤ 64 MiB. Roots are
+  symlink-resolved and deduplicated. WalkDir does not follow directory
+  symlinks, so loops are impossible. Symlinked files are indexed once.
+- Gap: Apple Color Emoji.ttc (~180 MB, sbix shared by its members) does not
+  fit the 64 MiB per-face cap, so it is skipped and macOS emoji fall back to
+  Apple Symbols or tofu. Fixing this needs sbix strikes read lazily from the
+  file instead of `rawTable("sbix")` on in-memory font data (colorglyph.go).
+- Gap: only the English (or first) name-table family is indexed, so
+  localized family names in CSS ("微软雅黑", "ＭＳ ゴシック", "ヒラギノ角ゴ
+  ProN") do not match. Fallback still finds the font by coverage.
+- Gap: CJK fallback does not depend on `lang`; Han characters always use the
+  Simplified Chinese font first.
+- Gap: on Linux, fontconfig configuration (fonts.conf aliases, extra
+  directories) is ignored.
+
 ## gfx/text/segment (from its author)
 - Bidi L1 trailing-whitespace reset is applied per paragraph, not per laid-out line; layout
   should re-run `BidiLevels` per line or reset trailing whitespace itself.

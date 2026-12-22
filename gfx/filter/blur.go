@@ -225,12 +225,18 @@ func GaussianBlur(src *image.RGBA, r image.Rectangle, stdDevX, stdDevY float64, 
 	ltmp := make([]uint16, pw*4)
 	for yy := 0; yy < ph; yy++ {
 		y := r.Min.Y - my + yy
+		sy, ok := mapCoord(y, src.Rect.Min.Y, src.Rect.Max.Y, edge)
+		if !ok {
+			// Row outside the source (edgeMode none): it blurs to zero and
+			// bufA is already zeroed. Skipping these keeps huge deviations on
+			// small inputs cheap (the padding is ~3*sigma rows each side).
+			continue
+		}
 		// build padded row
 		for i := range line {
 			line[i] = 0
 		}
-		sy, ok := mapCoord(y, src.Rect.Min.Y, src.Rect.Max.Y, edge)
-		if ok {
+		{
 			for xx := 0; xx < pw; xx++ {
 				x := r.Min.X - mx + xx
 				sx, ok := mapCoord(x, src.Rect.Min.X, src.Rect.Max.X, edge)

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"browser/internal/fuzzcheck"
 	"browser/internal/zstd"
 )
 
@@ -148,10 +149,20 @@ func FuzzDecodeContent(f *testing.F) {
 	f.Add(readTestdata(f, "html.zst"), "zstd")
 	f.Add(readTestdata(f, "html.br.zst"), "br, zstd")
 	f.Add(gz([]byte("hello")), "gzip")
+	f.Add([]byte("x"), "deflate, identity, gzip")
+	f.Add(readTestdata(f, "html.br"), "br, br")
 	f.Fuzz(func(t *testing.T, data []byte, enc string) {
-		out, err := decodeContent(data, parseContentEncoding([]string{enc}), 1<<20)
-		if err == nil && len(out) > 1<<20 {
-			t.Fatalf("cap exceeded: %d", len(out))
-		}
+		fuzzcheck.Run(t, func() {
+			codings := parseContentEncoding([]string{enc})
+			if len(codings) > 17 {
+				t.Fatalf("too many codings: %d", len(codings))
+			}
+			for _, limit := range []int64{1 << 20, 100} {
+				out, err := decodeContent(data, codings, limit)
+				if err == nil && len(codings) > 0 && int64(len(out)) > limit {
+					t.Fatalf("cap %d exceeded: %d", limit, len(out))
+				}
+			}
+		}, data, enc)
 	})
 }

@@ -63,6 +63,24 @@
   without Set-Cookie, never for responses varying on Cookie/Authorization;
   Invalidate/Clear propagate; partition keys kept in `CachedResponse`).
 
+- file: URLs (fileurl.go): the path rules are chosen by GOOS through pure
+  functions (`filePathFor`, `filePathToURLFor`), and both rule sets are
+  tested on every OS. Windows: `file:///C:/x` maps to `C:\x` (also `C|`,
+  `file://C:/x` and `file:C:/x`, which `Resolve` normalizes as WHATWG
+  does), and `file://srv/share/x` or `file:////srv/share/x` maps to
+  `\\srv\share\x`. Paths are percent-decoded, and a decoded `%5C` counts
+  as a separator. These are rejected (`ErrDevicePath`): the `\\.\`,
+  `\\?\` and `\??\` namespaces, reserved DOS names (CON, PRN, AUX, NUL,
+  COM0-9, LPT0-9, superscript digits, CONIN$, CONOUT$, CLOCK$) in any
+  component or with any extension, `:` streams, `*?"<>|`, control
+  characters and ports. A UNC path is opened only when there is no
+  initiator or the initiating file: document is on the same server: SMB
+  would offer the user's NTLM credentials to any server a local page
+  names. Elsewhere a remote file host is still an error.
+  `FilePathToURL(path)` is the inverse for the ui (relative paths are made
+  absolute; `\\?\C:\` and `\\?\UNC\` are unwrapped; returns "" when the
+  path cannot be represented).
+
 ## Known gaps
 - `internal/brotli` duplicates `gfx/text/internal/brotli` (see its
   README.md) until gfx/text switches its import.

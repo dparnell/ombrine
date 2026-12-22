@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -42,19 +43,10 @@ func typeByExtension(name string) string {
 	return ""
 }
 
-// filePath converts a file: URL to a local path.
+// filePath converts a file: URL to a local path of the running OS
+// (Windows drive letters, UNC shares and device-name checks: fileurl.go).
 func filePath(u *url.URL) (string, error) {
-	if h := strings.ToLower(u.Host); h != "" && h != "localhost" {
-		return "", fmt.Errorf("netload: file: URL with remote host %q", u.Host)
-	}
-	p := u.Path
-	if p == "" {
-		p = "/"
-	}
-	if strings.ContainsRune(p, 0) {
-		return "", ErrInvalidURL
-	}
-	return filepath.FromSlash(p), nil
+	return filePathFor(u, runtime.GOOS)
 }
 
 const maxDirEntries = 10000
@@ -63,6 +55,9 @@ func (l *Loader) fetchFile(req *Request, limit int64) (*Response, error) {
 	p, err := filePath(req.URL)
 	if err != nil {
 		return nil, err
+	}
+	if !uncAllowed(p, req.Initiator, runtime.GOOS) {
+		return nil, ErrFileNotAllowed
 	}
 	// O_NONBLOCK: opening a FIFO without a writer (or some devices) would
 	// otherwise block forever; non-regular files are rejected below.
