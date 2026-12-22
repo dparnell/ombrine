@@ -4,25 +4,20 @@ package webapi
 // CanvasImageSource resolution and origin tainting, structured cloning.
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"image"
 	"image/draw"
-	_ "image/gif" // decoders for createImageBitmap(blob)
-	_ "image/jpeg"
-	_ "image/png"
 	"math"
 	"strings"
 
-	_ "golang.org/x/image/bmp"
 	xdraw "golang.org/x/image/draw"
-	_ "golang.org/x/image/webp"
 
 	"browser/canvas"
 	"browser/dom"
+	"browser/imagecodec"
+	"browser/internal/origin"
 	"browser/js"
-	"browser/netload"
 )
 
 // imageDataHost is the host of an ImageData. The JS Uint8ClampedArray is
@@ -419,24 +414,41 @@ func makeBitmap(src image.Image, rect *[4]int, o bitmapOpts) (*image.RGBA, error
 	return crop, nil
 }
 
-// decodeImageBytes decodes PNG, JPEG, GIF, WebP or BMP data with size
-// limits checked before the pixels are allocated.
+// Decode limits for createImageBitmap(blob): the same limits the engine
+// applies to web content <img> (engine/images.go: maxImagePixels,
+// maxImageDim, 64 MiB input, first frame only), further capped by the
+// canvas pixel limit.
+const (
+	blobImageMaxPixels = 24_000_000
+	blobImageMaxDim    = 32768
+	blobImageMaxInput  = 64 << 20
+)
+
+// decodeImageBytes decodes image data (PNG/APNG, JPEG, GIF, WebP, BMP,
+// ICO) with the project's own hardened decoders (imagecodec), whose
+// limits reject oversized images from their headers before any pixel
+// buffer is allocated.
 func decodeImageBytes(data []byte) (img image.Image, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			img, err = nil, errors.New("decoder panic")
 		}
 	}()
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	maxPix := int64(blobImageMaxPixels)
+	if int64(canvas.MaxPixels) < maxPix {
+		maxPix = int64(canvas.MaxPixels)
+	}
+	img, _, err = imagecodec.DecodeBytes(data, imagecodec.Options{Limits: imagecodec.Limits{
+		MaxPixels: maxPix, MaxWidth: blobImageMaxDim, MaxHeight: blobImageMaxDim, MaxInputBytes: blobImageMaxInput,
+		MaxFrames: 1, MaxTotalFramePixels: maxPix,
+	}})
 	if err != nil {
 		return nil, err
 	}
-	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxBitmapSide || cfg.Height > maxBitmapSide ||
-		int64(cfg.Width)*int64(cfg.Height) > canvas.MaxPixels {
+	if b := img.Bounds(); b.Dx() <= 0 || b.Dy() <= 0 || b.Dx() > maxBitmapSide || b.Dy() > maxBitmapSide {
 		return nil, errors.New("image too large")
 	}
-	img, _, err = image.Decode(bytes.NewReader(data))
-	return img, err
+	return img, nil
 }
 
 func (w *Window) createImageBitmap(c *Call) js.Value {
@@ -514,6 +526,8 @@ func (w *Window) createImageBitmap(c *Call) js.Value {
 						reject(w.ErrorValue(err))
 						return
 					}
+					// Blob data is already readable by script: a bitmap
+					// decoded from a Blob is origin-clean by provenance
 					resolve(w.newImageBitmap(bmp, true))
 				})
 			}()
@@ -595,23 +609,29 @@ func (w *Window) surfaceImage(c *Call, s *surface) imgSrc {
 	return imgSrc{img: image.NewRGBA(image.Rect(0, 0, s.width, s.height)), clean: true}
 }
 
-// imageClean reports whether an image element's data is CORS-same-origin
-// with the document (drawing it does not taint a canvas). A crossorigin
-// attribute counts as a successful CORS request; data: URLs are
-// same-origin.
+// imageClean reports whether an image element's current image data is
+// CORS-same-origin with the document (drawing it does not taint a
+// canvas). The decision comes from the provenance the host recorded when
+// it fetched the bytes (final URL after redirects, the CORS mode requested
+// at load start and whether the CORS check passed); it never trusts the
+// element's current attributes: adding crossorigin to an image that was
+// loaded without CORS does not make it clean (that change starts a new
+// load instead). Hosts without provenance tracking only get clean images
+// for data: URLs and same-origin src URLs without crossorigin tricks.
 func (w *Window) imageClean(n *dom.Node) bool {
-	if n.HasAttribute("crossorigin") {
-		return true
+	if ip, ok := w.host.(ImageProvenancer); ok {
+		if clean, known := ip.ImageOriginClean(n); known {
+			return clean
+		}
+		// unknown to the host: it returns no image data for n either;
+		// fall back to the URL check below (which never trusts
+		// crossorigin)
 	}
 	var src string
 	if n.IsHTMLElement("img") {
 		src, _ = n.GetAttribute("src")
-		if strings.TrimSpace(src) == "" {
-			if ss, ok := n.GetAttribute("srcset"); ok {
-				if f := strings.Fields(strings.SplitN(ss, ",", 2)[0]); len(f) > 0 {
-					src = f[0]
-				}
-			}
+		if strings.TrimSpace(src) == "" || n.HasAttribute("srcset") {
+			return false
 		}
 	} else {
 		var ok bool
@@ -630,6 +650,5 @@ func (w *Window) imageClean(n *dom.Node) bool {
 	if strings.EqualFold(u.Scheme, "data") {
 		return true
 	}
-	o := netload.Origin(u)
-	return o != "null" && o == w.origin()
+	return origin.SameOriginURL(w.effOrigin(), u)
 }

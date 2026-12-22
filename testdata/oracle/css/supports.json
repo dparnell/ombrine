@@ -1,0 +1,13 @@
+{
+  "title": "@supports",
+  "probes": [
+    {
+      "css": "#a",
+      "prop": "color"
+    },
+    {
+      "css": "#a",
+      "prop": "background-color"
+    }
+  ]
+}

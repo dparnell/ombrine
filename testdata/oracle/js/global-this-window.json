@@ -1,0 +1,8 @@
+{
+  "title": "global object aliases",
+  "probes": [
+    {
+      "js": "[typeof globalThis,globalThis===window,window===self,window.window===window,typeof document.defaultView,'onload' in window,Object.prototype.toString.call(window)]"
+    }
+  ]
+}

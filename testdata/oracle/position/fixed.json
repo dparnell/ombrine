@@ -1,0 +1,11 @@
+{
+  "title": "fixed boxes use the viewport, a transformed ancestor captures them",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    }
+  ]
+}

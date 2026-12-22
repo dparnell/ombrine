@@ -1,0 +1,13 @@
+{
+  "title": "media queries at 800px, light scheme",
+  "probes": [
+    {
+      "css": "#a",
+      "prop": "color"
+    },
+    {
+      "css": "#a",
+      "prop": "background-color"
+    }
+  ]
+}

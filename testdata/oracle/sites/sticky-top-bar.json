@@ -1,0 +1,15 @@
+{
+  "title": "sticky top bar",
+  "source": "top-site pattern reduction (news site header pattern), rewritten as original markup",
+  "probes": [
+    {
+      "layout": "#bar"
+    },
+    {
+      "hit": [
+        10,
+        20
+      ]
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "title": "font-size keywords; line-height:1 makes the height equal the font size",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#c"
+    },
+    {
+      "layout": "#d"
+    },
+    {
+      "css": "#a",
+      "prop": "font-size"
+    },
+    {
+      "css": "#c",
+      "prop": "font-size"
+    },
+    {
+      "css": "#d",
+      "prop": "font-size"
+    }
+  ]
+}

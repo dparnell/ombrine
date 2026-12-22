@@ -77,7 +77,7 @@ func (p *Page) wantsFrame() bool {
 	if p.cur == nil {
 		return false
 	}
-	if p.dirty {
+	if p.dirty || p.scrolled {
 		return true
 	}
 	for _, ds := range p.allDocs() {
@@ -170,7 +170,18 @@ func (p *Page) renderStep() {
 			animOnly = false
 		}
 	}
-	animRect, _, _ := ds.takeAnimDirty()
+	// content: something other than the top-level viewport scroll offset
+	// changed since the last frame (tile cache invalidation)
+	content := p.dirty
+	for _, d := range docs {
+		if d.doc.Version != d.frameVer || d.resGen != d.frameRes {
+			content = true
+		}
+		if d != ds && (d.animPending || d.animFull || d.in.caretVisible() && d.in.blinkPhase() != d.in.paintedPhase) {
+			content = true
+		}
+	}
+	animRect, animFull, _ := ds.takeAnimDirty()
 	for _, d := range docs {
 		if d != ds {
 			d.takeAnimDirty()
@@ -178,20 +189,32 @@ func (p *Page) renderStep() {
 		d.frameVer, d.frameRes = d.doc.Version, d.resGen
 		d.in.paintedPhase = d.in.blinkPhase()
 	}
-	p.dirty = false
+	p.dirty, p.scrolled = false, false
 	if p.cfg.OnFrame == nil || tree == nil {
 		return
 	}
+	if p.paintTiled(ds, tree, content, animRect, animFull) {
+		p.deliver()
+		return
+	}
+	p.tiles.stats.direct++
 	if animOnly && p.frame != nil && p.frame.Rect.Dx() == p.devW && p.frame.Rect.Dy() == p.devH {
-		if dirty, ok := p.paintRegion(ds, tree, animRect); ok {
-			p.frames++
-			p.cfg.OnFrame(p.frame, dirty)
+		if _, ok := p.paintRegion(ds, tree, animRect); ok {
+			p.deliver()
 		}
 		return
 	}
-	img := p.paintFrame(ds, tree)
+	p.paintFrame(ds, tree)
+	p.deliver()
+}
+
+// deliver hands p.frame to OnFrame with the region that changed since the
+// last delivered frame (nothing when no pixel changed).
+func (p *Page) deliver() {
 	p.frames++
-	p.cfg.OnFrame(img, img.Bounds())
+	if dirty := p.frameDiff(); !dirty.Empty() {
+		p.cfg.OnFrame(p.frame, dirty)
+	}
 }
 
 // paintFrame paints the viewport into the page's frame buffer.
@@ -254,7 +277,9 @@ func (ds *docState) paintInto(img *image.RGBA, tree *layout.Tree, sx, sy float64
 		tree.Selection = nil
 	}
 	c.Save()
-	tree.Paint(c, geom.RectXYWH(sx, sy, vw, vh))
+	// grown vertically like the tile cache's bands so that both cull the
+	// same items (pixel-identical results)
+	tree.Paint(c, geom.RectXYWH(sx, sy-layout.BandMargin, vw, vh+2*layout.BandMargin))
 	c.Restore()
 	ds.paintFrames(c)
 	if !overlays {

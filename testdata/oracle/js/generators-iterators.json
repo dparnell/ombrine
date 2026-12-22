@@ -1,0 +1,8 @@
+{
+  "title": "generators and iteration protocols",
+  "probes": [
+    {
+      "js": "(function(){function* g(){var x=yield 1;yield x*2;return 'r'}var it=g();var r=[it.next().value,it.next(5).value,it.next()];var o={*[Symbol.iterator](){yield* [1,2];yield 3}};return [r,Array.from(o),[...'ab'],Object.fromEntries(new Map([['k',1]]))];})()"
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "title": "inset stretches an absolute box",
+  "probes": [
+    {
+      "layout": "#a"
+    }
+  ]
+}

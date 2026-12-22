@@ -1,0 +1,8 @@
+{
+  "title": "document.write during parsing inserts at the parser position",
+  "probes": [
+    {
+      "js": "[document.getElementById('w').textContent, document.getElementById('w').nextElementSibling.id]"
+    }
+  ]
+}

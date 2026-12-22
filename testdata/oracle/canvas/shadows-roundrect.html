@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>shadows-roundrect</title>
+<style>
+html,body{margin:0}body{font:16px/20px "DejaVu Sans",sans-serif;color:#000;background:#fff}canvas{display:block}
+</style></head>
+<body>
+<canvas id=c width="200" height="150"></canvas><script>var c=document.getElementById("c"),x=c.getContext("2d");x.shadowColor="rgba(0,0,0,0.6)";x.shadowBlur=8;x.shadowOffsetX=6;x.shadowOffsetY=6;x.fillStyle="#3a3";x.fillRect(20,20,70,50);x.shadowColor="transparent";x.beginPath();x.roundRect(110,20,70,50,12);x.fillStyle="#a33";x.fill();</script>
+</body></html>

@@ -153,11 +153,13 @@ func (w *Window) installDocument() {
 	})
 	d.Prop("domain", func(c *Call) js.Value {
 		u, err := url.Parse(doc(c).URL)
-		if err != nil {
-			return Str("")
+		if err != nil || doc(c) == w.doc && w.effOrigin().IsOpaque() {
+			return Str("") // an opaque origin has no effective domain
 		}
 		return Str(u.Hostname())
 	}, func(c *Call, v js.Value) {
+		// document.domain is deliberately unsupported: origins have no
+		// domain, so same origin-domain is same origin
 		c.DOMError("SecurityError", "Setting document.domain is not supported.")
 	})
 	d.Getter("referrer", func(c *Call) js.Value {
@@ -166,7 +168,11 @@ func (w *Window) installDocument() {
 		}
 		return Str("")
 	})
-	d.Prop("cookie", func(c *Call) js.Value { return Str(w.getCookie(doc(c))) }, func(c *Call, v js.Value) {
+	d.Prop("cookie", func(c *Call) js.Value {
+		w.checkCookieOrigin(c, doc(c), "read")
+		return Str(w.getCookie(doc(c)))
+	}, func(c *Call, v js.Value) {
+		w.checkCookieOrigin(c, doc(c), "set")
 		w.setCookie(doc(c), w.toStr(v))
 	})
 	d.Getter("lastModified", func(c *Call) js.Value { return Str(w.host.Now().Format("01/02/2006 15:04:05")) })
@@ -396,14 +402,52 @@ func cookieURL(d *dom.Document) *url.URL {
 	return u
 }
 
+// checkCookieOrigin implements the document.cookie origin check: a
+// cookie-averse document (no browsing context, non-HTTP(S) URL) reads ""
+// and ignores writes; otherwise a document with an opaque effective origin
+// (sandboxed without allow-same-origin) gets a SecurityError, even though
+// its URL has a tuple origin.
+func (w *Window) checkCookieOrigin(c *Call, d *dom.Document, op string) {
+	if d != w.doc || cookieURL(d) == nil {
+		return
+	}
+	if w.effOrigin().IsOpaque() {
+		c.DOMError("SecurityError", "Failed to "+op+" the 'cookie' property on 'Document': The document is sandboxed and lacks the 'allow-same-origin' flag.")
+	}
+}
+
+// siteForCookies is the "site for cookies" of the document: the top-level
+// document's URL if every ancestor document is same-site with this one,
+// else a site that is cross-site with everything (SameSite=Lax/Strict
+// cookies are then invisible to document.cookie in cross-site frames).
+func (w *Window) siteForCookies(u *url.URL) *url.URL {
+	null := &url.URL{Scheme: "data", Opaque: "cross-site"}
+	if w.effOrigin().IsOpaque() {
+		return null
+	}
+	site := u
+	for p, i := w.parentWindow(), 0; p != nil && i < 32; p, i = p.parentWindow(), i+1 {
+		po := p.effOrigin()
+		if po.IsOpaque() {
+			return null
+		}
+		pu := &url.URL{Scheme: po.Scheme(), Host: po.Host()}
+		if !netload.SameSite(pu, u) {
+			return null
+		}
+		site = pu
+	}
+	return site
+}
+
 func (w *Window) getCookie(d *dom.Document) string {
 	u := cookieURL(d)
 	ld := w.host.Loader()
-	if u == nil || ld == nil || ld.Jar == nil || d != w.doc {
+	if u == nil || ld == nil || ld.Jar == nil || d != w.doc || w.effOrigin().IsOpaque() {
 		return ""
 	}
 	if j, ok := ld.Jar.(*netload.CookieJar); ok {
-		return j.DocumentCookie(u, u)
+		return j.DocumentCookie(u, w.siteForCookies(u))
 	}
 	var parts []string
 	for _, c := range ld.Jar.Cookies(u) {
@@ -418,11 +462,11 @@ func (w *Window) getCookie(d *dom.Document) string {
 func (w *Window) setCookie(d *dom.Document, line string) {
 	u := cookieURL(d)
 	ld := w.host.Loader()
-	if u == nil || ld == nil || ld.Jar == nil || d != w.doc {
+	if u == nil || ld == nil || ld.Jar == nil || d != w.doc || w.effOrigin().IsOpaque() {
 		return
 	}
 	if j, ok := ld.Jar.(*netload.CookieJar); ok {
-		j.SetDocumentCookie(u, u, line)
+		j.SetDocumentCookie(u, w.siteForCookies(u), line)
 	}
 }
 

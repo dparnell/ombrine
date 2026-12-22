@@ -1,0 +1,18 @@
+{
+  "title": "product cards sized with calc in a wrapping flexbox",
+  "source": "top-site pattern reduction (shop listing pattern), rewritten as original markup",
+  "round": 1,
+  "probes": [
+    {
+      "layout": "#list"
+    },
+    {
+      "layout": ".p",
+      "all": true
+    },
+    {
+      "layout": ".price",
+      "all": true
+    }
+  ]
+}

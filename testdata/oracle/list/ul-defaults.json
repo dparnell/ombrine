@@ -1,0 +1,26 @@
+{
+  "title": "UA list margins/padding and list-item display",
+  "probes": [
+    {
+      "layout": "#u"
+    },
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "css": "#u",
+      "prop": "padding-left"
+    },
+    {
+      "css": "#a",
+      "prop": "display"
+    },
+    {
+      "css": "#u",
+      "prop": "list-style-type"
+    }
+  ]
+}

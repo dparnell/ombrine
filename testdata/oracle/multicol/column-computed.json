@@ -1,0 +1,17 @@
+{
+  "title": "columns shorthand computed values",
+  "probes": [
+    {
+      "css": "#m",
+      "prop": "column-count"
+    },
+    {
+      "css": "#m",
+      "prop": "column-width"
+    },
+    {
+      "css": "#m",
+      "prop": "column-gap"
+    }
+  ]
+}

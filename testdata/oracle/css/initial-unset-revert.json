@@ -1,0 +1,25 @@
+{
+  "title": "initial, unset and revert",
+  "probes": [
+    {
+      "css": "#a",
+      "prop": "color"
+    },
+    {
+      "css": "#a",
+      "prop": "display"
+    },
+    {
+      "css": "#b",
+      "prop": "color"
+    },
+    {
+      "css": "#b",
+      "prop": "padding-left"
+    },
+    {
+      "css": "#c",
+      "prop": "display"
+    }
+  ]
+}

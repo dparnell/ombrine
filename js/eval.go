@@ -31,12 +31,14 @@ func (rt *Runtime) convertCompileError(err error) error {
 // newSource creates a source whose parsing and compilation stop when the
 // runtime is interrupted (Interrupt, time limit, memory limit).
 func (rt *Runtime) newSource(name, src string) *syntax.Source {
+	// compiled code (bytecode, constants, line tables) is charged ahead
+	rt.alloc(len(src)*8 + 512)
 	source := syntax.NewSource(name, src)
 	source.Interrupt = rt.interruptPending
 	return source
 }
 
-func (rt *Runtime) interruptPending() bool { return rt.interruptFlag.Load() != 0 }
+func (rt *Runtime) interruptPending() bool { return rt.interruptFlag.Load() == flagInterrupt }
 
 // compileInterrupted is the error for a parse or compile that was stopped
 // through the source's interrupt hook.

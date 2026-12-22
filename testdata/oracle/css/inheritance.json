@@ -1,0 +1,25 @@
+{
+  "title": "inherited vs non-inherited properties and explicit inherit",
+  "probes": [
+    {
+      "css": "#c",
+      "prop": "color"
+    },
+    {
+      "css": "#c",
+      "prop": "font-size"
+    },
+    {
+      "css": "#b",
+      "prop": "padding-left"
+    },
+    {
+      "css": "#c",
+      "prop": "padding-left"
+    },
+    {
+      "css": "#c",
+      "prop": "visibility"
+    }
+  ]
+}

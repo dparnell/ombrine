@@ -1,0 +1,11 @@
+{
+  "title": "extra width is distributed over auto columns",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    }
+  ]
+}

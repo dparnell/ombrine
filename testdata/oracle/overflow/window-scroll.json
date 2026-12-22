@@ -1,0 +1,15 @@
+{
+  "title": "window.scrollTo moves the viewport",
+  "wait": "(window.scrollTo(0,400), window.scrollY===400)",
+  "probes": [
+    {
+      "js": "[scrollY, document.getElementById('b').getBoundingClientRect().top]"
+    },
+    {
+      "hit": [
+        10,
+        10
+      ]
+    }
+  ]
+}

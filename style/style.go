@@ -66,7 +66,7 @@ func InstallSelectorHook() {
 		if err != nil {
 			return nil, &dom.DOMException{Name: "SyntaxError", Message: "'" + sel + "' is not a valid selector"}
 		}
-		ctx := &css.MatchContext{Scope: Element(scope)}
+		ctx := &css.MatchContext{Scope: Element(scope), ScopeHost: selectorScopeHost(scope)}
 		if scope != nil && scope.OwnerDocument != nil {
 			ctx.Quirks = scope.OwnerDocument.Mode == dom.Quirks
 		}
@@ -92,21 +92,41 @@ type Resolver struct {
 	// implements it (CSS animations and transitions).
 	Override func(n *dom.Node, cs *css.ComputedStyle) *css.ComputedStyle
 
+	// ForcedDark enables the forced dark reading mode (dark.go): a
+	// post-cascade pass that remaps text, background, border, outline,
+	// shadow and SVG fill/stroke colours by brightness, keeping hue and
+	// alpha and never touching images. Order: cascade, then Override
+	// (animations), then the dark remap, then caching/inheritance. Pages
+	// that support a dark scheme themselves are left alone. Call
+	// InvalidateStyles (or Invalidate) after changing it.
+	ForcedDark bool
+
 	version uint64 // doc.Version the cache corresponds to
 	cache   map[*dom.Node]*css.ComputedStyle
-	pseudo  map[pseudoKey]*css.ComputedStyle
+	pseudo  map[*dom.Node]*pseudoSet
 	inline  map[string][]css.Declaration
 
 	linked        map[*dom.Node]*css.Stylesheet // <link> element -> parsed sheet
 	styleCache    map[*dom.Node]styleSheetEntry
 	sheetsVersion uint64
 	extra         []*css.Stylesheet // e.g. adopted / injected sheets
+
+	// shadow DOM (shadow.go)
+	adopted    map[*dom.Node][]*css.Stylesheet // shadow root -> adoptedStyleSheets
+	shadowText map[string]*css.Stylesheet      // parsed shadow <style> sheets by media+text
+
+	// forced dark state (dark.go)
+	authorSheets []*css.Stylesheet
+	sheetDark    bool   // authorSheets have prefers-color-scheme: dark rules
+	sheetDarkVer uint64 // sheetsVersion sheetDark was computed for
+	darkSkip     bool   // the page supports dark itself (decided at the root)
+	darkRoot     *css.ComputedStyle
 }
 
-type pseudoKey struct {
-	n *dom.Node
-	p css.PseudoElement
-}
+// pseudoSet caches the pseudo-element styles of one element, indexed by
+// css.PseudoElement (a pointer-keyed map plus an array index is much
+// cheaper than a struct-keyed map on the layout hot path).
+type pseudoSet [css.PseudoUnsupported + 1]*css.ComputedStyle
 
 type styleSheetEntry struct {
 	text  string
@@ -161,13 +181,13 @@ func (r *Resolver) SetExtraSheets(s []*css.Stylesheet) {
 // sheets and the selector index (cheap; used after animated values change).
 func (r *Resolver) InvalidateStyles() {
 	r.cache = map[*dom.Node]*css.ComputedStyle{}
-	r.pseudo = map[pseudoKey]*css.ComputedStyle{}
+	r.pseudo = map[*dom.Node]*pseudoSet{}
 }
 
 // Invalidate drops all cached computed styles.
 func (r *Resolver) Invalidate() {
 	r.cache = map[*dom.Node]*css.ComputedStyle{}
-	r.pseudo = map[pseudoKey]*css.ComputedStyle{}
+	r.pseudo = map[*dom.Node]*pseudoSet{}
 	r.version = r.Doc.Version
 	r.Engine.Invalidate()
 }
@@ -183,7 +203,7 @@ func (r *Resolver) sync() {
 		r.sheetsVersion = r.Doc.Version
 	}
 	r.cache = map[*dom.Node]*css.ComputedStyle{}
-	r.pseudo = map[pseudoKey]*css.ComputedStyle{}
+	r.pseudo = map[*dom.Node]*pseudoSet{}
 	r.version = r.Doc.Version
 }
 
@@ -259,8 +279,11 @@ func (r *Resolver) collectSheets() {
 		}
 	}
 	sheets = append(sheets, r.extra...)
+	r.authorSheets = sheets
+	r.sheetDarkVer = 0
 	r.Engine.SetSheets(sheets)
 	r.Engine.SetQuirks(r.Doc.Mode == dom.Quirks)
+	r.collectScopeSheets()
 }
 
 // media on <link> is carried by the sheet itself (the engine sets Stylesheet.Media).
@@ -321,7 +344,7 @@ func (r *Resolver) style(n *dom.Node, _ int) *css.ComputedStyle {
 		return nil
 	}
 	if n.Type != dom.ElementNode {
-		n = n.ParentElement()
+		n = n.StyleParent() // flat tree: a slotted text node inherits from its slot
 		if n == nil {
 			return nil
 		}
@@ -330,10 +353,11 @@ func (r *Resolver) style(n *dom.Node, _ int) *css.ComputedStyle {
 		return cs
 	}
 	// Walk up to the nearest cached ancestor (iteratively: DOMs built by
-	// script can be arbitrarily deep), then compute top-down.
+	// script can be arbitrarily deep), then compute top-down. Inheritance
+	// follows the flat tree (StyleParent: assigned slot, shadow host).
 	chain := []*dom.Node{n}
 	var parent *css.ComputedStyle
-	for p := n.ParentElement(); p != nil; p = p.ParentElement() {
+	for p := n.StyleParent(); p != nil; p = p.StyleParent() {
 		if cs, ok := r.cache[p]; ok {
 			parent = cs
 			break
@@ -347,6 +371,9 @@ func (r *Resolver) style(n *dom.Node, _ int) *css.ComputedStyle {
 			if o := r.Override(e, cs); o != nil {
 				cs = o
 			}
+		}
+		if r.ForcedDark {
+			cs = r.applyDark(e, cs)
 		}
 		r.cache[e] = cs
 		parent = cs
@@ -365,12 +392,48 @@ func (r *Resolver) PseudoStyle(n *dom.Node, p css.PseudoElement) *css.ComputedSt
 	if p != css.PseudoMarker && !r.Engine.HasPseudoRules(p) {
 		return nil
 	}
-	k := pseudoKey{n, p}
-	if cs, ok := r.pseudo[k]; ok {
-		return cs
+	if p > css.PseudoUnsupported {
+		return nil
+	}
+	set := r.pseudo[n]
+	if set != nil && set[p] != nil {
+		return set[p]
 	}
 	base := r.style(n, 0)
 	cs := r.Engine.Compute(Element(n), nil, base, p)
-	r.pseudo[k] = cs
+	if r.ForcedDark && cs != nil && !r.darkSkip {
+		cs = darken(cs)
+	}
+	if cs == nil {
+		return nil
+	}
+	if set == nil {
+		set = &pseudoSet{}
+		r.pseudo[n] = set
+	}
+	set[p] = cs
 	return cs
+}
+
+// PseudoBox is PseudoStyle for box generation of ::before/::after: it
+// returns nil without computing a style when no rule targets that
+// pseudo-element of n (the computed content would be none). Use
+// PseudoStyle where a style is needed regardless (getComputedStyle).
+// Matching is cheap; computing the style is what costs (on a 5k-element
+// page about 40% of style resolution goes into ::before/::after styles
+// that generate no box).
+func (r *Resolver) PseudoBox(n *dom.Node, p css.PseudoElement) *css.ComputedStyle {
+	if p == css.PseudoBefore || p == css.PseudoAfter {
+		r.sync()
+		if n == nil || n.Type != dom.ElementNode || !r.Engine.HasPseudoRules(p) {
+			return nil
+		}
+		if set := r.pseudo[n]; set != nil && set[p] != nil {
+			return set[p]
+		}
+		if len(r.Engine.MatchedSelectors(Element(n), p)) == 0 {
+			return nil
+		}
+	}
+	return r.PseudoStyle(n, p)
 }

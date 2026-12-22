@@ -1,0 +1,8 @@
+{
+  "title": "accessors and property descriptors",
+  "probes": [
+    {
+      "js": "(function(){var o={_v:1,get v(){return this._v*2},set v(x){this._v=x}};o.v=5;var t={};Object.defineProperty(t,'k',{value:3,enumerable:false});'use strict';var frozen=Object.freeze({a:1});frozen.a=2;return [o.v,Object.keys(t),t.k,JSON.stringify(Object.getOwnPropertyDescriptor(o,'v')),frozen.a,Object.isFrozen(frozen)];})()"
+    }
+  ]
+}

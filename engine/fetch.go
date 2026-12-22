@@ -81,6 +81,9 @@ type fetchJob struct {
 	fut  *future
 	host string
 	done func() // called after resolve (on the worker goroutine)
+	// do, if set, performs the fetch instead of loader.Fetch (policy
+	// fetches through secfetch: CORS mode, redirect tainting)
+	do func(ctx context.Context) (*netload.Response, error)
 }
 
 func newFetcher(l *netload.Loader) *fetcher {
@@ -103,6 +106,19 @@ func hostKey(u *url.URL) string {
 func (f *fetcher) start(ctx context.Context, req netload.Request, done func()) *future {
 	fut := newFuture(req.URL.String())
 	j := &fetchJob{ctx: ctx, req: req, fut: fut, host: hostKey(req.URL), done: done}
+	f.inflight.Add(1)
+	f.mu.Lock()
+	f.waiting = append(f.waiting, j)
+	f.mu.Unlock()
+	f.pump()
+	return fut
+}
+
+// startFunc queues a fetch of u performed by do (under the same
+// concurrency limits as start).
+func (f *fetcher) startFunc(ctx context.Context, u *url.URL, do func(ctx context.Context) (*netload.Response, error), done func()) *future {
+	fut := newFuture(u.String())
+	j := &fetchJob{ctx: ctx, req: netload.Request{URL: u}, fut: fut, host: hostKey(u), done: done, do: do}
 	f.inflight.Add(1)
 	f.mu.Lock()
 	f.waiting = append(f.waiting, j)
@@ -159,7 +175,11 @@ func (f *fetcher) run(j *fetchJob) {
 					err = errors.New("engine: fetch panicked")
 				}
 			}()
-			resp, err = f.loader.Fetch(j.ctx, j.req)
+			if j.do != nil {
+				resp, err = j.do(j.ctx)
+			} else {
+				resp, err = f.loader.Fetch(j.ctx, j.req)
+			}
 		}()
 		f.mu.Lock()
 		f.active[j.host]--

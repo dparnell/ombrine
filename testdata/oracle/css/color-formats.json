@@ -1,0 +1,25 @@
+{
+  "title": "colour syntaxes compute to rgb()/rgba()",
+  "probes": [
+    {
+      "css": "#a",
+      "prop": "color"
+    },
+    {
+      "css": "#b",
+      "prop": "color"
+    },
+    {
+      "css": "#c",
+      "prop": "color"
+    },
+    {
+      "css": "#d",
+      "prop": "color"
+    },
+    {
+      "css": "#e",
+      "prop": "color"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "title": "translate shifts the bounding rect",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    }
+  ]
+}

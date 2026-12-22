@@ -4,11 +4,11 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"image"
 	"image/color"
 	"math"
-	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -27,29 +27,16 @@ type Config struct {
 	Width, Height int     // initial window size (px)
 	DPR           float64 // initial page zoom
 	Scripting     bool
-	SearchURL     string // prefix for address-bar searches
-	Home          string // initial URL ("" = about:blank)
-	Quiet         bool   // do not print console messages
+	SearchURL     string // "internal" (default, about:search), "ddg", or a search URL prefix
+	// Resolver checks ambiguous address-bar input (default net.DefaultResolver).
+	Resolver   HostResolver
+	Home       string // initial URL ("" = about:blank)
+	Quiet      bool   // do not print console messages
+	ForcedDark bool   // forced dark reading mode (toggled with Ctrl+Shift+D)
 
 	// Window, if set, is used instead of opening a platform window
 	// (tests). Run closes it on exit.
 	Window platform.Window
-}
-
-// InputToURL converts address-bar input to a URL: URLs and local paths
-// are used as is, anything else becomes a search.
-func InputToURL(s, search string) string {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return "about:blank"
-	}
-	if u := engine.FixupURL(s); u != "" {
-		return u
-	}
-	if search == "" {
-		search = "https://html.duckduckgo.com/html/?q="
-	}
-	return search + url.QueryEscape(s)
 }
 
 // Chrome geometry in UI px.
@@ -98,8 +85,9 @@ type Browser struct {
 	quit    bool
 	w, h    int
 	buf     *image.RGBA
-	dirtyCh bool // chrome needs repaint
-	dirtyPg bool // page area needs repaint
+	dirtyCh bool            // chrome needs repaint
+	dirtyPg bool            // page area needs repaint
+	pgRect  image.Rectangle // part of the page frame that changed (page coordinates)
 
 	// address bar
 	addrFocus  bool
@@ -114,6 +102,7 @@ type Browser struct {
 	pressBtn       string
 	cursor         platform.Cursor
 	lastTitle      string
+	navSeq         uint64 // bumped to drop a pending ambiguous-input DNS check
 }
 
 // Run opens the window and runs the browser until it is closed.
@@ -192,16 +181,24 @@ func (b *Browser) newTab(u string) *tab {
 	t.page = engine.NewPage(engine.Config{
 		Width: pw, Height: ph, DPR: t.zoom,
 		Loader: b.loader, Fonts: b.fonts, ScriptingEnabled: b.cfg.Scripting, Clipboard: b.clip,
+		ForcedDark: b.cfg.ForcedDark,
 		OnFrame: func(img *image.RGBA, dirty image.Rectangle) {
 			t.mu.Lock()
 			if t.img == nil || t.img.Rect != img.Rect {
 				t.img = image.NewRGBA(img.Rect)
+				dirty = img.Rect
 			}
-			copy(t.img.Pix, img.Pix)
+			// only the changed region (the engine reports what differs
+			// from the previous frame)
+			dirty = dirty.Intersect(img.Rect)
+			for y := dirty.Min.Y; y < dirty.Max.Y; y++ {
+				o := img.PixOffset(dirty.Min.X, y)
+				copy(t.img.Pix[o:o+4*dirty.Dx()], img.Pix[o:o+4*dirty.Dx()])
+			}
 			t.mu.Unlock()
 			b.post(func() {
 				if b.cur() == t {
-					b.dirtyPg = true
+					b.pgRect = b.pgRect.Union(dirty)
 				}
 			})
 		},
@@ -241,7 +238,7 @@ func (b *Browser) newTab(u string) *tab {
 	b.tabs = append(b.tabs, t)
 	b.switchTab(len(b.tabs) - 1)
 	if u != "" {
-		t.page.Navigate(InputToURL(u, b.cfg.SearchURL))
+		b.navigateInput(t, u)
 	}
 	return t
 }
@@ -267,6 +264,7 @@ func (b *Browser) switchTab(i int) {
 	if i < 0 || i >= len(b.tabs) {
 		return
 	}
+	b.navSeq++
 	if old := b.cur(); old != nil && b.addrFocus {
 		old.typed, old.editing = string(b.addr), true
 	}
@@ -291,7 +289,59 @@ func displayURL(s string) string {
 	return s
 }
 
+// navigateInput navigates t to address-bar input. Ambiguous input (a
+// single word, an unknown suffix) is resolved by a short DNS lookup on a
+// goroutine; the result is dropped if the user edits the address, switches
+// tabs or types again meanwhile.
+func (b *Browser) navigateInput(t *tab, text string) {
+	b.navSeq++
+	c := ClassifyInput(text)
+	if c.Kind != InputAmbiguous {
+		u := c.URL
+		if c.Kind == InputSearch {
+			u = SearchFor(c.Text, b.cfg.SearchURL)
+		}
+		if b.cur() == t {
+			b.addr = []rune(displayURL(u))
+		}
+		t.page.Navigate(u)
+		return
+	}
+	seq := b.navSeq
+	if b.cur() == t {
+		b.addr = []rune(c.Text)
+	}
+	resolver := b.cfg.Resolver
+	go func() {
+		ok := HostResolves(context.Background(), resolver, c.Host, ambiguousLookupTimeout)
+		b.post(func() {
+			if b.navSeq != seq || !b.hasTab(t) {
+				return
+			}
+			u := c.URL
+			if !ok {
+				u = SearchFor(c.Text, b.cfg.SearchURL)
+			}
+			if b.cur() == t && !b.addrFocus {
+				b.addr = []rune(displayURL(u))
+				b.dirtyCh = true
+			}
+			t.page.Navigate(u)
+		})
+	}()
+}
+
+func (b *Browser) hasTab(t *tab) bool {
+	for _, x := range b.tabs {
+		if x == t {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *Browser) focusAddress() {
+	b.navSeq++
 	b.addrFocus = true
 	b.anchor, b.caret = 0, len(b.addr)
 	b.blinkStart = time.Now()
@@ -350,7 +400,7 @@ func (b *Browser) loop() {
 				drained = true
 			}
 		}
-		if b.dirtyCh || b.dirtyPg {
+		if b.dirtyCh || b.dirtyPg || !b.pgRect.Empty() {
 			b.render()
 		}
 	}
@@ -394,6 +444,15 @@ func (b *Browser) handle(ev platform.Event) {
 		}
 	case platform.KeyEvent:
 		b.handleKey(e)
+	}
+}
+
+// toggleDark switches the forced dark reading mode of every tab (and of
+// tabs opened later).
+func (b *Browser) toggleDark() {
+	b.cfg.ForcedDark = !b.cfg.ForcedDark
+	for _, t := range b.tabs {
+		t.page.SetForcedDark(b.cfg.ForcedDark)
 	}
 }
 
@@ -691,6 +750,8 @@ func (b *Browser) shortcut(e platform.KeyEvent) bool {
 		b.zoom(-1)
 	case ctrl && key == "0":
 		b.zoom(0)
+	case ctrl && shift && key == "d":
+		b.toggleDark()
 	default:
 		return false
 	}
@@ -722,6 +783,7 @@ func (b *Browser) addrKey(e platform.KeyEvent) {
 	}
 	b.blinkStart = time.Now()
 	b.dirtyCh = true
+	b.navSeq++ // editing drops a pending ambiguous-input lookup
 	ctrl := e.Mods.Ctrl()
 	switch {
 	case e.Key == "Enter":
@@ -729,11 +791,9 @@ func (b *Browser) addrKey(e platform.KeyEvent) {
 		if t == nil {
 			return
 		}
-		u := InputToURL(string(b.addr), b.cfg.SearchURL)
 		b.addrFocus = false
 		t.editing = false
-		b.addr = []rune(displayURL(u))
-		t.page.Navigate(u)
+		b.navigateInput(t, string(b.addr))
 	case e.Key == "Escape":
 		b.blurAddress()
 	case e.Key == "Backspace":
@@ -825,7 +885,11 @@ func (b *Browser) render() {
 	if b.dirtyPg {
 		b.paintPage()
 		dirty = dirty.Union(image.Rect(0, int(chromeH), w, h))
+	} else if !b.pgRect.Empty() {
+		// only the region of the page frame that changed
+		dirty = dirty.Union(b.paintPageRect(b.pgRect))
 	}
+	b.pgRect = image.Rectangle{}
 	if b.dirtyCh {
 		b.paintChrome()
 		dirty = dirty.Union(image.Rect(0, 0, w, int(chromeH)+3))
@@ -877,6 +941,38 @@ func (b *Browser) paintPage() {
 		p.c.StrokeRect(r.Inset(0.5, 0.5, -1, -1), gfx.StrokeStyle{Width: 1}, colBorder)
 		p.text(s, 8, p.baseline(r.Min.Y, r.H()), tw-14, colTextDim)
 	}
+}
+
+// paintPageRect copies region r (page frame coordinates) of the current
+// tab's frame to the window buffer and returns the window rectangle to
+// present. The status bubble is redrawn when r touches it.
+func (b *Browser) paintPageRect(r image.Rectangle) image.Rectangle {
+	t := b.cur()
+	if t == nil {
+		b.paintPage()
+		return image.Rect(0, int(chromeH), b.w, b.h)
+	}
+	area := image.Rect(0, int(chromeH), b.w, b.h)
+	dst := r.Add(image.Pt(0, int(chromeH))).Intersect(area)
+	t.mu.Lock()
+	img := t.img
+	if img != nil {
+		src := dst.Sub(image.Pt(0, int(chromeH))).Intersect(img.Rect)
+		for y := src.Min.Y; y < src.Max.Y; y++ {
+			so := img.PixOffset(src.Min.X, y)
+			do := b.buf.PixOffset(src.Min.X, y+int(chromeH))
+			copy(b.buf.Pix[do:do+4*src.Dx()], img.Pix[so:so+4*src.Dx()])
+		}
+	}
+	t.mu.Unlock()
+	if t.status != "" {
+		sr := image.Rect(0, b.h-int(statusH)-1, b.w, b.h)
+		if dst.Overlaps(sr) {
+			b.paintPage()
+			return area
+		}
+	}
+	return dst
 }
 
 func (b *Browser) paintChrome() {

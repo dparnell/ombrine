@@ -1,0 +1,22 @@
+{
+  "title": "translated carousel track clipped by its viewport",
+  "source": "top-site pattern reduction (streaming carousel pattern), rewritten as original markup",
+  "probes": [
+    {
+      "layout": "#vp"
+    },
+    {
+      "layout": "#track"
+    },
+    {
+      "layout": ".s",
+      "all": true
+    },
+    {
+      "hit": [
+        10,
+        50
+      ]
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "title": "absolute boxes resolve offsets against the padding box of the positioned ancestor",
+  "probes": [
+    {
+      "layout": "#p"
+    },
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "title": "word-break:break-all and overflow-wrap:anywhere split a long word; default overflows",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#c"
+    }
+  ]
+}

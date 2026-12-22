@@ -31,6 +31,13 @@ type Engine struct {
 
 	index      map[PseudoElement]*ruleSet
 	dirty      bool
+	docSet     *indexSet // document scope: index + ::part() rules
+	uaSet      *indexSet // UA and user rules only (for elements in shadow trees)
+	targets    []*indexSet
+	scoped     bool // building a shadow tree scope's index
+	scopes     map[any][]*Stylesheet
+	scopeSets  map[string]*indexSet
+	scopeVer   uint64
 	keyframes  map[string]*KeyframesRule
 	fontFaces  []*FontFaceRule
 	registered map[string]*PropertyRule
@@ -107,7 +114,10 @@ func (e *Engine) PageRules() []*PageRule {
 func (e *Engine) HasPseudoRules(p PseudoElement) bool {
 	e.ensureIndex()
 	rs := e.index[p]
-	return rs != nil && rs.count > 0
+	if rs != nil && rs.count > 0 {
+		return true
+	}
+	return e.scopedPseudoRules(p)
 }
 
 // ---------------------------------------------------------------------------
@@ -184,6 +194,10 @@ func (e *Engine) ensureIndex() {
 	}
 	e.dirty = false
 	e.index = map[PseudoElement]*ruleSet{}
+	e.docSet = &indexSet{byPseudo: e.index}
+	e.uaSet = newIndexSet()
+	e.scopeSets = nil
+	e.scoped = false
 	e.keyframes = map[string]*KeyframesRule{}
 	e.fontFaces = nil
 	e.registered = map[string]*PropertyRule{}
@@ -202,6 +216,7 @@ func (e *Engine) ensureIndex() {
 		n := 0
 		root.assignRanks(&n)
 	}
+	e.targets = []*indexSet{e.docSet, e.uaSet}
 	if e.ua != nil {
 		uas := []*Stylesheet{e.ua}
 		if e.quirks {
@@ -210,7 +225,9 @@ func (e *Engine) ensureIndex() {
 		addSheets(OriginUA, uas)
 	}
 	addSheets(OriginUser, e.user)
+	e.targets = []*indexSet{e.docSet}
 	addSheets(OriginAuthor, e.author)
+	e.targets = nil
 }
 
 func (e *Engine) addRules(rules []Rule, bc buildCtx, order *int, depth int) {
@@ -268,15 +285,24 @@ func (e *Engine) addRules(rules []Rule, bc buildCtx, order *int, depth int) {
 			nbc.scope = &scopeInfo{root: r.Root, limit: r.Limit, parent: bc.scope}
 			e.addRules(r.Rules, nbc, order, depth+1)
 		case *KeyframesRule:
-			e.keyframes[r.Name] = r
+			if _, exists := e.keyframes[r.Name]; !e.scoped || !exists {
+				e.keyframes[r.Name] = r
+			}
 		case *FontFaceRule:
-			e.fontFaces = append(e.fontFaces, r)
+			if !e.scoped {
+				e.fontFaces = append(e.fontFaces, r)
+			}
 		case *PropertyRule:
+			if e.scoped {
+				continue
+			}
 			if _, exists := e.registered[r.Name]; !exists || bc.origin == OriginAuthor {
 				e.registered[r.Name] = r
 			}
 		case *PageRule:
-			e.pages = append(e.pages, r)
+			if !e.scoped {
+				e.pages = append(e.pages, r)
+			}
 		}
 	}
 }
@@ -304,11 +330,20 @@ func (e *Engine) addStyle(sels SelectorList, decls []propDecl, bc buildCtx, orde
 		if !e.quirks {
 			ent.hashes = ancestorHashes(sel)
 		}
-		rs := e.index[sel.PseudoElement]
-		if rs == nil {
-			rs = newRuleSet()
-			e.index[sel.PseudoElement] = rs
+		targets := e.targets
+		if targets == nil {
+			targets = []*indexSet{e.docSet}
 		}
+		for _, t := range targets {
+			t.add(ent, e.quirks)
+		}
+	}
+}
+
+// addToRuleSet buckets ent by the rightmost compound of its selector.
+func addToRuleSet(rs *ruleSet, ent *ruleEntry, quirks bool) {
+	sel := ent.sel
+	{
 		rs.count++
 		// bucket by the rightmost compound
 		var id, class, tag string
@@ -327,13 +362,13 @@ func (e *Engine) addStyle(sels SelectorList, decls []propDecl, bc buildCtx, orde
 		switch {
 		case id != "":
 			k := id
-			if e.quirks {
+			if quirks {
 				k = asciiLower(k)
 			}
 			rs.byID[k] = append(rs.byID[k], ent)
 		case class != "":
 			k := class
-			if e.quirks {
+			if quirks {
 				k = asciiLower(k)
 			}
 			rs.byClass[k] = append(rs.byClass[k], ent)
@@ -439,12 +474,14 @@ func (e *Engine) ancestorFilter(el Element) *bloomFilter {
 
 type matched struct {
 	ent *ruleEntry
+	ctx int // tree context rank (see scoping.go)
 }
 
-func (e *Engine) collect(el Element, pseudo PseudoElement) []*ruleEntry {
-	rs := e.index[pseudo]
+// collectSet returns the entries of rs matching el (appended to out with
+// context rank ctxRank).
+func (e *Engine) collectSet(rs *ruleSet, el Element, ctx *MatchContext, ctxRank int, out []matched) []matched {
 	if rs == nil {
-		return nil
+		return out
 	}
 	var cands []*ruleEntry
 	if id := el.ID(); id != "" {
@@ -478,11 +515,9 @@ func (e *Engine) collect(el Element, pseudo PseudoElement) []*ruleEntry {
 	cands = append(cands, rs.byTag[tag]...)
 	cands = append(cands, rs.universal...)
 	if len(cands) == 0 {
-		return nil
+		return out
 	}
 	var filter *bloomFilter
-	ctx := &MatchContext{Quirks: e.quirks}
-	out := cands[:0:0]
 	e.epoch++
 	for _, ent := range cands {
 		if ent.seen == e.epoch {
@@ -507,7 +542,7 @@ func (e *Engine) collect(el Element, pseudo PseudoElement) []*ruleEntry {
 		if !e.entryMatches(ent, el, ctx) {
 			continue
 		}
-		out = append(out, ent)
+		out = append(out, matched{ent: ent, ctx: ctxRank})
 	}
 	return out
 }
@@ -613,15 +648,18 @@ func (e *Engine) MatchedSelectors(el Element, pseudo PseudoElement) []string {
 	ents := e.collect(el, pseudo)
 	sortEntries(ents)
 	out := make([]string, len(ents))
-	for i, ent := range ents {
-		out[i] = ent.sel.String()
+	for i, m := range ents {
+		out[i] = m.ent.sel.String()
 	}
 	return out
 }
 
-func sortEntries(ents []*ruleEntry) {
+func sortEntries(ents []matched) {
 	sort.SliceStable(ents, func(i, j int) bool {
-		a, b := ents[i], ents[j]
+		a, b := ents[i].ent, ents[j].ent
+		if ents[i].ctx != ents[j].ctx {
+			return ents[i].ctx > ents[j].ctx
+		}
 		if a.origin != b.origin {
 			return a.origin < b.origin
 		}
@@ -641,6 +679,7 @@ func sortEntries(ents []*ruleEntry) {
 // cascadeKey orders declarations; larger wins.
 type cascadeKey struct {
 	level  int // origin & importance
+	ctx    int // tree context rank: smaller is earlier in shadow-including tree order
 	inline bool
 	layer  int
 	spec   Specificity
@@ -651,6 +690,14 @@ type cascadeKey struct {
 func (a cascadeKey) less(b cascadeKey) bool {
 	if a.level != b.level {
 		return a.level < b.level
+	}
+	if a.ctx != b.ctx {
+		// CSS Scoping "context": for normal declarations the outer
+		// context wins, for !important ones the inner context wins
+		if a.level >= 4 {
+			return a.ctx < b.ctx
+		}
+		return a.ctx > b.ctx
 	}
 	if a.inline != b.inline {
 		return !a.inline
@@ -752,7 +799,8 @@ func (e *Engine) Compute(el Element, inline []Declaration, parent *ComputedStyle
 		hints = e.PresentationalHints(el)
 	}
 	forEach := func(f func(c candidate)) {
-		for _, ent := range ents {
+		for _, m := range ents {
+			ent := m.ent
 			lr := ent.layer.rank
 			for i := range ent.decls {
 				d := &ent.decls[i]
@@ -760,7 +808,7 @@ func (e *Engine) Compute(el Element, inline []Declaration, parent *ComputedStyle
 				if d.important {
 					lk = -lr
 				}
-				f(candidate{key: cascadeKey{level: levelOf(ent.origin, d.important), layer: lk, spec: ent.sel.Specificity, order: ent.order, sub: i},
+				f(candidate{key: cascadeKey{level: levelOf(ent.origin, d.important), ctx: m.ctx, layer: lk, spec: ent.sel.Specificity, order: ent.order, sub: i},
 					decl: d, origin: ent.origin, layer: lr})
 			}
 		}

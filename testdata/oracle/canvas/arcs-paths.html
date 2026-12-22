@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>arcs-paths</title>
+<style>
+html,body{margin:0}body{font:16px/20px "DejaVu Sans",sans-serif;color:#000;background:#fff}canvas{display:block}
+</style></head>
+<body>
+<canvas id=c width="200" height="150"></canvas><script>var c=document.getElementById("c"),x=c.getContext("2d");x.beginPath();x.arc(60,60,40,0,Math.PI*1.5);x.lineTo(60,60);x.closePath();x.fillStyle="#f80";x.fill();x.beginPath();x.moveTo(110,20);x.bezierCurveTo(190,20,190,130,110,130);x.quadraticCurveTo(150,75,110,20);x.fillStyle="#08f";x.fill("evenodd");x.beginPath();x.ellipse(50,125,40,15,0.3,0,Math.PI*2);x.strokeStyle="#000";x.lineWidth=3;x.stroke();</script>
+</body></html>

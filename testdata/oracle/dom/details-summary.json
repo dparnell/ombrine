@@ -1,0 +1,8 @@
+{
+  "title": "details content is not rendered until open",
+  "probes": [
+    {
+      "js": "(function(){var d=document.getElementById('d');var before=d.getBoundingClientRect().height,s=document.getElementById('s').getBoundingClientRect().height;d.open=true;return [before===s,d.getBoundingClientRect().height>before,d.hasAttribute('open'),getComputedStyle(document.getElementById('s')).display];})()"
+    }
+  ]
+}

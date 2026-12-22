@@ -1,0 +1,21 @@
+{
+  "title": "font-weight keywords and bolder",
+  "probes": [
+    {
+      "css": "#a",
+      "prop": "font-weight"
+    },
+    {
+      "css": "#b",
+      "prop": "font-weight"
+    },
+    {
+      "css": "#c",
+      "prop": "font-weight"
+    },
+    {
+      "css": "#d",
+      "prop": "font-weight"
+    }
+  ]
+}

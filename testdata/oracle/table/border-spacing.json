@@ -1,0 +1,20 @@
+{
+  "title": "border-spacing separates cells",
+  "probes": [
+    {
+      "layout": "#t"
+    },
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#c"
+    },
+    {
+      "layout": "#d"
+    }
+  ]
+}

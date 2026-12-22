@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>clip-alpha-composite</title>
+<style>
+html,body{margin:0}body{font:16px/20px "DejaVu Sans",sans-serif;color:#000;background:#fff}canvas{display:block}
+</style></head>
+<body>
+<canvas id=c width="200" height="150"></canvas><script>var c=document.getElementById("c"),x=c.getContext("2d");x.save();x.beginPath();x.arc(70,75,50,0,Math.PI*2);x.clip();x.fillStyle="#06c";x.fillRect(0,0,200,150);x.restore();x.globalAlpha=0.5;x.fillStyle="#c00";x.fillRect(90,40,90,70);x.globalAlpha=1;x.globalCompositeOperation="destination-over";x.fillStyle="#ff0";x.fillRect(0,0,200,30);x.globalCompositeOperation="multiply";x.fillStyle="#0f0";x.fillRect(150,100,40,40);</script>
+</body></html>

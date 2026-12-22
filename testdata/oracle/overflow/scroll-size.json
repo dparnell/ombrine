@@ -1,0 +1,8 @@
+{
+  "title": "scrollWidth/scrollHeight/clientWidth of a scroll container (hidden scrollbars)",
+  "probes": [
+    {
+      "js": "(function(e){return [e.scrollWidth,e.scrollHeight,e.clientWidth,e.clientHeight]})(document.getElementById('p'))"
+    }
+  ]
+}

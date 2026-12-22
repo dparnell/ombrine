@@ -1,0 +1,9 @@
+{
+  "title": "Promise.all/allSettled/race/any",
+  "wait": "window.res!==null",
+  "probes": [
+    {
+      "js": "window.res"
+    }
+  ]
+}

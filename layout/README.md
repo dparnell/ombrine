@@ -117,6 +117,38 @@ Basic implementations, described at the top of `multicol.go` and
 containers. The CSS logical properties (`margin-inline-start` and so on)
 are resolved by the cascade from `direction` and `writing-mode`.
 
+## Tiled paint caches
+
+`bands.go` lets an embedder cache the page in document-space bands (the
+engine's tile cache, engine/tiles.go):
+
+```go
+func (t *Tree) ScrollLayerSplit() bool                                // can the display list be split?
+func (t *Tree) PaintScrollLayer(c *gfx.Canvas, dirty geom.Rect)       // content that scrolls with the document
+func (t *Tree) PaintViewportLayer(c *gfx.Canvas, dirty geom.Rect)     // fixed / viewport-sticky content, viewport scrollbars
+func (t *Tree) BandHashes(bandHeight float64) []uint64                // per-band hash of the scrolling layer
+func (t *Tree) BandHashesFor(bandHeight float64, bands []int) []uint64 // the same for some bands only
+func (t *Tree) VolatileRects() []geom.Rect                            // canvas, frames, form controls
+const BandMargin = 64
+```
+
+- The split exists when the viewport layer is a suffix of the display
+  list outside any effect group, and the scrolling layer has no
+  `background-attachment: fixed` and no blur/drop-shadow filters (their
+  result depends on the painted region). Otherwise paint with `Paint`.
+- Painting the scrolling layer, then the viewport layer, is identical to
+  `Paint`. Paint a band with its rectangle grown by `BandMargin`
+  vertically: an item belongs to every band its ink rectangle grown by
+  `BandMargin` touches, for painting and hashing alike.
+- A band hash covers each item's kind, world matrix (so element scroll
+  offsets), rectangle, clip chain, effect group, box geometry, glyphs and
+  the paint-relevant computed style fields (by value, so a relayout that
+  produces the same items yields the same hashes). Items that paint state
+  read outside the tree (canvas, iframes, form controls, inline SVG, SVG
+  mask/clip references) get a per-tree nonce, so their bands always change
+  on relayout; `VolatileRects` reports the ones that can change without a
+  relayout.
+
 ## Embedder hooks
 
 `RenderSVG`, `SVGIntrinsicSize`, `SVGHitTest` and `RenderSVGDocument` are

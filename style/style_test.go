@@ -66,3 +66,44 @@ func TestDeepInheritance(t *testing.T) {
 		t.Fatalf("deep inherited color = %q", got)
 	}
 }
+
+func TestPseudoBoxAndCache(t *testing.T) {
+	doc := html.ParseString(`<!doctype html><style>
+		.x::before { content: "b" } .x::after { color: red }
+		p::first-line { color: blue }
+	</style><p class=x id=a>a</p><p id=b>b</p>`, html.ParseOptions{})
+	r := NewResolver(doc)
+	a, b := doc.GetElementByID("a"), doc.GetElementByID("b")
+	before := r.PseudoBox(a, css.PseudoBefore)
+	if before == nil || before.Content.Kind != css.ContentList {
+		t.Fatalf("::before of .x = %+v", before)
+	}
+	if r.PseudoStyle(a, css.PseudoBefore) != before || r.PseudoBox(a, css.PseudoBefore) != before {
+		t.Fatal("pseudo style not cached")
+	}
+	// matched rule without content: a style (content none), as PseudoStyle
+	if after := r.PseudoBox(a, css.PseudoAfter); after == nil || after.Content.Kind != css.ContentNone {
+		t.Fatalf("::after of .x = %+v", after)
+	}
+	// no rule targets b::before: no box, but PseudoStyle still computes
+	// one (getComputedStyle(b, "::before").content == "none")
+	if r.PseudoBox(b, css.PseudoBefore) != nil {
+		t.Fatal("PseudoBox without matching rules should be nil")
+	}
+	if ps := r.PseudoStyle(b, css.PseudoBefore); ps == nil || ps.Content.Kind != css.ContentNone {
+		t.Fatalf("PseudoStyle(b::before) = %+v", ps)
+	}
+	// other pseudo-elements are unaffected; distinct kinds are distinct
+	fl := r.PseudoBox(b, css.PseudoFirstLine)
+	if fl == nil || fl == r.PseudoStyle(b, css.PseudoBefore) {
+		t.Fatal("::first-line style")
+	}
+	if r.PseudoStyle(a, css.PseudoUnsupported+1) != nil {
+		t.Fatal("out-of-range pseudo-element")
+	}
+	// mutations invalidate the cache
+	a.SetAttribute("class", "")
+	if r.PseudoBox(a, css.PseudoBefore) != nil {
+		t.Fatal("pseudo cache not invalidated")
+	}
+}

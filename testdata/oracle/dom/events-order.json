@@ -1,0 +1,8 @@
+{
+  "title": "capture, target and bubble order",
+  "probes": [
+    {
+      "js": "(function(){var log=[];function add(id,cap){document.getElementById(id).addEventListener('click',function(e){log.push(id+(cap?'-cap':'-bub')+e.eventPhase)},cap)}add('o',true);add('o',false);add('i',true);add('i',false);add('b',true);add('b',false);window.addEventListener('click',function(){log.push('win')},true);document.getElementById('b').click();return log;})()"
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>custom-elements</title>
+<style>
+html,body{margin:0}body{font:16px/20px "DejaVu Sans",sans-serif;color:#000;background:#fff}
+</style></head>
+<body>
+<x-greet id=g name="w"></x-greet><script>window.log=[];customElements.define("x-greet",class extends HTMLElement{static get observedAttributes(){return ["name"]}connectedCallback(){log.push("connected");this.textContent="hi "+this.getAttribute("name")}attributeChangedCallback(n,o,v){log.push(n+":"+o+">"+v)}});document.getElementById("g").setAttribute("name","z");</script>
+</body></html>

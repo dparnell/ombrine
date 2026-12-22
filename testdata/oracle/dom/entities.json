@@ -1,0 +1,8 @@
+{
+  "title": "character references incl. windows-1252 remap and NUL",
+  "probes": [
+    {
+      "js": "Array.from(document.getElementById('a').textContent).map(function(c){return c.codePointAt(0)})"
+    }
+  ]
+}

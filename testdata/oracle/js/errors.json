@@ -1,0 +1,8 @@
+{
+  "title": "error types, cause and recursion limit",
+  "probes": [
+    {
+      "js": "(function(){var r=[];try{null.x}catch(e){r.push(e instanceof TypeError,e.name)}try{undefinedVar}catch(e){r.push(e.name)}try{new Array(-1)}catch(e){r.push(e.name)}try{(function f(){f()})()}catch(e){r.push(e.name)}var e=new Error('m',{cause:'c'});r.push(e.cause,String(e),Object.prototype.toString.call(e));try{throw {a:1}}catch({a}){r.push(a)}finally{r.push('fin')}return r;})()"
+    }
+  ]
+}

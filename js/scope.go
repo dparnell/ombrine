@@ -85,6 +85,7 @@ type scope struct {
 	funcDecls  []*syntax.Function // hoisted function declarations to instantiate on entry
 	annexB     []*syntax.Function // block functions also assigned to var scope
 	evalTarget bool               // sloppy eval may add vars here
+	catchPat   bool               // catch scope whose parameter is a pattern
 }
 
 type funcScope struct {
@@ -157,6 +158,8 @@ type analyzer struct {
 	scope *scope
 	fs    *funcScope
 	depth int // recursion depth of stmt/expr/pattern, see enter
+	// forOfHead is set while analyzing the var declaration of a for-of head
+	forOfHead bool
 	// module analysis: the synthetic function wrapping the module body
 	moduleFunc *syntax.Function
 	moduleInfo *syntax.ModuleInfo
@@ -260,6 +263,17 @@ func analyzeProgram(prog *syntax.Program, ec *evalContext) (a *analysis, err err
 		// eval code: `this`, `new.target` come from the frame (passed by the caller)
 	}
 	an.hoistDeclarations(prog.Body, top, true)
+	if ec != nil && len(ec.paramNames) > 0 && !fs.strict {
+		// eval in parameter expressions may not redeclare the parameter
+		// scope's bindings (parameters and "arguments")
+		for _, v := range fs.evalVars {
+			for _, p := range ec.paramNames {
+				if v == p {
+					an.errorf(0, "Identifier '"+v+"' has already been declared")
+				}
+			}
+		}
+	}
 	an.stmts(prog.Body)
 	an.popScope()
 	return a, nil
@@ -303,6 +317,12 @@ func (an *analyzer) hoistDeclarations(body []syntax.Stmt, s *scope, isTop bool) 
 					fs.addEvalVar(name)
 				}
 				continue
+			}
+			if fs.isModule && s == fs.top {
+				// module-level functions are lexical declarations
+				if _, dup := s.names[name]; dup {
+					an.errorf(d.Func.Name.Start, "Identifier '"+name+"' has already been declared")
+				}
 			}
 			an.declare(s, name, bFunc, d.Func.Name.Start)
 			s.funcDecls = append(s.funcDecls, d.Func)
@@ -401,7 +421,14 @@ func collectVars(st syntax.Stmt, out *[]*syntax.Identifier) {
 			collectVars(x, out)
 		}
 	case *syntax.IfStmt:
-		collectVars(s.Then, out)
+		for {
+			collectVars(s.Then, out)
+			next, ok := s.Else.(*syntax.IfStmt)
+			if !ok {
+				break
+			}
+			s = next
+		}
 		if s.Else != nil {
 			collectVars(s.Else, out)
 		}
@@ -445,6 +472,31 @@ func collectVars(st syntax.Stmt, out *[]*syntax.Identifier) {
 	}
 }
 
+// checkVarConflict reports a var declaration that hoists across a block
+// with a lexical declaration (or block function) of the same name. A
+// simple catch parameter may be redeclared by var (Annex B.3.4) except in
+// a for-of head.
+func (an *analyzer) checkVarConflict(id *syntax.Identifier, forOf bool) {
+	for sc := an.scope; sc != nil; sc = sc.parent {
+		if sc.kind == scFunction || sc.kind == scScript || sc.kind == scEval {
+			return
+		}
+		b, ok := sc.names[id.Name]
+		if !ok {
+			continue
+		}
+		if sc.kind == scCatch && b.kind == bCatch {
+			if sc.catchPat || forOf {
+				an.errorf(id.Start, "Identifier '"+id.Name+"' has already been declared")
+			}
+			continue
+		}
+		if b.isLexical() || b.kind == bFunc {
+			an.errorf(id.Start, "Identifier '"+id.Name+"' has already been declared")
+		}
+	}
+}
+
 // hoistBlock declares lexical names in a block scope.
 func (an *analyzer) hoistBlock(body []syntax.Stmt, s *scope) {
 	for _, st := range body {
@@ -456,7 +508,16 @@ func (an *analyzer) hoistBlockStmt(st syntax.Stmt, s *scope) {
 	switch d := st.(type) {
 	case *syntax.FunctionDecl:
 		name := d.Func.Name.Name
-		if existing, ok := s.names[name]; ok && existing.kind == bFunc && !an.fs.strict && !d.Func.Async && !d.Func.Generator {
+		if existing, ok := s.names[name]; ok && existing.kind == bFunc {
+			plain := !an.fs.strict && !d.Func.Async && !d.Func.Generator
+			for _, f := range s.funcDecls {
+				if f.Name.Name == name && (f.Async || f.Generator) {
+					plain = false
+				}
+			}
+			if !plain {
+				an.errorf(d.Func.Name.Start, "Identifier '"+name+"' has already been declared")
+			}
 			// sloppy duplicate block function: last wins
 			for i, f := range s.funcDecls {
 				if f.Name.Name == name {
@@ -651,6 +712,13 @@ func (an *analyzer) stmt(st syntax.Stmt) {
 	defer func() { an.depth-- }()
 	switch s := st.(type) {
 	case *syntax.VarDecl:
+		if s.Kind == "var" {
+			forOf := an.forOfHead
+			an.forOfHead = false
+			for _, d := range s.Decls {
+				syntax.BoundNames(d.Target, func(id *syntax.Identifier) { an.checkVarConflict(id, forOf) })
+			}
+		}
 		for _, d := range s.Decls {
 			an.pattern(d.Target)
 			if d.Init != nil {
@@ -672,8 +740,16 @@ func (an *analyzer) stmt(st syntax.Stmt) {
 		an.popScope()
 	case *syntax.EmptyStmt, *syntax.DebuggerStmt:
 	case *syntax.IfStmt:
-		an.expr(s.Test)
-		an.stmt(s.Then)
+		for {
+			an.expr(s.Test)
+			an.stmt(s.Then)
+			next, ok := s.Else.(*syntax.IfStmt)
+			if !ok {
+				break
+			}
+			an.a.src.Poll()
+			s = next
+		}
 		if s.Else != nil {
 			an.stmt(s.Else)
 		}
@@ -719,6 +795,9 @@ func (an *analyzer) stmt(st syntax.Stmt) {
 		an.stmt(s.Block)
 		if s.Handler != nil {
 			cs := an.pushScope(scCatch, s)
+			if _, simple := s.Param.(*syntax.Identifier); s.Param != nil && !simple {
+				cs.catchPat = true
+			}
 			if s.Param != nil {
 				syntax.BoundNames(s.Param, func(id *syntax.Identifier) {
 					an.declare(cs, id.Name, bCatch, id.Start)
@@ -770,7 +849,9 @@ func (an *analyzer) forInOf(node syntax.Node, left syntax.Node, right syntax.Exp
 					k = bConst
 				}
 				b := an.declare(ls, id.Name, k, id.Start)
-				b.declEnd = d.End
+				// uses in the head's expression (which precedes the
+				// binding's initialization) need a TDZ check
+				b.declEnd = max(d.End, body.Pos())
 			})
 		}
 	}
@@ -778,7 +859,9 @@ func (an *analyzer) forInOf(node syntax.Node, left syntax.Node, right syntax.Exp
 	an.expr(right)
 	switch l := left.(type) {
 	case *syntax.VarDecl:
+		_, an.forOfHead = node.(*syntax.ForOfStmt)
 		an.stmt(l)
+		an.forOfHead = false
 	case syntax.Pattern:
 		an.pattern(l)
 	}
@@ -885,12 +968,27 @@ func (an *analyzer) expr(e syntax.Expr) {
 		an.expr(x.X)
 	case *syntax.UpdateExpr:
 		an.expr(x.X)
-	case *syntax.BinaryExpr:
-		an.expr(x.L)
-		an.expr(x.R)
-	case *syntax.LogicalExpr:
-		an.expr(x.L)
-		an.expr(x.R)
+	case *syntax.BinaryExpr, *syntax.LogicalExpr:
+		// left spines of operator chains are walked in a loop
+		var rs []syntax.Expr
+		for {
+			if b, ok := e.(*syntax.BinaryExpr); ok {
+				rs = append(rs, b.R)
+				e = b.L
+			} else if l, ok := e.(*syntax.LogicalExpr); ok {
+				rs = append(rs, l.R)
+				e = l.L
+			} else {
+				break
+			}
+		}
+		an.expr(e)
+		for i := len(rs) - 1; i >= 0; i-- {
+			if i&0x3ff == 0 {
+				an.a.src.Poll()
+			}
+			an.expr(rs[i])
+		}
 	case *syntax.PrivateInExpr:
 		an.expr(x.Right)
 	case *syntax.AssignExpr:
@@ -1062,7 +1160,7 @@ func (an *analyzer) class(c *syntax.Class) {
 	}
 	// synthesize field initializer functions
 	var inst, stat []*syntax.ClassMember
-	hasInstPriv := false
+	hasInstPriv, hasStatPriv := false, false
 	for _, m := range c.Members {
 		if m.Computed {
 			an.expr(m.Key)
@@ -1077,8 +1175,12 @@ func (an *analyzer) class(c *syntax.Class) {
 		case syntax.MemberStaticBlock:
 			stat = append(stat, m)
 		default:
-			if _, ok := m.Key.(*syntax.PrivateName); ok && !m.Static {
-				hasInstPriv = true
+			if _, ok := m.Key.(*syntax.PrivateName); ok {
+				if m.Static {
+					hasStatPriv = true
+				} else {
+					hasInstPriv = true
+				}
 			}
 		}
 	}
@@ -1086,7 +1188,7 @@ func (an *analyzer) class(c *syntax.Class) {
 		ci.fieldInit = &syntax.Function{Kind: syntax.FuncClassFieldInit, Strict: true, SimpleParams: true, Source: c.Source, Class: c, Span: c.Span}
 		an.fieldFunction(ci.fieldInit, inst)
 	}
-	if len(stat) > 0 {
+	if len(stat) > 0 || hasStatPriv {
 		ci.staticInit = &syntax.Function{Kind: syntax.FuncClassFieldInit, Strict: true, SimpleParams: true, Source: c.Source, Class: c, Span: c.Span}
 		an.fieldFunction(ci.staticInit, stat)
 	}

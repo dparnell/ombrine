@@ -1,0 +1,29 @@
+{
+  "title": "pointer-events:none passes through, auto children still hit",
+  "probes": [
+    {
+      "hit": [
+        100,
+        70
+      ]
+    },
+    {
+      "hit": [
+        20,
+        20
+      ]
+    },
+    {
+      "link": [
+        100,
+        70
+      ]
+    },
+    {
+      "link": [
+        20,
+        20
+      ]
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "title": "theme tokens switched by a data attribute",
+  "source": "top-site pattern reduction (dark-mode toggle pattern), rewritten as original markup",
+  "probes": [
+    {
+      "css": "#app",
+      "prop": "background-color"
+    },
+    {
+      "css": "#p",
+      "prop": "color"
+    },
+    {
+      "css": "#b",
+      "prop": "background-color"
+    },
+    {
+      "css": "#b",
+      "prop": "border-top-color"
+    }
+  ]
+}

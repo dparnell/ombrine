@@ -1,0 +1,770 @@
+package layout
+
+import (
+	"math"
+	"reflect"
+	"sync"
+	"sync/atomic"
+
+	"browser/css"
+	"browser/gfx"
+	"browser/internal/geom"
+	"browser/layout/fc"
+)
+
+// Support for tiled paint caches in the embedder.
+//
+// The display list is split into two layers:
+//
+//   - the scrolling layer: everything whose painted pixels (in document
+//     coordinates) do not depend on the viewport scroll offset;
+//   - the viewport layer: position:fixed content, viewport-sticky content,
+//     their descendants and the viewport scrollbars, which move with the
+//     viewport.
+//
+// The split is possible when the viewport layer is a suffix of the display
+// list that does not start inside an effect group, and when the scrolling
+// layer has no viewport-dependent painting (background-attachment: fixed)
+// and no layer filters whose result depends on the painted region (blur,
+// drop-shadow). Then painting the scrolling layer into document-space bands,
+// compositing the bands and painting the viewport layer on top is the same
+// as painting everything at once.
+//
+// BandHashes summarises the scrolling layer per band so that an embedder
+// can tell which cached bands are still valid after a relayout or an
+// element scroll. The hash covers the geometry and computed style of every
+// item; content that painting reads from outside the tree (canvas bitmaps,
+// frame documents, form control state, inline SVG) is reported by
+// VolatileRects and hashed with a per-tree nonce.
+
+// ScrollLayerSplit reports whether the display list can be painted as a
+// scrolling layer plus a viewport layer (PaintScrollLayer,
+// PaintViewportLayer).
+func (t *Tree) ScrollLayerSplit() bool {
+	_, ok := t.layerSplit()
+	return ok
+}
+
+// PaintScrollLayer paints the scrolling layer of the part of the document
+// intersecting dirty (like Paint). Valid only when ScrollLayerSplit is true.
+func (t *Tree) PaintScrollLayer(c *gfx.Canvas, dirty geom.Rect) {
+	if t == nil || c == nil || t.dl == nil {
+		return
+	}
+	k, ok := t.layerSplit()
+	if !ok {
+		return
+	}
+	t.paintRange(c, dirty, 0, k)
+}
+
+// PaintViewportLayer paints the viewport layer (fixed and viewport-sticky
+// content, viewport scrollbars). Valid only when ScrollLayerSplit is true.
+func (t *Tree) PaintViewportLayer(c *gfx.Canvas, dirty geom.Rect) {
+	if t == nil || c == nil || t.dl == nil {
+		return
+	}
+	k, ok := t.layerSplit()
+	if !ok {
+		return
+	}
+	t.paintRange(c, dirty, k, len(t.dl.items))
+}
+
+type splitInfo struct {
+	gen int
+	k   int
+	ok  bool
+}
+
+// layerSplit returns the index of the first viewport-layer item.
+func (t *Tree) layerSplit() (int, bool) {
+	if t == nil || t.dl == nil {
+		return 0, false
+	}
+	if t.split.gen == t.dl.gen && t.split.gen != 0 {
+		return t.split.k, t.split.ok
+	}
+	k, ok := t.computeSplit()
+	t.split = splitInfo{gen: t.dl.gen, k: k, ok: ok}
+	return k, ok
+}
+
+func (t *Tree) computeSplit() (int, bool) {
+	items := t.dl.items
+	k := len(items)
+	for i := range items {
+		it := &items[i]
+		if it.kind == dPop {
+			continue
+		}
+		if spViewportDependent(it.sp) || clipViewportDependent(it.clip) {
+			k = i
+			break
+		}
+	}
+	depth := 0
+	for i := 0; i < k; i++ {
+		it := &items[i]
+		switch it.kind {
+		case dPush:
+			depth++
+			for _, f := range it.filters {
+				if f.Kind == css.FilterBlur || f.Kind == css.FilterDropShadow {
+					return 0, false
+				}
+			}
+		case dPop:
+			depth--
+		case dCanvas:
+			if fixedBackground(it.bgBox) {
+				return 0, false
+			}
+		case dBox:
+			if fixedBackground(it.box) {
+				return 0, false
+			}
+		case dInlineBox:
+			if fixedBackground(it.box) {
+				return 0, false
+			}
+		}
+	}
+	if depth != 0 {
+		return 0, false
+	}
+	for i := k; i < len(items); i++ {
+		it := &items[i]
+		if it.kind == dPop {
+			continue
+		}
+		if !spViewportDependent(it.sp) && !clipViewportDependent(it.clip) {
+			return 0, false
+		}
+	}
+	return k, true
+}
+
+func fixedBackground(b *Box) bool {
+	if b == nil || b.Style == nil {
+		return false
+	}
+	for _, a := range b.Style.BackgroundAttachment {
+		if a == css.BackgroundAttachmentFixed {
+			return true
+		}
+	}
+	return false
+}
+
+// spViewportDependent reports whether the world matrix of sp depends on
+// the viewport scroll offset.
+func spViewportDependent(sp *spatial) bool {
+	for s, n := sp, 0; s != nil && n < 10000; s, n = s.parent, n+1 {
+		switch s.kind {
+		case spFixed:
+			return true
+		case spSticky:
+			if stickyScroller(s.box) == nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func clipViewportDependent(c *clipNode) bool {
+	for x, n := c, 0; x != nil && n < 10000; x, n = x.parent, n+1 {
+		if spViewportDependent(x.sp) {
+			return true
+		}
+	}
+	return false
+}
+
+// stickyScroller returns the scroll container a sticky box sticks in (nil:
+// the viewport), as in stickyOffset.
+func stickyScroller(b *Box) *Box {
+	if b == nil {
+		return nil
+	}
+	for p := b.Parent; p != nil; p = p.Parent {
+		if p.isScrollContainer() && p.Parent != nil {
+			return p
+		}
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// band hashes
+
+// BandMargin is how far (CSS px) beyond its band an item may be and still
+// be painted into it: PaintScrollLayer for band i must be called with the
+// band rectangle grown by BandMargin vertically so that painting and
+// hashing agree on which items touch a band.
+const BandMargin = 64
+
+// BandHashes returns one hash per band of the scrolling layer; band i
+// covers document y in [i*bandHeight, (i+1)*bandHeight). An item belongs to
+// every band its ink rectangle (grown by BandMargin) intersects. Bands
+// beyond the document get no entry. Returns nil when ScrollLayerSplit is
+// false.
+func (t *Tree) BandHashes(bandHeight float64) []uint64 {
+	if _, ok := t.layerSplit(); !ok || !(bandHeight >= 1) {
+		return nil
+	}
+	_, dh := t.DocumentSize()
+	n := int(math.Ceil(math.Max(dh, t.vp.H)/bandHeight)) + 1
+	if n > 1<<16 {
+		n = 1 << 16
+	}
+	bands := make([]int, n)
+	for i := range bands {
+		bands[i] = i
+	}
+	return t.BandHashesFor(bandHeight, bands)
+}
+
+// BandHashesFor is BandHashes for the listed bands only (out[i] is the
+// hash of band bands[i]); items outside them are not hashed, so the cost
+// is proportional to the content of those bands. Returns nil when
+// ScrollLayerSplit is false.
+func (t *Tree) BandHashesFor(bandHeight float64, bands []int) []uint64 {
+	k, ok := t.layerSplit()
+	if !ok || !(bandHeight >= 1) {
+		return nil
+	}
+	t.paintGen++
+	gen := t.paintGen
+	if t.styleHashes == nil {
+		t.styleHashes = map[*css.ComputedStyle]uint64{}
+	}
+	hs := make([]hasher, len(bands))
+	slot := make(map[int][]int, len(bands))
+	minB, maxB := math.MaxInt, math.MinInt
+	for i, b := range bands {
+		hs[i].reset()
+		slot[b] = append(slot[b], i)
+		minB, maxB = min(minB, b), max(maxB, b)
+	}
+	if len(bands) == 0 {
+		return nil
+	}
+	var ih hasher
+	// effect stack: hash of the open groups
+	stack := []uint64{0}
+	items := t.dl.items[:k]
+	for i := range items {
+		it := &items[i]
+		switch it.kind {
+		case dHit:
+			continue
+		case dPop:
+			if len(stack) > 1 {
+				stack = stack[:len(stack)-1]
+			}
+			continue
+		case dPush:
+			ih.reset()
+			ih.wu(stack[len(stack)-1])
+			t.hashItem(&ih, it, gen)
+			stack = append(stack, ih.Sum64())
+			continue
+		}
+		lo, hi := minB, maxB
+		if it.kind != dCanvas {
+			r := it.rect
+			m := inkMargin(it) + BandMargin
+			r = geom.Rect{Min: geom.Pt(r.Min.X-m, r.Min.Y-m), Max: geom.Pt(r.Max.X+m, r.Max.Y+m)}
+			d := it.sp.worldMatrix(gen).TransformRect(r)
+			if finiteRect(d) {
+				lo = max(lo, int(math.Max(math.Floor(d.Min.Y/bandHeight), -1<<40)))
+				hi = min(hi, int(math.Min(math.Floor(d.Max.Y/bandHeight), 1<<40)))
+			}
+		}
+		if lo > hi {
+			continue
+		}
+		var v uint64
+		hashed := false
+		visit := func(b int) {
+			for _, si := range slot[b] {
+				if !hashed {
+					ih.reset()
+					ih.wu(stack[len(stack)-1])
+					t.hashItem(&ih, it, gen)
+					v, hashed = ih.Sum64(), true
+				}
+				hs[si].wu(v)
+			}
+		}
+		if hi-lo < 2*len(bands) {
+			for b := lo; b <= hi; b++ {
+				visit(b)
+			}
+		} else {
+			for b := range slot {
+				if b >= lo && b <= hi {
+					visit(b)
+				}
+			}
+		}
+	}
+	out := make([]uint64, len(bands))
+	for i := range hs {
+		out[i] = hs[i].Sum64()
+	}
+	return out
+}
+
+// VolatileRects returns the document rectangles of scrolling-layer items
+// whose painting reads state outside the layout tree that can change
+// without a relayout: canvas bitmaps, frame documents and form control
+// values.
+func (t *Tree) VolatileRects() []geom.Rect {
+	k, ok := t.layerSplit()
+	if !ok {
+		return nil
+	}
+	t.paintGen++
+	gen := t.paintGen
+	var out []geom.Rect
+	for i := range t.dl.items[:k] {
+		it := &t.dl.items[i]
+		if !volatileItem(it) {
+			continue
+		}
+		r := it.rect
+		m := inkMargin(it)
+		r = geom.Rect{Min: geom.Pt(r.Min.X-m, r.Min.Y-m), Max: geom.Pt(r.Max.X+m, r.Max.Y+m)}
+		out = append(out, it.sp.worldMatrix(gen).TransformRect(r))
+	}
+	return out
+}
+
+// volatileItem reports items painting state read at paint time.
+func volatileItem(it *ditem) bool {
+	b := it.box
+	if b == nil {
+		return false
+	}
+	switch it.kind {
+	case dReplaced, dBox:
+		if b.repl == nil {
+			return false
+		}
+		switch b.repl.kind {
+		case replImage, replVideo, replAudio:
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+// nonceItem reports items whose painting reads DOM state outside the box
+// tree (inline SVG content, SVG clip/mask references): their hash changes
+// with every layout.
+func nonceItem(it *ditem) bool {
+	if volatileItem(it) {
+		return true
+	}
+	if it.kind == dPush && it.mask {
+		return true
+	}
+	return false
+}
+
+var treeNonce atomic.Uint64
+
+func (t *Tree) hashItem(h *hasher, it *ditem, gen int) {
+	h.wb(byte(it.kind))
+	writeMatrix(h, it.sp.worldMatrix(gen))
+	writeRect(h, it.rect)
+	for c, n := it.clip, 0; c != nil && n < 256; c, n = c.parent, n+1 {
+		h.wb(0xc1)
+		writeMatrix(h, c.sp.worldMatrix(gen))
+		writeRect(h, c.rect)
+		for _, p := range c.radii {
+			writeF(h, p.X)
+			writeF(h, p.Y)
+		}
+		if c.path != nil {
+			h.wb(1)
+			h.wb(byte(c.rule))
+		}
+	}
+	if nonceItem(it) {
+		if t.nonce == 0 {
+			t.nonce = treeNonce.Add(1)
+		}
+		h.wu(t.nonce)
+	}
+	writeF(h, it.opacity)
+	h.wb(byte(it.blend))
+	if it.mask {
+		h.wb(1)
+	}
+	if len(it.filters) > 0 {
+		hashReflect(h, reflect.ValueOf(it.filters), 0)
+	}
+	writeF(h, it.ox)
+	writeF(h, it.oy)
+	if it.bgBox != nil {
+		h.wb(2)
+		h.wu(t.styleHash(it.bgBox.Style))
+	}
+	if it.kind == dCanvas && t.Root != nil {
+		r := t.Root
+		writeRect(h, borderRect(r))
+		writeEdges(h, r.border)
+		writeEdges(h, r.padding)
+		h.wu(t.styleHash(r.Style))
+	}
+	if b := it.box; b != nil {
+		t.hashBox(h, b)
+	}
+	if fr := it.fr; fr != nil {
+		t.hashFrag(h, fr)
+	}
+}
+
+func (t *Tree) hashBox(h *hasher, b *Box) {
+	h.wb(byte(b.kind))
+	h.wb(byte(b.pseudo))
+	h.wu(t.styleHash(b.Style))
+	writeF(h, b.W)
+	writeF(h, b.H)
+	writeEdges(h, b.border)
+	writeEdges(h, b.padding)
+	writeF(h, b.scrollX)
+	writeF(h, b.scrollY)
+	writeF(h, b.scrollW)
+	writeF(h, b.scrollH)
+	writeF(h, b.sbW)
+	writeF(h, b.sbH)
+	if b.collapsedBorder {
+		h.wb(1)
+	}
+	if r := b.repl; r != nil {
+		h.wb(byte(r.kind))
+		h.ws(r.url)
+		h.ws(r.alt)
+		h.ws(r.label)
+		if r.img != nil {
+			h.wu(identity(r.img))
+		}
+		if r.svgDoc != nil {
+			h.wu(uint64(reflect.ValueOf(r.svgDoc).Pointer()))
+		}
+		writeF(h, r.natW)
+		writeF(h, r.natH)
+		if r.broken {
+			h.wb(1)
+		}
+		if r.isPlace {
+			h.wb(1)
+		}
+	}
+	if tr := b.tableRes; tr != nil {
+		for _, s := range tr.res.Borders {
+			writeF(h, s.X0)
+			writeF(h, s.Y0)
+			writeF(h, s.X1)
+			writeF(h, s.Y1)
+			writeF(h, s.Width)
+			h.wb(byte(s.Style))
+			writeColor(h, s.Color)
+		}
+	}
+	if b.Node != nil && b.kind != kindText {
+		// generated content and form controls read attributes at paint time
+		h.wu(uint64(reflect.ValueOf(b.Node).Pointer()))
+	}
+}
+
+func (t *Tree) hashFrag(h *hasher, fr *frag) {
+	h.wb(byte(fr.kind))
+	writeF(h, fr.x)
+	writeF(h, fr.y)
+	writeF(h, fr.w)
+	writeF(h, fr.h)
+	writeF(h, fr.baseline)
+	if fr.startEdge {
+		h.wb(1)
+	}
+	if fr.endEdge {
+		h.wb(2)
+	}
+	h.wb(fr.level)
+	h.ws(fr.gen)
+	if fr.style != nil {
+		h.wu(t.styleHash(fr.style))
+	}
+	writeFont(h, fr.font)
+	var last any
+	for i := range fr.glyphs {
+		g := &fr.glyphs[i]
+		if g.Face != last {
+			last = g.Face
+			h.wu(identity(g.Face))
+		}
+		h.wu(uint64(g.ID))
+		writeF(h, g.Size)
+		writeF(h, g.X)
+		writeF(h, g.Y)
+		writeF(h, g.Advance)
+	}
+	for _, d := range fr.decos {
+		h.wu(uint64(d.line))
+		h.wb(byte(d.style))
+		writeColor(h, d.color)
+		writeF(h, d.thickness)
+		writeF(h, d.offset)
+		writeF(h, d.baseline)
+		writeFont(h, d.font)
+	}
+}
+
+func writeFont(h *hasher, f *fontInfo) {
+	if f == nil {
+		h.wb(0)
+		return
+	}
+	h.wu(identity(f.face))
+	writeF(h, f.size)
+	writeF(h, f.ascent)
+	writeF(h, f.descent)
+}
+
+// identity returns a pointer identity for interface values holding
+// pointers (faces, images), 0 otherwise.
+func identity(v any) uint64 {
+	if v == nil {
+		return 0
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan, reflect.UnsafePointer:
+		return uint64(rv.Pointer())
+	}
+	return 0
+}
+
+func (t *Tree) styleHash(cs *css.ComputedStyle) uint64 {
+	if cs == nil {
+		return 0
+	}
+	if v, ok := t.styleHashes[cs]; ok {
+		return v
+	}
+	var h hasher
+	h.reset()
+	plan := stylePlan()
+	v0 := reflect.ValueOf(cs).Elem()
+	for _, path := range plan {
+		f := v0.Field(path[0]).Field(path[1])
+		hashReflect(&h, f, 2)
+	}
+	v := h.Sum64()
+	t.styleHashes[cs] = v
+	return v
+}
+
+// geometryOnly lists computed style properties whose effect on painting is
+// fully captured by the box geometry, the glyphs, the spatial/clip nodes
+// or the display item order, which are hashed separately; style hashes
+// skip them (they are most of the struct).
+var geometryOnly = map[string]bool{
+	// fonts and text layout: glyph faces, IDs and positions are hashed
+	"FontFamily": true, "FontSize": true, "FontWeight": true, "FontStyle": true, "FontStretch": true,
+	"FontVariantCaps": true, "FontVariantNumeric": true, "FontVariantLigatures": true,
+	"FontVariantEastAsian": true, "FontVariantPosition": true, "FontFeatureSettings": true,
+	"FontVariationSettings": true, "FontKerning": true, "FontOpticalSizing": true,
+	"FontSizeAdjust": true, "FontSynthesis": true, "LineHeight": true,
+	"TextAlign": true, "TextAlignLast": true, "TextJustify": true, "TextIndent": true,
+	"TextTransform": true, "WhiteSpaceCollapse": true, "TextWrapMode": true, "TextWrapStyle": true,
+	"WordBreak": true, "OverflowWrap": true, "LineBreak": true, "Hyphens": true,
+	"LetterSpacing": true, "WordSpacing": true, "TabSize": true, "Quotes": true,
+	"BorderSpacing": true, "CaptionSide": true, "Orphans": true, "Widows": true,
+	"Cursor": true, "PointerEvents": true,
+	// box geometry
+	"Display": true, "Position": true, "Float": true, "Clear": true, "BoxSizing": true,
+	"Width": true, "Height": true, "MinWidth": true, "MinHeight": true, "MaxWidth": true, "MaxHeight": true,
+	"MarginTop": true, "MarginRight": true, "MarginBottom": true, "MarginLeft": true,
+	"PaddingTop": true, "PaddingRight": true, "PaddingBottom": true, "PaddingLeft": true,
+	"Top": true, "Right": true, "Bottom": true, "Left": true, "ZIndex": true,
+	"FlexDirection": true, "FlexWrap": true, "FlexGrow": true, "FlexShrink": true, "FlexBasis": true,
+	"Order": true, "AlignContent": true, "AlignItems": true, "AlignSelf": true,
+	"JustifyContent": true, "JustifyItems": true, "JustifySelf": true, "RowGap": true, "ColumnGap": true,
+	"GridTemplateColumns": true, "GridTemplateRows": true, "GridTemplateAreas": true,
+	"GridAutoColumns": true, "GridAutoRows": true, "GridAutoFlow": true,
+	"GridRowStart": true, "GridRowEnd": true, "GridColumnStart": true, "GridColumnEnd": true,
+	"TableLayout": true, "CounterReset": true, "CounterIncrement": true, "CounterSet": true,
+	"TransitionProperty": true, "TransitionDuration": true, "TransitionTimingFunction": true,
+	"TransitionDelay": true, "TransitionBehavior": true,
+	"AnimationName": true, "AnimationDuration": true, "AnimationTimingFunction": true,
+	"AnimationDelay": true, "AnimationIterationCount": true, "AnimationDirection": true,
+	"AnimationFillMode": true, "AnimationPlayState": true,
+	"WillChange": true, "ContainerType": true, "ContainerName": true,
+	"ColumnCount": true, "ColumnWidth": true, "ColumnFill": true, "ColumnSpan": true,
+	"TouchAction": true, "ScrollBehavior": true, "OverscrollBehaviorX": true, "OverscrollBehaviorY": true,
+	"AspectRatio": true, "BreakBefore": true, "BreakAfter": true, "BreakInside": true,
+	"LineClamp": true, "BoxOrient": true, "BoxAlign": true, "BoxPack": true,
+	"ShapeOutside": true, "ShapeMargin": true, "VerticalAlign": true,
+}
+
+var (
+	stylePlanOnce sync.Once
+	stylePlanIdx  [][2]int
+)
+
+// stylePlan returns the (group, field) indices of the ComputedStyle fields
+// hashed by styleHash.
+func stylePlan() [][2]int {
+	stylePlanOnce.Do(func() {
+		t := reflect.TypeOf(css.ComputedStyle{})
+		for g := 0; g < t.NumField(); g++ {
+			gt := t.Field(g).Type
+			if gt.Kind() != reflect.Struct {
+				continue // Custom (substituted already)
+			}
+			for f := 0; f < gt.NumField(); f++ {
+				if !geometryOnly[gt.Field(f).Name] {
+					stylePlanIdx = append(stylePlanIdx, [2]int{g, f})
+				}
+			}
+		}
+	})
+	return stylePlanIdx
+}
+
+// hashReflect hashes a value structurally. Maps (custom properties, already
+// substituted) and functions are skipped; pointers are followed to a
+// bounded depth.
+func hashReflect(h *hasher, v reflect.Value, depth int) {
+	if depth > 12 {
+		return
+	}
+	switch v.Kind() {
+	case reflect.Bool:
+		if v.Bool() {
+			h.wb(1)
+		} else {
+			h.wb(0)
+		}
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		h.wu(uint64(v.Int()))
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		h.wu(v.Uint())
+	case reflect.Float32, reflect.Float64:
+		writeF(h, v.Float())
+	case reflect.String:
+		h.wu(uint64(v.Len()))
+		h.ws(v.String())
+	case reflect.Slice:
+		if v.IsNil() {
+			h.wb(0xfe)
+			return
+		}
+		n := v.Len()
+		h.wu(uint64(n))
+		if v.Type().Elem().Kind() == reflect.Uint8 {
+			h.ws(string(v.Bytes()))
+			return
+		}
+		for i := 0; i < n; i++ {
+			hashReflect(h, v.Index(i), depth+1)
+		}
+	case reflect.Array:
+		for i := 0; i < v.Len(); i++ {
+			hashReflect(h, v.Index(i), depth+1)
+		}
+	case reflect.Struct:
+		for i := 0; i < v.NumField(); i++ {
+			hashReflect(h, v.Field(i), depth+1)
+		}
+	case reflect.Pointer:
+		if v.IsNil() {
+			h.wb(0xfd)
+			return
+		}
+		hashReflect(h, v.Elem(), depth+1)
+	case reflect.Interface:
+		if v.IsNil() {
+			h.wb(0xfc)
+			return
+		}
+		e := v.Elem()
+		h.ws(e.Type().String())
+		hashReflect(h, e, depth+1)
+	}
+}
+
+func writeF(h *hasher, f float64) { h.wu(math.Float64bits(f)) }
+
+func writeRect(h *hasher, r geom.Rect) {
+	writeF(h, r.Min.X)
+	writeF(h, r.Min.Y)
+	writeF(h, r.Max.X)
+	writeF(h, r.Max.Y)
+}
+
+func writeMatrix(h *hasher, m geom.Matrix) {
+	writeF(h, m.A)
+	writeF(h, m.B)
+	writeF(h, m.C)
+	writeF(h, m.D)
+	writeF(h, m.E)
+	writeF(h, m.F)
+}
+
+func writeEdges(h *hasher, e fc.Edges) {
+	writeF(h, e.Top)
+	writeF(h, e.Right)
+	writeF(h, e.Bottom)
+	writeF(h, e.Left)
+}
+
+// hasher is a small non-cryptographic 64-bit hash over words.
+type hasher struct{ v uint64 }
+
+func (h *hasher) reset() { h.v = 0x9e3779b97f4a7c15 }
+
+func (h *hasher) wu(x uint64) {
+	h.v ^= x
+	h.v *= 0xff51afd7ed558ccd
+	h.v ^= h.v >> 29
+}
+
+func (h *hasher) wb(b byte) { h.wu(uint64(b) | 0x100) }
+
+func (h *hasher) ws(s string) {
+	h.wu(uint64(len(s)))
+	for len(s) >= 8 {
+		h.wu(uint64(s[0]) | uint64(s[1])<<8 | uint64(s[2])<<16 | uint64(s[3])<<24 |
+			uint64(s[4])<<32 | uint64(s[5])<<40 | uint64(s[6])<<48 | uint64(s[7])<<56)
+		s = s[8:]
+	}
+	var x uint64
+	for i := 0; i < len(s); i++ {
+		x |= uint64(s[i]) << (8 * i)
+	}
+	h.wu(x)
+}
+
+func (h *hasher) Sum64() uint64 {
+	v := h.v
+	v ^= v >> 33
+	v *= 0xc4ceb9fe1a85ec53
+	v ^= v >> 33
+	return v
+}
+
+func writeColor(h *hasher, c css.Color) {
+	h.wb(c.R)
+	h.wb(c.G)
+	h.wb(c.B)
+	h.wb(c.A)
+}

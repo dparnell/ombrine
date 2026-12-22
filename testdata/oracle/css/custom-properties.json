@@ -1,0 +1,26 @@
+{
+  "title": "custom properties, fallback and calc",
+  "source": "top-site reduction: google theme tokens reduction, rewritten",
+  "probes": [
+    {
+      "css": "#a",
+      "prop": "color"
+    },
+    {
+      "css": "#b",
+      "prop": "color"
+    },
+    {
+      "css": "#b",
+      "prop": "padding-left"
+    },
+    {
+      "css": "#c",
+      "prop": "color"
+    },
+    {
+      "css": "#c",
+      "prop": "margin-left"
+    }
+  ]
+}

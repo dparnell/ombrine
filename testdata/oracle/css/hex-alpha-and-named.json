@@ -1,0 +1,17 @@
+{
+  "title": "hex colours with alpha and named colours",
+  "probes": [
+    {
+      "css": "#a",
+      "prop": "color"
+    },
+    {
+      "css": "#b",
+      "prop": "color"
+    },
+    {
+      "css": "#c",
+      "prop": "color"
+    }
+  ]
+}

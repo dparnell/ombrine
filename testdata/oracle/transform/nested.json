@@ -1,0 +1,11 @@
+{
+  "title": "nested transforms compose",
+  "probes": [
+    {
+      "layout": "#p"
+    },
+    {
+      "layout": "#c"
+    }
+  ]
+}

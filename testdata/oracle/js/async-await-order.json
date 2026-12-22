@@ -1,0 +1,9 @@
+{
+  "title": "async function / await interleaving",
+  "wait": "window.log.indexOf('done')>=0",
+  "probes": [
+    {
+      "js": "window.log"
+    }
+  ]
+}

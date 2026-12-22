@@ -1,0 +1,25 @@
+{
+  "title": "box-shadow and border-radius",
+  "probes": [
+    {
+      "css": "#a",
+      "prop": "box-shadow"
+    },
+    {
+      "css": "#a",
+      "prop": "border-top-left-radius"
+    },
+    {
+      "css": "#a",
+      "prop": "border-top-right-radius"
+    },
+    {
+      "css": "#a",
+      "prop": "outline-color"
+    },
+    {
+      "css": "#a",
+      "prop": "outline-width"
+    }
+  ]
+}

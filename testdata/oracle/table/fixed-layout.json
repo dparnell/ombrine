@@ -1,0 +1,17 @@
+{
+  "title": "fixed table layout distributes remaining width",
+  "probes": [
+    {
+      "layout": "#t"
+    },
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#c"
+    }
+  ]
+}

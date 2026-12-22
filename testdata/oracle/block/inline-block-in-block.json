@@ -1,0 +1,14 @@
+{
+  "title": "inline-blocks wrap to a new line when they do not fit",
+  "probes": [
+    {
+      "layout": "#p"
+    },
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    }
+  ]
+}

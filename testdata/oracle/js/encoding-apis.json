@@ -1,0 +1,8 @@
+{
+  "title": "TextEncoder/Decoder, base64, structuredClone",
+  "probes": [
+    {
+      "js": "(function(){var enc=new TextEncoder().encode('é€');return [Array.from(enc),new TextDecoder().decode(enc),btoa('hi!'),atob('aGkh'),(function(){try{btoa('é€')}catch(e){return e.name}})(),escape('a b'),structuredClone({a:[1,{b:new Date(0)}]}).a[1].b.getTime()];})()"
+    }
+  ]
+}

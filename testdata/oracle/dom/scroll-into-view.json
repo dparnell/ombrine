@@ -1,0 +1,8 @@
+{
+  "title": "scrollIntoView aligns the element to the top",
+  "probes": [
+    {
+      "js": "(function(){document.getElementById('t').scrollIntoView();return [Math.round(scrollY),Math.round(document.getElementById('t').getBoundingClientRect().top)]})()"
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "title": "last child's bottom margin collapses out of an auto-height parent",
+  "probes": [
+    {
+      "layout": "#p"
+    },
+    {
+      "layout": "#c1"
+    },
+    {
+      "layout": "#c2"
+    },
+    {
+      "layout": "#n"
+    }
+  ]
+}

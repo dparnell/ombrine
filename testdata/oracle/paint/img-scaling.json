@@ -1,0 +1,23 @@
+{
+  "title": "PNG image natural, attribute-scaled and object-fit:contain",
+  "probes": [
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        120,
+        160
+      ]
+    },
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "js": "(function(i){return [i.naturalWidth,i.naturalHeight,i.complete,i.width]})(document.getElementById('c'))"
+    }
+  ]
+}

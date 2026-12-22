@@ -1,0 +1,14 @@
+{
+  "title": "stroke widths, joins, caps and dashes",
+  "probes": [
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        200,
+        150
+      ]
+    }
+  ]
+}

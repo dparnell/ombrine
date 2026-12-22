@@ -39,9 +39,10 @@ All of these are configurable through `ParseOptions.Limits` and
   either. `<image>` → `<img>` is kept, since sites depend on it.
 
 ## Not implemented
-- Declarative shadow DOM (`<template shadowrootmode>`): it is parsed as a
-  plain template. Template `for` patching and template content namespaces
-  are ignored as well.
+- Template `for` patching and template content namespaces are ignored.
+  (Declarative shadow DOM is implemented: the document parser and
+  `SetHTMLUnsafe`/`ParseHTMLUnsafe` attach shadow roots; `innerHTML` and
+  `ParseFragment` keep `<template shadowrootmode>` as a plain template.)
 - Encoding sniffing/decoding is netload's job: input must be UTF-8. Invalid
   UTF-8 becomes U+FFFD. `<meta charset>` reparsing isn't supported.
 - Speculative parsing / preload scanner.

@@ -1,0 +1,9 @@
+{
+  "title": "MutationObserver records are delivered as a microtask",
+  "wait": "window.mo!==null",
+  "probes": [
+    {
+      "js": "window.mo"
+    }
+  ]
+}

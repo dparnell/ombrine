@@ -78,6 +78,10 @@ type Host struct {
 	Dialogs     []string
 	DialogFunc  func(kind, msg, def string) (string, bool)
 	Images      map[*dom.Node]image.Image
+	// CleanImages records image provenance (webapi.ImageProvenancer):
+	// true for an image whose bytes passed a CORS check. Images without
+	// an entry are judged by their src URL (same-origin or data:).
+	CleanImages map[*dom.Node]bool
 	Local       *MemStorage
 	Session     *MemStorage
 	// EchoConsole prints console output to the test log.
@@ -293,6 +297,12 @@ func (h *Host) PostTask(source string, fn func()) {
 }
 
 func (h *Host) ImageFor(n *dom.Node) image.Image { return h.Images[n] }
+
+// ImageOriginClean implements webapi.ImageProvenancer from CleanImages.
+func (h *Host) ImageOriginClean(n *dom.Node) (clean, known bool) {
+	v, ok := h.CleanImages[n]
+	return v, ok
+}
 
 func (h *Host) Storage(session bool) webapi.Storage {
 	if session {

@@ -1,0 +1,8 @@
+{
+  "title": "content inside a table is foster-parented before it",
+  "probes": [
+    {
+      "js": "[document.body.firstElementChild.tagName, document.body.innerHTML.replace(/\\s+/g,' ').slice(0,80)]"
+    }
+  ]
+}

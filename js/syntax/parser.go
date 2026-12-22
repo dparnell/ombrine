@@ -44,6 +44,7 @@ type fnState struct {
 	staticBlock      bool
 	// position of first yield/await expression seen (for param checks)
 	awaitPos, yieldPos int
+	awaitIdent         int  // 1 + position of the first `await` used as an identifier (0: none)
 	sawAwait           bool // an await expression or for-await occurred directly in this function
 }
 
@@ -354,6 +355,9 @@ func (f *fnState) inFuncNonArrowWithinField() bool { return false }
 func (p *Parser) parseBindingIdent() *Identifier {
 	t := p.tok
 	p.checkIdentName(t, true)
+	if t.Kw == KwAwait && p.fn.awaitIdent == 0 {
+		p.fn.awaitIdent = t.Pos + 1
+	}
 	p.next()
 	return &Identifier{Span: Span{t.Pos, t.End}, Name: t.Value}
 }
@@ -361,8 +365,9 @@ func (p *Parser) parseBindingIdent() *Identifier {
 func (p *Parser) parseIdentRef() *Identifier {
 	t := p.tok
 	p.checkIdentName(t, false)
-	if t.Kw == KwAwait && !p.fn.async {
-		// fine as identifier in scripts
+	if t.Kw == KwAwait && p.fn.awaitIdent == 0 {
+		// fine as identifier in scripts, but not in async arrow parameters
+		p.fn.awaitIdent = t.Pos + 1
 	}
 	p.next()
 	return &Identifier{Span: Span{t.Pos, t.End}, Name: t.Value}
@@ -659,6 +664,7 @@ func (p *Parser) parseStatement() Stmt {
 			obj := p.parseExpressionIn()
 			p.expectP(PRParen)
 			body := p.parseStatement()
+			p.checkNoLabelledFunction(body)
 			return &WithStmt{Span: p.span(start), Object: obj, Body: body}
 		case KwDebugger:
 			p.next()
@@ -692,6 +698,12 @@ func (p *Parser) parseStatement() Stmt {
 				return p.parseLabeled()
 			}
 		}
+	} else if p.tok.Type == TName && p.tok.Escaped {
+		// an escaped identifier label (checkIdentName rejects escaped
+		// reserved words)
+		if nt := p.peek(); nt.Type == TPunct && nt.P == PColon {
+			return p.parseLabeled()
+		}
 	}
 	// expression statement
 	x := p.parseExpressionIn()
@@ -702,7 +714,9 @@ func (p *Parser) parseStatement() Stmt {
 func (p *Parser) parseLabeled() Stmt {
 	start := p.tok.Pos
 	t := p.tok
-	p.checkIdentName(t, false)
+	if t.Kw != KwArguments { // a label named arguments is not a reference to it
+		p.checkIdentName(t, false)
+	}
 	name := t.Value
 	p.next()
 	p.expectP(PColon)
@@ -755,7 +769,24 @@ func (p *Parser) parseLoopBody() Stmt {
 	s := p.parseStatement()
 	p.fn.loopDepth--
 	p.fn.breakDepth--
+	p.checkNoLabelledFunction(s)
 	return s
+}
+
+// checkNoLabelledFunction rejects a labelled function declaration as the
+// body of an if, with or iteration statement (it is only allowed where a
+// declaration could appear).
+func (p *Parser) checkNoLabelledFunction(s Stmt) {
+	for i := 0; i < 1<<20; i++ {
+		l, ok := s.(*LabeledStmt)
+		if !ok {
+			return
+		}
+		if _, ok := l.Body.(*FunctionDecl); ok {
+			p.errorf(l.Body.Pos(), "In this context, a labelled function declaration is not allowed")
+		}
+		s = l.Body
+	}
 }
 
 func (p *Parser) parseBlock() *BlockStmt {
@@ -772,18 +803,37 @@ func (p *Parser) parseBlock() *BlockStmt {
 	return &BlockStmt{Span: p.span(start), Body: body}
 }
 
+// parseIf parses an if statement. else-if chains are parsed in a loop
+// (generated code can chain thousands of them); their length does not
+// count as nesting.
 func (p *Parser) parseIf() Stmt {
-	start := p.tok.Pos
-	p.next()
-	p.expectP(PLParen)
-	test := p.parseExpressionIn()
-	p.expectP(PRParen)
-	then := p.parseIfBody()
-	var els Stmt
-	if p.eatKw(KwElse) {
-		els = p.parseIfBody()
+	var chain []*IfStmt
+	for {
+		start := p.tok.Pos
+		p.next()
+		p.expectP(PLParen)
+		test := p.parseExpressionIn()
+		p.expectP(PRParen)
+		then := p.parseIfBody()
+		n := &IfStmt{Span: Span{Start: start}, Test: test, Then: then}
+		if len(chain) > 0 {
+			chain[len(chain)-1].Else = n
+		}
+		chain = append(chain, n)
+		if !p.eatKw(KwElse) {
+			break
+		}
+		if p.isKw(KwIf) && !p.tok.Escaped {
+			p.src.Poll()
+			continue
+		}
+		n.Else = p.parseIfBody()
+		break
 	}
-	return &IfStmt{Span: p.span(start), Test: test, Then: then, Else: els}
+	for _, n := range chain {
+		n.End = p.prevEnd
+	}
+	return chain[0]
 }
 
 func (p *Parser) parseIfBody() Stmt {
@@ -795,7 +845,9 @@ func (p *Parser) parseIfBody() Stmt {
 		fs := p.parseFunctionDecl(false, p.tok.Pos)
 		return &BlockStmt{Span: Span{fs.Pos(), p.prevEnd}, Body: []Stmt{fs}}
 	}
-	return p.parseStatement()
+	st := p.parseStatement()
+	p.checkNoLabelledFunction(st)
+	return st
 }
 
 func (p *Parser) parseFor() Stmt {
@@ -951,6 +1003,16 @@ func (p *Parser) parseTry() Stmt {
 				names[id.Name] = true
 			})
 			for _, s := range t.Handler.Body {
+				var cn *Identifier
+				switch d := s.(type) {
+				case *FunctionDecl:
+					cn = d.Func.Name
+				case *ClassDecl:
+					cn = d.Class.Name
+				}
+				if cn != nil && names[cn.Name] {
+					p.errorf(cn.Start, "Identifier '%s' has already been declared", cn.Name)
+				}
 				if vd, ok := s.(*VarDecl); ok && vd.Kind != "var" {
 					for _, d := range vd.Decls {
 						BoundNames(d.Target, func(id *Identifier) {
@@ -1280,6 +1342,9 @@ func (p *Parser) parseObjectBindingPattern() Pattern {
 		}
 		ps := p.tok.Pos
 		keyTok := p.tok
+		if keyTok.Type == TPrivateName {
+			p.unexpected()
+		}
 		key, computed := p.parsePropertyKey()
 		var val Pattern
 		if p.eatP(PColon) {
@@ -1443,11 +1508,35 @@ func (p *Parser) parseAssign(ref *coverRef) Expr {
 	if ownRef {
 		ref = &coverRef{initPos: -1}
 	}
+	savedA, savedY, savedAI := p.fn.awaitPos, p.fn.yieldPos, p.fn.awaitIdent
+	p.fn.awaitPos, p.fn.yieldPos, p.fn.awaitIdent = -1, -1, 0
 	left := p.parseConditional(ref)
+	innerA, innerY, innerAI := p.fn.awaitPos, p.fn.yieldPos, p.fn.awaitIdent
+	if savedA >= 0 || innerA < 0 {
+		p.fn.awaitPos = savedA
+	}
+	if savedY >= 0 || innerY < 0 {
+		p.fn.yieldPos = savedY
+	}
+	if savedAI > 0 || innerAI == 0 {
+		p.fn.awaitIdent = savedAI
+	}
+	arrowParamsCheck := func(async bool) {
+		if innerA >= 0 {
+			p.errorf(innerA, "Illegal await-expression in formal parameters of arrow function")
+		}
+		if innerY >= 0 {
+			p.errorf(innerY, "Yield expression not allowed in formal parameter")
+		}
+		if async && innerAI > 0 {
+			p.errorf(innerAI-1, "'await' is not a valid identifier in async arrow parameters")
+		}
+	}
 	if cp, ok := left.(*coverParams); ok {
 		if !p.isP(PArrow) || p.tok.NewlineBefore {
 			p.unexpected()
 		}
+		arrowParamsCheck(false)
 		params := make([]Pattern, len(cp.items))
 		for i, it := range cp.items {
 			params[i] = p.toBindingElement(it)
@@ -1458,11 +1547,15 @@ func (p *Parser) parseAssign(ref *coverRef) Expr {
 		if call, ok := left.(*CallExpr); ok && !p.tok.NewlineBefore {
 			if id, ok := call.Callee.(*Identifier); ok && id.Name == "async" && !p.parens[call] && t.Type == TName && t.Kw == KwAsync && !t.Escaped && id.Start == start && !call.Optional {
 				// async (params) => body
+				if rest := p.src.Text[id.End:]; strings.ContainsAny(rest[:max(strings.IndexByte(rest, '('), 0)], "\n\r\u2028\u2029") {
+					p.errorf(start, "Unexpected line terminator after 'async'")
+				}
+				arrowParamsCheck(true)
 				var params []Pattern
 				var rest Pattern
 				for i, a := range call.Args {
 					if sp, ok := a.(*SpreadElement); ok {
-						if i != len(call.Args)-1 || p.trailingSpread[call] {
+						if i != len(call.Args)-1 || p.trailingSpread[sp] {
 							p.errorf(sp.Start, "Rest parameter must be last formal parameter")
 						}
 						rest = p.toBindingTarget(sp.X)
@@ -1736,9 +1829,8 @@ func (p *Parser) parseUnary(ref *coverRef) Expr {
 				if p.fn.awaitPos < 0 {
 					p.fn.awaitPos = start
 				}
-				if p.fn.classField {
-					p.errorf(start, "Unexpected 'await'")
-				}
+				// (a field initializer itself is never async: an await
+				// seen here belongs to an async arrow nested in it)
 				p.fn.sawAwait = true
 				p.next()
 				x := p.parseUnary(nil)
@@ -1782,7 +1874,11 @@ func (p *Parser) parseArgs() []Expr {
 			s := p.tok.Pos
 			p.next()
 			x := p.parseAssign(nil)
-			args = append(args, &SpreadElement{Span: p.span(s), X: x})
+			sp := &SpreadElement{Span: p.span(s), X: x}
+			args = append(args, sp)
+			if p.isP(PComma) && p.peek().Type == TPunct && p.peek().P == PRParen {
+				p.trailingSpread[sp] = true
+			}
 		} else {
 			args = append(args, p.parseAssign(nil))
 		}
@@ -2268,11 +2364,11 @@ func (p *Parser) parseObjectProperty(ref *coverRef) *Property {
 		if kind == PropSet {
 			fk = FuncSetter
 		}
-		f := p.parseFunctionRest(keyTok.Pos, nil, fk, false, false, true)
+		f := p.parseFunctionRest(start, nil, fk, false, false, true)
 		return &Property{Span: p.span(start), Kind: kind, Key: key, Computed: computed, Value: &FunctionExpr{Span: f.Span, Func: f}}
 	}
 	if p.isP(PLParen) {
-		f := p.parseFunctionRest(keyTok.Pos, nil, FuncMethod, async, gen, true)
+		f := p.parseFunctionRest(start, nil, FuncMethod, async, gen, true)
 		return &Property{Span: p.span(start), Kind: PropMethod, Key: key, Computed: computed, Value: &FunctionExpr{Span: f.Span, Func: f}}
 	}
 	if async || gen {
@@ -2399,7 +2495,7 @@ func (p *Parser) declarePrivate(name string, kind string, static bool, pos int) 
 		k = "static " + kind
 	}
 	if prev, ok := p.cls.declared[name]; ok {
-		if (prev == "get" && kind == "set") || (prev == "set" && kind == "get") ||
+		if (prev == "get" && k == "set") || (prev == "set" && k == "get") ||
 			(prev == "static get" && k == "static set") || (prev == "static set" && k == "static get") {
 			p.cls.declared[name] = "getset"
 			return
@@ -2445,6 +2541,7 @@ func (p *Parser) parseClassMember(c *Class) *ClassMember {
 	}
 	async, gen := false, false
 	kind := MemberMethod
+	mstart := p.tok.Pos // the method's source text starts at its modifiers
 	if p.isKw(KwAsync) {
 		nt := p.peek()
 		if !nt.NewlineBefore && (p.isPropertyKeyStart(nt) || nt.Type == TPunct && nt.P == PStar) {
@@ -2510,7 +2607,7 @@ func (p *Parser) parseClassMember(c *Class) *ClassMember {
 			}
 			p.declarePrivate(pn.Name, k, m.Static, pn.Start)
 		}
-		f := p.parseFunctionRest(keyTok.Pos, nil, fk, async, gen, true)
+		f := p.parseFunctionRest(mstart, nil, fk, async, gen, true)
 		f.Class = c
 		if isCtor {
 			c.Ctor = f

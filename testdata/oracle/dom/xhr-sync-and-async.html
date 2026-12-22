@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>xhr-sync-and-async</title>
+<style>
+html,body{margin:0}body{font:16px/20px "DejaVu Sans",sans-serif;color:#000;background:#fff}
+</style></head>
+<body>
+<script>var x=new XMLHttpRequest();x.open("GET","res-data.txt",false);x.send();window.sync=[x.status,x.readyState,JSON.parse(x.responseText).items.length];window.states=[];var y=new XMLHttpRequest();y.onreadystatechange=function(){states.push(y.readyState)};y.onload=function(){window.asyncDone=[y.status,y.response.length>10]};y.open("GET","res-data.txt");y.send();</script>
+</body></html>

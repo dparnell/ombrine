@@ -1,0 +1,14 @@
+{
+  "title": "child margins collapse through a parent without border/padding",
+  "probes": [
+    {
+      "layout": "#p"
+    },
+    {
+      "layout": "#c"
+    },
+    {
+      "layout": "#q"
+    }
+  ]
+}

@@ -196,6 +196,10 @@ const (
 	opGetImport         // idx nameK : -> value (module import binding)
 	opImportCall        // spec options -> promise
 	opImportMeta        // -> import.meta object
+	opResolveName       // nameK : -> ref (a resolved identifier reference)
+	opGetRef            // nameK : ref -> ref value
+	opPutRef            // nameK strict : ref v -> v
+	opToPropertyKeyObj  // obj key -> obj key' (TypeError first if obj is nullish)
 
 	numOps
 )
@@ -259,6 +263,7 @@ var opInfo = [numOps]opDesc{
 	opDebugger: {"debugger", 0}, opCheckThisInit: {"checkthisinit", 0}, opThrowSuperTwice: {"throwsupertwice", 0},
 	opLoopHint: {"loophint", 0}, opInitFields: {"initfields", 0}, opJumpIfNullishCall: {"jumpifnullishcall", 1},
 	opGetImport: {"getimport", 2}, opImportCall: {"importcall", 0}, opImportMeta: {"importmeta", 0},
+	opResolveName: {"resolvename", 1}, opGetRef: {"getref", 1}, opPutRef: {"putref", 2}, opToPropertyKeyObj: {"topropertykeyobj", 0},
 }
 
 // resume modes
@@ -368,6 +373,8 @@ type FuncCode struct {
 	isMethod      bool // has home object (methods/getters/setters/ctors)
 	needsArgs     bool
 	simpleParams  bool
+	paramsEnd     int32    // pc where parameter initialization ends
+	paramNames    []string // bindings of the parameter scope (non-simple parameters only)
 	isDefaultCtor bool
 	kind          syntax.FuncKind
 	source        *syntax.Source

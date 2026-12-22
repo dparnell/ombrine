@@ -1,0 +1,8 @@
+{
+  "title": "clearance overrides a smaller margin",
+  "probes": [
+    {
+      "layout": "#c"
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "title": "text-align on inline-blocks, start in rtl",
+  "probes": [
+    {
+      "layout": "#l span"
+    },
+    {
+      "layout": "#c span"
+    },
+    {
+      "layout": "#r span"
+    },
+    {
+      "layout": "#e span"
+    }
+  ]
+}

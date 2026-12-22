@@ -1,0 +1,24 @@
+{
+  "title": "fixed backdrop centering a dialog",
+  "source": "top-site pattern reduction (cookie consent dialog pattern), rewritten as original markup",
+  "probes": [
+    {
+      "layout": "#backdrop"
+    },
+    {
+      "layout": "#dialog"
+    },
+    {
+      "hit": [
+        10,
+        10
+      ]
+    },
+    {
+      "hit": [
+        400,
+        400
+      ]
+    }
+  ]
+}

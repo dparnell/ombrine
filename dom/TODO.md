@@ -20,8 +20,14 @@
   `FormOwner()` uses it when there is no `form` attribute.
 
 ## Not implemented / simplified
-- Shadow DOM (no ShadowRoot, slots, or retargeting; `composed` is ignored),
-  custom elements (`:defined` is always true), and declarative shadow roots.
+- Shadow DOM (shadow.go) follows the DOM spec for attachment, slot
+  assignment (named + manual), slotchange signals, event retargeting and
+  composedPath, and focus delegation. Simplified: slot assignment of a
+  whole shadow tree is recomputed on each slot-relevant mutation (no
+  incremental per-slottable bookkeeping); `MaxShadowDepth` (128) caps nested
+  shadow roots (attachShadow throws NotSupportedError beyond it). Custom
+  element state lives in dom (CEState, is value, custom state set), and the
+  reactions themselves are in webapi (`Document.CustomElements` hooks).
 - MutationObserver queuing semantics (microtasks, subtree/attributeFilter
   options). `AddObserver` delivers records synchronously, and webapi has to
   buffer and filter them. Records are only built when an observer exists.
@@ -46,3 +52,18 @@
 - XML documents: `NewXMLDocument` exists, but there is no XML parser or serializer.
 - Pre-insertion validity walks ancestors (O(depth)), as the spec does. It
   has a fast path for inserting leaf nodes.
+
+## Requests for the engine (shadow DOM)
+- Click focus: use `n.ClickFocusTarget()` for the hit node (finds the
+  flat-tree ancestor that is focusable or a delegatesFocus host), and
+  `n.FocusTarget()` for programmatic/keyboard focus.
+- Sequential (Tab) focus navigation should walk the flat tree
+  (`dom.FlatTreeChildren`) and skip delegatesFocus hosts in favor of their
+  delegate. It currently walks the light tree.
+- Trusted UI events created in engine are marked composed by
+  `webapi.Window.DispatchEvent` based on `Event.Interface`; engine should
+  keep setting Interface (MouseEvent/PointerEvent/KeyboardEvent/...).
+- Linked stylesheets inside shadow trees (`<link rel=stylesheet>` in a
+  shadow root) are loaded only if engine's sheet loader walks shadow trees
+  (`style.ShadowRoots(doc)` + `style.ScopeStyleSheetNodes(root)`) and calls
+  `SetLinkedSheet` for them; style picks the result up per scope.

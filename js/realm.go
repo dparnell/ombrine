@@ -55,6 +55,9 @@ func (rt *Runtime) initRealm() {
 	rt.throwTypeErrorFn = rt.newNativeFunc("", 0, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
 		return Undefined, rt.typeError("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them")
 	})
+	// %ThrowTypeError% is frozen: length and name are not configurable
+	rt.throwTypeErrorFn.setOwn(wkey("length"), Int(0), 0)
+	rt.throwTypeErrorFn.setOwn(wkey("name"), wstr(""), 0)
 	rt.throwTypeErrorFn.flags |= ofNonExtensible
 
 	rt.initErrors()
@@ -78,6 +81,7 @@ func (rt *Runtime) initRealm() {
 	rt.initAsyncFromSync()
 	rt.initDate()
 	rt.initTypedArrays()
+	rt.initIntl()
 	rt.initGlobals()
 }
 
@@ -276,7 +280,19 @@ func (rt *Runtime) tickBuilder(i int, b *stringBuilder) error {
 	if b.len() > MaxStringLength {
 		return rt.rangeError("Invalid string length")
 	}
+	if err := rt.chargeBuilder(b); err != nil {
+		return err
+	}
 	return rt.checkInterrupt()
+}
+
+// chargeBuilder charges the growth of b's buffer since the last charge.
+func (rt *Runtime) chargeBuilder(b *stringBuilder) error {
+	if d := cap(b.buf) - b.charged; d >= 1<<16 {
+		b.charged = cap(b.buf)
+		return rt.chargeMem(d)
+	}
+	return nil
 }
 
 func encodeRuneUTF8(p []byte, r rune) int {

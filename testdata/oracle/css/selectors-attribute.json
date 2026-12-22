@@ -1,0 +1,21 @@
+{
+  "title": "attribute selector operators",
+  "probes": [
+    {
+      "css": "#a",
+      "prop": "color"
+    },
+    {
+      "css": "#a",
+      "prop": "background-color"
+    },
+    {
+      "css": "#a",
+      "prop": "outline-color"
+    },
+    {
+      "css": "#a",
+      "prop": "border-top-color"
+    }
+  ]
+}

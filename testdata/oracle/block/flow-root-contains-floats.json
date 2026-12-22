@@ -1,0 +1,11 @@
+{
+  "title": "BFC roots grow to contain floats",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    }
+  ]
+}

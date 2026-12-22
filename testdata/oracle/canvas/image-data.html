@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>image-data</title>
+<style>
+html,body{margin:0}body{font:16px/20px "DejaVu Sans",sans-serif;color:#000;background:#fff}canvas{display:block}
+</style></head>
+<body>
+<canvas id=c width="200" height="150"></canvas><script>var c=document.getElementById("c"),x=c.getContext("2d");var d=x.createImageData(20,20);for(var i=0;i<d.data.length;i+=4){d.data[i]=(i/4)%20*12;d.data[i+1]=Math.floor(i/80)*12;d.data[i+2]=128;d.data[i+3]=255}x.putImageData(d,10,10);x.fillStyle="rgba(255,0,0,0.5)";x.fillRect(40,10,20,20);window.px=Array.from(x.getImageData(45,15,1,1).data).concat(Array.from(x.getImageData(15,25,1,1).data));</script>
+</body></html>

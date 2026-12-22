@@ -1,0 +1,29 @@
+{
+  "title": "later and positioned boxes are on top",
+  "probes": [
+    {
+      "hit": [
+        50,
+        75
+      ]
+    },
+    {
+      "hit": [
+        50,
+        125
+      ]
+    },
+    {
+      "hit": [
+        10,
+        190
+      ]
+    },
+    {
+      "hit": [
+        90,
+        240
+      ]
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "title": "adjacent sibling margins collapse to the max, negatives are summed",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#c"
+    }
+  ]
+}

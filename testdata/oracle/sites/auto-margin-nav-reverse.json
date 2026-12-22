@@ -1,0 +1,15 @@
+{
+  "title": "auto margin in a row-reverse nav",
+  "source": "reduction idea: ikea-reversed-navigation reductions, rewritten",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#c"
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "title": "Math functions",
+  "probes": [
+    {
+      "js": "[Math.round(-0.5),Math.round(2.5),Math.max(),Math.min(),Math.sign(-3),Math.trunc(-4.7),Math.hypot(3,4),Math.cbrt(27),Math.clz32(1),Math.fround(5.5),Math.log2(8),Math.atan2(1,1).toFixed(6),Math.imul(0xffffffff,5)]"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "title": "rtl lays inline-blocks out from the right",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#c"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "title": "monospace text wraps at word boundaries (block height counts lines)",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    }
+  ]
+}

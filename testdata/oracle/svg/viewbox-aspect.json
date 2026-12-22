@@ -1,0 +1,14 @@
+{
+  "title": "preserveAspectRatio xMidYMid meet letterboxes",
+  "probes": [
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        200,
+        200
+      ]
+    }
+  ]
+}

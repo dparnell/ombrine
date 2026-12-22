@@ -1,0 +1,20 @@
+{
+  "title": "fr rows divide a definite height",
+  "probes": [
+    {
+      "layout": "#g"
+    },
+    {
+      "layout": "#i1"
+    },
+    {
+      "layout": "#i2"
+    },
+    {
+      "layout": "#i3"
+    },
+    {
+      "layout": "#i4"
+    }
+  ]
+}

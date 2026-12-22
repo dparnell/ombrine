@@ -1,0 +1,17 @@
+{
+  "title": "order affects auto-placement",
+  "probes": [
+    {
+      "layout": "#g"
+    },
+    {
+      "layout": "#i1"
+    },
+    {
+      "layout": "#i2"
+    },
+    {
+      "layout": "#i3"
+    }
+  ]
+}

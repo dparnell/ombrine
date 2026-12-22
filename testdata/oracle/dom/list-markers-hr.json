@@ -1,0 +1,8 @@
+{
+  "title": "ol/li/hr DOM attribute reflection (start, reversed, value, noshade, size)",
+  "probes": [
+    {
+      "js": "(function(){var o=document.getElementById('o'),h=document.getElementById('h');return [o.start,o.reversed,o.type,document.getElementById('a').value,document.getElementById('b').value,h.noShade,h.size,h.align,getComputedStyle(h).height]})()"
+    }
+  ]
+}

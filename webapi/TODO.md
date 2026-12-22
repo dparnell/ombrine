@@ -125,3 +125,28 @@ type SVGTimelineHost interface {
   `tl.AnimatedValue(el, attr, baseVal) (string, bool)`.
 * `getBBox()`, `getCTM()` etc. currently ignore animation (svg.BBox has no
   resources); fine for now.
+
+## Oracle findings
+
+Found by the differential harness against headless Chromium
+(`go run ./cmd/oracle -filter <case>`, cases in `testdata/oracle/`, marked
+`known_failure`; remove the marker when fixed — the run reports XPASS).
+
+- **css/getcomputedstyle-null-pseudo** — `getComputedStyle(el, null)`
+  (the classic jQuery form) returns an empty declaration: expected
+  `["rgb(1, 2, 3)","4px"]` for `.color` / `getPropertyValue('margin-left')`,
+  actual `["",""]`. cssom.go: `c.StrOr(1, "")` turns null into "null",
+  `parsePseudo` fails → `PseudoUnsupported`. null/undefined must mean no
+  pseudo-element.
+- **css/used-values** — `#p{width:400px}#a{margin-left:10%;padding:5%}`:
+  expected margin-left `40px`, padding-top `20px`, width `320px`, height
+  `0px`; actual `10%`, `5%`, `360px`, `40px`. Percentage margins/padding
+  (and insets) need used-value resolution; `usedValue` then fails to
+  subtract the padding because `ParseFloat("5%")` is 0.
+- **css/flex-grid-computed** — `grid-template-columns:repeat(2,50px)` on a
+  grid container: expected resolved value `50px 50px`, actual
+  `repeat(2, 50px)` (for grid containers the resolved value is the used
+  track list; same for grid-template-rows).
+- **dom/inner-text** — `<div style="text-transform:uppercase">up</div>`
+  inside the element: innerText expected `...\nUP`, actual `...\nup`
+  (innerText applies text-transform).

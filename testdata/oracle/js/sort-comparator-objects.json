@@ -1,0 +1,8 @@
+{
+  "title": "default sort compares strings, undefined last",
+  "probes": [
+    {
+      "js": "(function(){var a=['b','a','C','10','9',1,undefined,null];a.sort();var n=[10,9,1,100].sort();var m=[10,9,1,100].sort(function(x,y){return x-y});return [a,n,m];})()"
+    }
+  ]
+}

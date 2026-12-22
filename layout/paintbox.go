@@ -401,7 +401,9 @@ func (p *painter) paintBgLayer(b *Box, l css.BackgroundLayer, clipR geom.Rect, c
 	}
 	if grad != nil {
 		// a single gradient tile covering the clip: fill directly
-		if !repX && !repY || (tw >= vis.W() && th >= vis.H() && px <= vis.Min.X && py <= vis.Min.Y) {
+		// (decided on the painting area, not the visible part, so that a
+		// box renders the same whatever part of it is repainted)
+		if !repX && !repY || (px <= clipR.Min.X && py <= clipR.Min.Y && px+tw >= clipR.Max.X && py+th >= clipR.Max.Y) {
 			paint := p.gradientPaint(grad, geom.RectXYWH(px, py, tw, th))
 			if paint != nil {
 				p.c.FillRect(geom.RectXYWH(px, py, tw, th).Intersect(clipR), paint)

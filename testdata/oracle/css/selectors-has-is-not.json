@@ -1,0 +1,17 @@
+{
+  "title": ":has(), :not() and :is()",
+  "probes": [
+    {
+      "css": "#a",
+      "prop": "color"
+    },
+    {
+      "css": "#b",
+      "prop": "color"
+    },
+    {
+      "css": "#c",
+      "prop": "color"
+    }
+  ]
+}

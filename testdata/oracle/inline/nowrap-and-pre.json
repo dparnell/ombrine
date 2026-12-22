@@ -1,0 +1,14 @@
+{
+  "title": "white-space nowrap/pre and <br> line counts",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#c"
+    }
+  ]
+}

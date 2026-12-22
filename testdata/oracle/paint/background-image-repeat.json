@@ -1,0 +1,14 @@
+{
+  "title": "background-image repeat, position and size",
+  "probes": [
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        150,
+        130
+      ]
+    }
+  ]
+}

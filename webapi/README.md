@@ -20,7 +20,7 @@ Driving the event loop:
 | `NewWindow(h Host, opts Options) *Window` | Creates the window for `h.Document()`. Sets `doc.Window` and, if the engine has not installed one, `doc.ActivationHook`. |
 | `SetParser(p *html.Parser)` | Parser building the document, so `document.write` inserts at the insertion point. Pass `nil` once parsing is done. After that, `document.write` implicitly calls `document.open()` and replaces the document. |
 | `ExecuteScript(el, src, url)` / `ExecuteModule(el, src, url)` | Runs a classic or module script (`el` becomes `document.currentScript`). Exceptions are reported through the `error` event and the console. A microtask checkpoint follows. |
-| `DispatchEvent(target *dom.Node, ev *dom.Event) bool` | Dispatches a trusted event (`isTrusted` true). Set `ev.Interface` (for example `"MouseEvent"`) and `ev.Detail = &webapi.EventData{...}`. A `nil` target means the window. |
+| `DispatchEvent(target *dom.Node, ev *dom.Event) bool` | Dispatches a trusted event (`isTrusted` true). Set `ev.Interface` (for example `"MouseEvent"`) and `ev.Detail = &webapi.EventData{...}`. A `nil` target means the window. UI events (Mouse/Pointer/Wheel/Keyboard/Focus/Input/Composition/Touch, click, input) are marked `composed` so they cross shadow boundaries. |
 | `DispatchTo(t dom.EventTarget, ev)` | Same as `DispatchEvent`, but for any target. |
 | `NextTimerDeadline() (time.Time, bool)` / `RunDueTimers(now)` | Timers. Each timer runs as its own task, followed by a checkpoint. |
 | `HasAnimationFrameCallbacks()` / `RunAnimationFrameCallbacks(ts)` | rAF. `ts` uses the `performance.now()` timebase (`NowMS()`). |
@@ -113,6 +113,34 @@ synchronously in its observer.
 handed to `Host.PushState` does not depend on the runtime. Give the same
 value back to `PopState`. Platform objects take part in cloning through
 `RegisterCloneable`.
+
+## Shadow DOM and custom elements
+
+- `shadow.go`: ShadowRoot (mode, host, delegatesFocus, slotAssignment,
+  clonable, serializable, innerHTML, getHTML/setHTMLUnsafe, activeElement,
+  styleSheets, adoptedStyleSheets → `style.Resolver.SetAdoptedSheets`),
+  `Element.attachShadow/shadowRoot/assignedSlot/getHTML/setHTMLUnsafe`,
+  `Node.getRootNode({composed})`, `HTMLSlotElement.assignedNodes/
+  assignedElements({flatten})/assign()`, `Document.parseHTMLUnsafe`, and
+  `slotchange` (dom signals the slot through `Document.OnSlotChange`, the
+  event fires in a microtask).
+- `customelements.go`: `customElements` (define/get/getName/whenDefined/
+  upgrade), upgrades in shadow-including tree order, lifecycle callbacks
+  queued on per-element reaction queues. Every binding call (`wrapFn`) is a
+  `[CEReactions]` scope once a definition exists: it pushes an element
+  queue and runs its reactions when the call returns; reactions queued
+  outside a binding call go to the backup queue (a microtask). The HTML
+  parser runs constructors synchronously for defined elements through
+  `dom.ParserCustomElementHooks`. HTMLElement and every HTML*Element class
+  have an [HTMLConstructor] (`htmlElementCtor`) so `class X extends
+  HTMLElement` and customized built-ins (`extends HTMLButtonElement`,
+  `{extends:'button'}`, `is=`) work. ElementInternals: form-associated
+  custom elements (setFormValue → form entry list, formAssociatedCallback,
+  formResetCallback, setValidity/checkValidity, labels, form), `states`
+  (CustomStateSet → `:state()`), `shadowRoot`.
+- Per-window CE state lives in the registry host object
+  (`w.customElements.Host().(*ceRegistry)`); per-element state in
+  `dom.Node.CEExtra()`.
 
 ## Internal binding layer
 

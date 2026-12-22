@@ -1,0 +1,18 @@
+{
+  "title": "article figure float with a clearing heading",
+  "source": "top-site pattern reduction (encyclopedia infobox pattern), rewritten as original markup",
+  "probes": [
+    {
+      "layout": "#fig"
+    },
+    {
+      "layout": "#p1"
+    },
+    {
+      "layout": "#p2"
+    },
+    {
+      "layout": "#h"
+    }
+  ]
+}

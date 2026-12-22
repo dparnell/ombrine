@@ -1,0 +1,11 @@
+{
+  "title": "absolute width shrinks to fit, or stretches between left and right",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    }
+  ]
+}

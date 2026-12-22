@@ -1,0 +1,13 @@
+{
+  "title": "nested ul marker types disc/circle/square",
+  "probes": [
+    {
+      "css": "#b",
+      "prop": "list-style-type"
+    },
+    {
+      "css": "#c",
+      "prop": "list-style-type"
+    }
+  ]
+}

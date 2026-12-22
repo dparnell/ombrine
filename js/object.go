@@ -4,6 +4,7 @@ import (
 	"math"
 	"sort"
 	"strconv"
+	"weak"
 
 	"browser/js/internal/wtf8"
 )
@@ -316,6 +317,7 @@ type Object struct {
 	ex        exotic
 	host      any
 	priv      []privEntry
+	eph       map[weak.Pointer[weakMap]]Value // WeakMap/WeakSet entries keyed by this object
 }
 
 // exotic implements non-ordinary internal methods.
@@ -901,13 +903,8 @@ func (rt *Runtime) ordinaryAddData(o *Object, k PropertyKey, v Value) (bool, err
 		return rt.ordinaryDefineOwn(o, k, dataDesc(v, true, true, true))
 	}
 	if s := o.shape.lookup(k); s >= 0 {
-		f := o.shape.props[s].flags
-		if f&pConfigurable == 0 {
-			if f&pAccessor != 0 || f&pWritable == 0 || f&pEnumerable == 0 {
-				return false, nil
-			}
-			o.slots[s] = v
-			return true, nil
+		if o.shape.props[s].flags&pConfigurable == 0 {
+			return false, nil
 		}
 		o.slots[s] = v
 		o.setSlotFlags(s, pDefault)
@@ -930,11 +927,10 @@ func (rt *Runtime) defineIndexData(o *Object, i uint32, k PropertyKey, v Value) 
 		}
 		o.elems[i] = v
 	} else if s := o.shape.lookup(k); s >= 0 {
-		f := o.shape.props[s].flags
-		if f&pConfigurable == 0 {
-			if f&pAccessor != 0 || f&pWritable == 0 || f&pEnumerable == 0 {
-				return false, nil
-			}
+		// a {configurable: true} data descriptor cannot be applied to a
+		// non-configurable property
+		if o.shape.props[s].flags&pConfigurable == 0 {
+			return false, nil
 		}
 		o.slots[s] = v
 		o.setSlotFlags(s, pDefault)
@@ -947,6 +943,7 @@ func (rt *Runtime) defineIndexData(o *Object, i uint32, k PropertyKey, v Value) 
 				return false, err
 			}
 		} else {
+			rt.alloc(64)
 			o.addSlot(k, pDefault, v)
 		}
 	}

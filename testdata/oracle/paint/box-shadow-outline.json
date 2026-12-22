@@ -1,0 +1,14 @@
+{
+  "title": "hard box-shadow and outline with offset",
+  "probes": [
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        320,
+        120
+      ]
+    }
+  ]
+}

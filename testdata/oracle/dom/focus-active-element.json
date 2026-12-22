@@ -1,0 +1,8 @@
+{
+  "title": "focus(), blur and activeElement",
+  "probes": [
+    {
+      "js": "(function(){var log=[];document.getElementById('a').addEventListener('focus',function(){log.push('focus-a')});document.getElementById('a').addEventListener('blur',function(){log.push('blur-a')});document.getElementById('a').focus();var x=document.activeElement.id;document.getElementById('c').focus();var y=document.activeElement.id;document.getElementById('d').focus();return [x,y,document.activeElement.id,log];})()"
+    }
+  ]
+}

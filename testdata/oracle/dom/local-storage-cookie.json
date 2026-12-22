@@ -1,0 +1,8 @@
+{
+  "title": "localStorage and document.cookie",
+  "probes": [
+    {
+      "js": "[localStorage.getItem('k'),localStorage.length,localStorage.getItem('n'),typeof localStorage.n,document.cookie.split('; ').sort().join(';'),sessionStorage.getItem('k')]"
+    }
+  ]
+}

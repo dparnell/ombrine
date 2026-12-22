@@ -1,0 +1,9 @@
+{
+  "title": "fetch() resolves with status 404 for a missing resource",
+  "wait": "window.res!==null",
+  "probes": [
+    {
+      "js": "window.res"
+    }
+  ]
+}

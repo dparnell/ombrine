@@ -1,0 +1,29 @@
+{
+  "title": "hit testing respects rounded corners",
+  "probes": [
+    {
+      "hit": [
+        50,
+        50
+      ]
+    },
+    {
+      "hit": [
+        3,
+        3
+      ]
+    },
+    {
+      "hit": [
+        97,
+        97
+      ]
+    },
+    {
+      "hit": [
+        50,
+        2
+      ]
+    }
+  ]
+}

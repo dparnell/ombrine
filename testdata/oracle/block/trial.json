@@ -1,0 +1,46 @@
+{
+  "title": "harness smoke test: one probe of every kind",
+  "probes": [
+    {
+      "layout": "#a",
+      "marker": "#102030"
+    },
+    {
+      "layout": "#t"
+    },
+    {
+      "css": "#a",
+      "prop": "width"
+    },
+    {
+      "link": [
+        10,
+        85
+      ]
+    },
+    {
+      "hit": [
+        20,
+        20
+      ]
+    },
+    {
+      "js": "document.title + innerWidth"
+    },
+    {
+      "paint": "#102030"
+    },
+    {
+      "paint": "#0080ff"
+    },
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        300,
+        130
+      ]
+    }
+  ]
+}

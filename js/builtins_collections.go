@@ -154,10 +154,6 @@ func canBeHeldWeakly(v Value) bool {
 	return v.kind == KindSymbol && !v.sym().registered
 }
 
-type weakMap struct {
-	m map[any]Value
-}
-
 func (rt *Runtime) initCollections() {
 	// ---- Map ----
 	mp := rt.mapProto
@@ -215,6 +211,7 @@ func (rt *Runtime) initCollections() {
 		return this, nil
 	})
 	rt.defineMethod(mapCtor, "groupBy", 2, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+		rt.alloc(allocObject)
 		res := &Object{shape: rt.emptyShape, proto: rt.mapProto, class: classMap}
 		m := newOrderedMap()
 		res.internal = m
@@ -472,7 +469,7 @@ func (rt *Runtime) initCollections() {
 			if err != nil {
 				return Undefined, err
 			}
-			o.internal = &weakMap{m: map[any]Value{}}
+			o.internal = rt.newWeakMap()
 			it := arg(args, 0)
 			if it.IsNullish() {
 				return o.Value(), nil
@@ -531,7 +528,8 @@ func (rt *Runtime) initCollections() {
 				if !canBeHeldWeakly(k) {
 					return Undefined, nil
 				}
-				return w.m[k.ref], nil
+				v, _ := w.get(k)
+				return v, nil
 			})
 			rt.defineMethod(proto, "set", 2, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
 				w, err := get(this, "set")
@@ -542,12 +540,7 @@ func (rt *Runtime) initCollections() {
 				if !canBeHeldWeakly(k) {
 					return Undefined, rt.typeError("Invalid value used as weak map key")
 				}
-				if _, ok := w.m[k.ref]; !ok && len(w.m)&0xfff == 0xfff {
-					if err := rt.chargeMem(0x1000 * 96); err != nil {
-						return Undefined, err
-					}
-				}
-				w.m[k.ref] = arg(args, 1)
+				rt.wmSet(w, k, arg(args, 1))
 				return this, nil
 			})
 		} else {
@@ -560,7 +553,7 @@ func (rt *Runtime) initCollections() {
 				if !canBeHeldWeakly(k) {
 					return Undefined, rt.typeError("Invalid value used in weak set")
 				}
-				w.m[k.ref] = Undefined
+				rt.wmSet(w, k, Undefined)
 				return this, nil
 			})
 		}
@@ -573,7 +566,7 @@ func (rt *Runtime) initCollections() {
 			if !canBeHeldWeakly(k) {
 				return valFalse, nil
 			}
-			_, ok := w.m[k.ref]
+			_, ok := w.get(k)
 			return Bool(ok), nil
 		})
 		rt.defineMethod(proto, "delete", 1, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
@@ -585,9 +578,7 @@ func (rt *Runtime) initCollections() {
 			if !canBeHeldWeakly(k) {
 				return valFalse, nil
 			}
-			_, ok := w.m[k.ref]
-			delete(w.m, k.ref)
-			return Bool(ok), nil
+			return Bool(w.delete(k)), nil
 		})
 		proto.setOwn(SymKey(SymToStringTag), strVal(newFlatString(name)), pConfigurable)
 	}
@@ -608,7 +599,8 @@ func (rt *Runtime) initCollections() {
 		if err != nil {
 			return Undefined, err
 		}
-		o.primitive = t
+		o.internal = makeWeakRef(t)
+		rt.kept = append(rt.kept, t) // AddToKeptObjects
 		return o.Value(), nil
 	}, wrp)
 	rt.setGlobal("WeakRef", wrc.Value())
@@ -616,7 +608,15 @@ func (rt *Runtime) initCollections() {
 		if this.kind != KindObject || this.obj().class != classWeakRef {
 			return Undefined, rt.typeError("WeakRef.prototype.deref called on incompatible receiver")
 		}
-		return this.obj().primitive, nil
+		wr, _ := this.obj().internal.(*weakRef)
+		if wr == nil {
+			return Undefined, nil
+		}
+		v := wr.value()
+		if v.kind != KindUndefined {
+			rt.kept = append(rt.kept, v) // AddToKeptObjects
+		}
+		return v, nil
 	})
 	wrp.setOwn(SymKey(SymToStringTag), strVal(newFlatString("WeakRef")), pConfigurable)
 	frp := rt.finRegProto
@@ -631,6 +631,7 @@ func (rt *Runtime) initCollections() {
 		if err != nil {
 			return Undefined, err
 		}
+		o.internal = &finRegistry{cleanup: arg(args, 0).obj(), cells: map[uint64]*finEntry{}}
 		return o.Value(), nil
 	}, frp)
 	rt.setGlobal("FinalizationRegistry", frc.Value())
@@ -645,6 +646,14 @@ func (rt *Runtime) initCollections() {
 		if sameValue(t, arg(args, 1)) {
 			return Undefined, rt.typeError("FinalizationRegistry.prototype.register: target and holdings must not be same")
 		}
+		tok := arg(args, 2)
+		if !canBeHeldWeakly(tok) && tok.kind != KindUndefined {
+			return Undefined, rt.typeError("FinalizationRegistry.prototype.register: invalid unregister token")
+		}
+		reg, _ := this.obj().internal.(*finRegistry)
+		if reg != nil {
+			rt.finRegister(reg, this.obj(), t, arg(args, 1), tok)
+		}
 		return Undefined, nil
 	})
 	rt.defineMethod(frp, "unregister", 1, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
@@ -654,7 +663,11 @@ func (rt *Runtime) initCollections() {
 		if !canBeHeldWeakly(arg(args, 0)) {
 			return Undefined, rt.typeError("Invalid unregisterToken")
 		}
-		return valFalse, nil
+		reg, _ := this.obj().internal.(*finRegistry)
+		if reg == nil {
+			return valFalse, nil
+		}
+		return Bool(rt.finUnregister(reg, arg(args, 0))), nil
 	})
 	frp.setOwn(SymKey(SymToStringTag), strVal(newFlatString("FinalizationRegistry")), pConfigurable)
 }
@@ -733,6 +746,7 @@ func (rt *Runtime) setRecordKeys(r *setRecord, f func(Value) (bool, error)) erro
 
 func (rt *Runtime) initSetMethods(sp *Object) {
 	newSet := func(m *orderedMap) Value {
+		rt.alloc(allocObject)
 		return (&Object{shape: rt.emptyShape, proto: rt.setProto, class: classSet, internal: m}).Value()
 	}
 	copyMap := func(m *orderedMap) *orderedMap {

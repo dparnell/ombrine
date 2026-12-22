@@ -1,0 +1,14 @@
+{
+  "title": "drawImage of a canvas, scaling and patterns",
+  "probes": [
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        200,
+        150
+      ]
+    }
+  ]
+}

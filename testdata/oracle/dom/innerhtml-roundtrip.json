@@ -1,0 +1,8 @@
+{
+  "title": "innerHTML parses and serializes (entities, void elements, comments)",
+  "probes": [
+    {
+      "js": "(function(){var a=document.getElementById('a');a.innerHTML='<p class=x>one<b>two</b><br>&amp;&lt;&nbsp;\"</p><!--c--><img src=\"\" alt=\\'q\\'>';return [a.innerHTML,a.childNodes.length,a.firstChild.outerHTML];})()"
+    }
+  ]
+}

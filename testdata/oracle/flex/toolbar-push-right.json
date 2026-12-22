@@ -1,0 +1,18 @@
+{
+  "title": "a spacer item pushes the last link right",
+  "source": "reduction idea: ranked-auto-toolbar reduction, rewritten",
+  "probes": [
+    {
+      "layout": "#l1"
+    },
+    {
+      "layout": "#l2"
+    },
+    {
+      "layout": "#sp"
+    },
+    {
+      "layout": "#l3"
+    }
+  ]
+}

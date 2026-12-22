@@ -11,6 +11,11 @@ type MatchContext struct {
 	Scope Element
 	// Quirks enables quirks-mode matching (case-insensitive class and ID).
 	Quirks bool
+	// ScopeHost is the shadow host of the tree scope the selector belongs
+	// to (nil for the document scope). It is featureless: only :host,
+	// :host() and :host-context() match it, and combinators do not leave
+	// the shadow tree through it.
+	ScopeHost Element
 
 	hasAnchor Element
 	steps     int
@@ -131,6 +136,9 @@ func matchComplex(s *Selector, idx int, e Element, ctx *MatchContext) matchResul
 		notFound = mrRestartDescendant
 	}
 	next := func(x Element) Element {
+		if ctx.ScopeHost != nil && sameElement(x, ctx.ScopeHost) {
+			return nil
+		}
 		switch comb {
 		case CombChild, CombDescendant:
 			return parentOf(x)
@@ -157,6 +165,9 @@ func matchComplex(s *Selector, idx int, e Element, ctx *MatchContext) matchResul
 }
 
 func matchCompound(c *compound, e Element, ctx *MatchContext) bool {
+	if ctx.ScopeHost != nil && sameElement(e, ctx.ScopeHost) {
+		return matchFeatureless(c, e, ctx)
+	}
 	for i := range c.simples {
 		if !matchSimple(&c.simples[i], e, ctx) {
 			return false
@@ -403,13 +414,67 @@ func nthMatches(a, b, idx int) bool {
 	return d/a >= 0
 }
 
+// matchFeatureless matches a compound against the featureless shadow host:
+// only :host-family pseudo-classes (possibly inside :is()/:where()) match.
+func matchFeatureless(c *compound, e Element, ctx *MatchContext) bool {
+	if len(c.simples) == 0 {
+		return false
+	}
+	for i := range c.simples {
+		s := &c.simples[i]
+		if s.kind != skPseudoClass {
+			return false
+		}
+		switch s.pc {
+		case pcHost, pcHostFn, pcHostContext, pcIs, pcWhere:
+			if !matchPseudo(s, e, ctx) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// matchUnscoped matches l against e as a plain element (the :host()
+// argument is evaluated in the host's own context).
+func matchUnscoped(l SelectorList, e Element, ctx *MatchContext) bool {
+	saved := ctx.ScopeHost
+	ctx.ScopeHost = nil
+	defer func() { ctx.ScopeHost = saved }()
+	return matchSubList(l, e, ctx)
+}
+
 func matchPseudo(s *simple, e Element, ctx *MatchContext) bool {
 	switch s.pc {
 	case pcState:
 		if s.state == StateDefined {
+			if _, ok := e.(ShadowElement); ok {
+				return e.State(StateDefined)
+			}
 			return e.State(StateDefined) || !strings.Contains(e.LocalName(), "-")
 		}
 		return e.State(s.state)
+	case pcHost:
+		return ctx.ScopeHost != nil && sameElement(e, ctx.ScopeHost)
+	case pcHostFn:
+		return ctx.ScopeHost != nil && sameElement(e, ctx.ScopeHost) && matchUnscoped(s.sub, e, ctx)
+	case pcHostContext:
+		if ctx.ScopeHost == nil || !sameElement(e, ctx.ScopeHost) {
+			return false
+		}
+		for x, i := e, 0; x != nil && i < 1<<16; x, i = parentOf(x), i+1 {
+			if matchUnscoped(s.sub, x, ctx) {
+				return true
+			}
+		}
+		return false
+	case pcCustomState:
+		if cs, ok := e.(CustomStateElement); ok {
+			return cs.HasCustomState(s.args[0])
+		}
+		return false
 	case pcRoot:
 		return e.IsRoot()
 	case pcFirstChild:
@@ -459,8 +524,6 @@ func matchPseudo(s *simple, e Element, ctx *MatchContext) bool {
 		return false
 	case pcDir:
 		return elementDir(e) == s.args[0]
-	case pcHost:
-		return false
 	}
 	return false
 }

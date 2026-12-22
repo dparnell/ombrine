@@ -1,0 +1,17 @@
+{
+  "title": "putImageData/getImageData round trip",
+  "probes": [
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        200,
+        150
+      ]
+    },
+    {
+      "js": "window.px"
+    }
+  ]
+}

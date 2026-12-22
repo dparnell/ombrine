@@ -1,0 +1,12 @@
+{
+  "title": "cards in a row stretch to equal height",
+  "source": "reduction idea: sites card grids, rewritten",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    }
+  ]
+}

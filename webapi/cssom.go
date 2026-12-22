@@ -8,6 +8,7 @@ import (
 
 	"browser/css"
 	"browser/dom"
+	"browser/internal/origin"
 	"browser/js"
 	"browser/netload"
 	"browser/style"
@@ -826,21 +827,28 @@ func (w *Window) sheetForNode(n *dom.Node) js.Value {
 	return js.Null
 }
 
+// originClean reports whether a style sheet's rules may be read
+// (cssRules). For <link> sheets the decision comes from the provenance
+// the host recorded for the response (same-origin with the document's
+// effective origin across all redirects, or a passed CORS check of a
+// crossorigin request); the current crossorigin attribute is never
+// trusted.
 func (h *sheetHost) originClean() bool {
 	if h.owner == nil || h.owner.LocalName != "link" {
 		return true
 	}
-	if h.owner.HasAttribute("crossorigin") {
-		return true
+	if sp, ok := h.w.host.(SheetProvenancer); ok {
+		clean, known := sp.SheetOriginClean(h.owner)
+		return known && clean
 	}
 	u, err := netload.ParseURL(h.owner.ResolveURLAttr("href"))
 	if err != nil {
+		return false
+	}
+	if u.Scheme == "data" {
 		return true
 	}
-	if u.Scheme == "data" || u.Scheme == "blob" {
-		return true
-	}
-	return netload.Origin(u) == h.w.origin()
+	return origin.SameOriginURL(h.w.effOrigin(), u)
 }
 
 func (w *Window) installStyleSheets() {

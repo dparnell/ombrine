@@ -78,8 +78,14 @@
 - Font-relative units ex/ch/cap/ic/rex/rch use fixed ratios of the font
   size (no font metrics in css).
 - `attr()` is only supported inside `content`.
-- Shadow DOM selectors (`:host`, `::part`, `::slotted`) parse but never
-  match; unknown vendor pseudo-elements parse but never match.
+- Shadow DOM: `:host`, `:host()`, `:host-context()`, `::slotted()`,
+  `::part()` (+ exportparts) and `:state()` match through the
+  `ShadowElement`/`CustomStateElement` interfaces and per-scope rule sets
+  (`Engine.SetScopeSheets`). `@keyframes`, `@font-face`, `@property` and
+  `@page` inside shadow trees are ignored (only document-level rules
+  apply); `:host` inside `:is()`/`:not()` nested in complex selectors is
+  matched only in the subject compound. Unknown vendor pseudo-elements
+  parse but never match.
 - Animations: `ApplyKeyframe` + interpolation helpers are provided; timeline
   management (play state, iteration, fill) is left to the engine. Additive
   composition, `animation-timeline`, scroll/view timelines are ignored.
@@ -108,3 +114,40 @@ above 0.
    around the cell. A fix is `table[border]:not([border="0"])` (or handling
    it in the presentational hints instead). Seen on Hacker News: every
    story cell is boxed.
+
+## Performance hot spots (engine pipeline benchmark)
+
+From `go test ./engine -run '^$' -bench 'Pipeline$/Style'` (5.6k elements
+plus ::before/::after/::marker, cold cache, ~134 ms/op, 112 MB/op) with
+`-cpuprofile`:
+
+- `Engine.build` is 60% of style CPU (1.13 s of 1.89 s cum in the
+  profile). Two parts dominate: the `for _, d := range propsByPriority()`
+  loop over every property with `if !w.set` checks (280 ms flat on the
+  `!w.set` line alone), and the fresh `&ComputedStyle{}` plus the
+  `ResetStyle = initialStyle.ResetStyle` copy (~390 ms, and the GC cost of
+  ~2 KB per style: `runtime.scanObject` is 24% of the profile). Iterating
+  only the touched winners (already tracked in `e.touched`, sorted by
+  priority), and sharing unchanged reset groups between styles, would
+  cut most of it.
+- `Compute` for `::before`/`::after` with no matching rule still runs the
+  full build (43% of style time on the stress page). style.Resolver now
+  offers `PseudoBox` (skips the build via `MatchedSelectors` when nothing
+  matches), but an early exit in `Compute` (zero entries → inherit-only
+  style, cached per parent style) would help every caller.
+- `HasPseudoRules` does `ensureIndex` plus a map lookup on every call
+  (~2% of Layout); a `[PseudoUnsupported+1]bool` array refreshed in
+  `ensureIndex` would be enough.
+
+## Oracle findings
+
+Found by the differential harness against headless Chromium
+(`go run ./cmd/oracle -filter <case>`, cases in `testdata/oracle/`, marked
+`known_failure`; remove the marker when fixed — the run reports XPASS).
+
+- **css/color-mix** — `color: color-mix(in srgb, rgb(255,0,0) 50%,
+  rgb(0,0,255))`: getComputedStyle color is expected
+  `color(srgb 0.5 0 0.5)` (CSS Color 5: color-mix results serialize in the
+  mixing colour space), actual `rgb(128, 0, 128)`. Same for
+  `color-mix(in srgb, rgb(230,230,230) 50%, transparent)` → expected
+  `color(srgb 0.9 0.9 0.9 / 0.5)`, actual `rgba(230, 230, 230, 0.5)`.

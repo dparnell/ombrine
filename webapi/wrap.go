@@ -26,6 +26,11 @@ func (w *Window) Wrap(n *dom.Node) js.Value {
 	} else {
 		o = w.rt.NewHostObject(cl.JS, n)
 	}
+	if n.Type == dom.ElementNode && n.CEState() == dom.CECustom {
+		if def, ok := n.CEDefinition().(*ceDefinition); ok && def.w == w {
+			o.SetPrototype(def.proto)
+		}
+	}
 	n.Wrapper = &nodeWrapper{w: w, obj: o, next: livePrev(prev)}
 	return o.Value()
 }
@@ -113,6 +118,9 @@ func (w *Window) classForNode(n *dom.Node) *Class {
 		name = "DocumentType"
 	case dom.DocumentFragmentNode:
 		name = "DocumentFragment"
+		if n.IsShadowRoot() {
+			name = "ShadowRoot"
+		}
 	}
 	if cl := w.classes[name]; cl != nil {
 		return cl

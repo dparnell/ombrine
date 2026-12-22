@@ -1,0 +1,18 @@
+{
+  "title": "absolutely positioned badge on an icon",
+  "source": "top-site pattern reduction (social notification icon pattern), rewritten as original markup",
+  "probes": [
+    {
+      "layout": "#icon"
+    },
+    {
+      "layout": "#badge"
+    },
+    {
+      "link": [
+        50,
+        17
+      ]
+    }
+  ]
+}

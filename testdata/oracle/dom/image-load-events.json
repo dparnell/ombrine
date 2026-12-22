@@ -1,0 +1,11 @@
+{
+  "title": "image load and error events before window load",
+  "probes": [
+    {
+      "js": "window.ev.slice().sort()"
+    },
+    {
+      "js": "[document.getElementById('a').complete, document.getElementById('b').naturalWidth]"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "title": "rotated and skewed boxes",
+  "probes": [
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        340,
+        170
+      ]
+    }
+  ]
+}

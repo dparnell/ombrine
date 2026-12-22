@@ -224,7 +224,9 @@ func (bd *builder) addChildren(b *Box, n *dom.Node) {
 			}
 		}
 	}
-	for c := n.FirstChild; c != nil; c = c.NextSibling {
+	// Boxes follow the flat tree: a shadow host's shadow tree replaces its
+	// children, and a slot shows its assigned nodes (or its fallback).
+	for c := range dom.FlatTreeChildren(n) {
 		if bd.nboxes > maxBoxes {
 			return
 		}
@@ -243,10 +245,8 @@ func (bd *builder) addNode(b *Box, c *dom.Node) {
 			return
 		}
 		cs := b.Style
-		if p := c.ParentElement(); p != nil {
-			if s := bd.r.Style(p); s != nil {
-				cs = s
-			}
+		if s := bd.r.Style(c); s != nil { // flat-tree parent's style (a slot for slotted text)
+			cs = s
 		}
 		tb := bd.newBox(c, cs, kindText)
 		tb.inline = true

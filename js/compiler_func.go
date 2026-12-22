@@ -62,11 +62,31 @@ func (c *compiler) compileFunction(f *syntax.Function, name string) *FuncCode {
 			}
 		}
 	}
+	// top-level lexical bindings kept in registers start in the TDZ
+	for _, b := range top.order {
+		if b.loc == locReg && b.isLexical() {
+			fc.emit(opEmpty)
+			fc.emit(opPutLocal, int32(b.index))
+		}
+	}
 	fc.initPseudoBindings()
 	if f.Kind == syntax.FuncClassFieldInit {
 		fc.fieldInitBody(f)
 	} else {
 		fc.params(f)
+		code.paramsEnd = int32(len(fc.code))
+		if !f.SimpleParams {
+			// names a direct eval in parameter expressions may not redeclare
+			if f.Kind != syntax.FuncArrow {
+				code.paramNames = append(code.paramNames, "arguments")
+			}
+			for _, p := range f.Params {
+				syntax.BoundNames(p, func(id *syntax.Identifier) { code.paramNames = append(code.paramNames, id.Name) })
+			}
+			if f.Rest != nil {
+				syntax.BoundNames(f.Rest, func(id *syntax.Identifier) { code.paramNames = append(code.paramNames, id.Name) })
+			}
+		}
 		if f.Generator {
 			fc.emit(opInitialYield)
 		}
@@ -113,7 +133,20 @@ func (c *compiler) params(f *syntax.Function) {
 		}
 		return
 	}
+	defer func() { c.paramTDZ = nil }()
 	for i, p := range f.Params {
+		c.paramTDZ = map[*binding]bool{}
+		mark := func(id *syntax.Identifier) {
+			if b := top.names[id.Name]; b != nil && b.kind == bParam {
+				c.paramTDZ[b] = true
+			}
+		}
+		for _, q := range f.Params[i:] {
+			syntax.BoundNames(q, mark)
+		}
+		if f.Rest != nil {
+			syntax.BoundNames(f.Rest, mark)
+		}
 		switch t := p.(type) {
 		case *syntax.Identifier:
 			b := top.names[t.Name]
@@ -132,12 +165,17 @@ func (c *compiler) params(f *syntax.Function) {
 			}
 			c.exprNamed(t.Default, name)
 			c.bind(l)
+			// names bound by this parameter's pattern are initialized
+			// progressively while it is destructured
+			syntax.BoundNames(t.Target, func(id *syntax.Identifier) { delete(c.paramTDZ, top.names[id.Name]) })
 			c.destructure(t.Target, "param")
 		default:
+			syntax.BoundNames(p, func(id *syntax.Identifier) { delete(c.paramTDZ, top.names[id.Name]) })
 			c.emit(opGetArg, int32(i))
 			c.destructure(p, "param")
 		}
 	}
+	c.paramTDZ = nil
 	if f.Rest != nil {
 		c.emit(opRestArgs, int32(len(f.Params)))
 		c.destructure(f.Rest, "param")
@@ -270,6 +308,9 @@ func (c *compiler) arrayPattern(t *syntax.ArrayPattern, kind string) {
 	c.emitJumpOp(opTryEnter, handler)
 	c.ctl = &control{kind: ctlTry, parent: c.ctl, iterReg: -1}
 	for _, el := range t.Elems {
+		if kind == "" && el != nil && c.refTargetElem(el, func() { c.emit(opDestructStep, int32(r)) }) {
+			continue
+		}
 		c.emit(opDestructStep, int32(r))
 		if el == nil {
 			c.emit(opPop)
@@ -278,8 +319,10 @@ func (c *compiler) arrayPattern(t *syntax.ArrayPattern, kind string) {
 		c.destructure(el, kind)
 	}
 	if t.Rest != nil {
-		c.emit(opDestructRest, int32(r))
-		c.destructure(t.Rest, kind)
+		if !(kind == "" && c.refTargetElem(t.Rest, func() { c.emit(opDestructRest, int32(r)) })) {
+			c.emit(opDestructRest, int32(r))
+			c.destructure(t.Rest, kind)
+		}
 	}
 	c.ctl = c.ctl.parent
 	c.emit(opTryExit)
@@ -290,6 +333,59 @@ func (c *compiler) arrayPattern(t *syntax.ArrayPattern, kind string) {
 	c.emit(opThrow)
 	c.bind(end)
 	c.freeRegs(r)
+}
+
+// refTargetElem compiles an array assignment element whose target is a
+// property reference: the reference (object and key) is evaluated before
+// the iterator is stepped (by step, which pushes the value), as the spec
+// orders it. It reports false (emitting nothing) for other targets.
+func (c *compiler) refTargetElem(el syntax.Pattern, step func()) bool {
+	target, def := el, syntax.Expr(nil)
+	if ap, ok := el.(*syntax.AssignPattern); ok {
+		target, def = ap.Target, ap.Default
+	}
+	for {
+		pe, ok := target.(*syntax.ParenExpr)
+		if !ok {
+			break
+		}
+		inner, ok := pe.X.(syntax.Pattern)
+		if !ok {
+			return false
+		}
+		target = inner
+	}
+	var store func()
+	switch t := target.(type) {
+	case *syntax.MemberExpr:
+		c.expr(t.Object)
+		if pn, ok := t.Property.(*syntax.PrivateName); ok {
+			c.loadPrivateName(pn)
+			store = func() { c.emit(opPutPrivate) }
+		} else if t.Computed {
+			c.expr(t.Property)
+			store = func() { c.emit(opPutElem) }
+		} else {
+			name := t.Property.(*syntax.Identifier).Name
+			store = func() { c.emit(opPutProp, c.name(name), c.ic()) }
+		}
+	case *syntax.SuperMember:
+		c.loadThis()
+		c.superKey(t)
+		store = func() { c.emit(opPutSuper) }
+	default:
+		return false
+	}
+	step()
+	if def != nil {
+		l := c.newLabel()
+		c.emitJumpOp(opJumpIfNotUndef, l)
+		c.expr(def)
+		c.bind(l)
+	}
+	store()
+	c.emit(opPop)
+	return true
 }
 
 // ---- classes ----

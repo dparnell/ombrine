@@ -1,0 +1,13 @@
+{
+  "title": "pricing columns with a taller highlighted plan",
+  "source": "top-site pattern reduction (SaaS pricing pattern), rewritten as original markup",
+  "probes": [
+    {
+      "layout": "#g"
+    },
+    {
+      "layout": ".plan",
+      "all": true
+    }
+  ]
+}

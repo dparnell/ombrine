@@ -1,0 +1,20 @@
+{
+  "title": "row height from the tallest item",
+  "probes": [
+    {
+      "layout": "#g"
+    },
+    {
+      "layout": "#i1"
+    },
+    {
+      "layout": "#i2"
+    },
+    {
+      "layout": "#i3"
+    },
+    {
+      "layout": "#i4"
+    }
+  ]
+}

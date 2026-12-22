@@ -1,0 +1,8 @@
+{
+  "title": "pushState/replaceState update location",
+  "probes": [
+    {
+      "js": "window.st"
+    }
+  ]
+}

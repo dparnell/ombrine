@@ -1,0 +1,14 @@
+{
+  "title": "min-width beats max-width; percentages of the containing block",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#c"
+    }
+  ]
+}

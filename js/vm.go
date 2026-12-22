@@ -256,6 +256,17 @@ func newEnv(desc *scopeDesc, parent *Env) *Env {
 
 // run executes the top frame until the entry frame returns.
 func (vm *vm) run() (Value, error) {
+	// script code is not a native: what it allocates is reachable from the
+	// VM (or garbage), not in flight inside a native
+	m := &vm.rt.mem
+	inNative := m.inNative
+	m.inNative = false
+	v, err := vm.run1()
+	m.inNative = inNative
+	return v, err
+}
+
+func (vm *vm) run1() (Value, error) {
 	rt := vm.rt
 	f := vm.frames[len(vm.frames)-1]
 	code := f.code
@@ -409,6 +420,7 @@ func (vm *vm) run() (Value, error) {
 			e.slots[insns[pc+2]] = vm.stack[vm.sp]
 			pc += 4
 		case opPushScope:
+			rt.alloc(allocEnv)
 			f.env = newEnv(code.descs[insns[pc+1]], f.env)
 			pc += 2
 		case opPopScope:
@@ -462,6 +474,30 @@ func (vm *vm) run() (Value, error) {
 			if err = vm.putName(f.env, code.names[insns[pc+1]].name, v, insns[pc+2] != 0); err != nil {
 				goto throw
 			}
+			pc += 3
+		case opResolveName:
+			var ref *nameRef
+			ref, err = vm.resolveRef(f.env, code.names[insns[pc+1]].name)
+			if err != nil {
+				goto throw
+			}
+			vm.push(Value{kind: kindInternal, ref: ref})
+			pc += 2
+		case opGetRef:
+			ref, _ := vm.stack[vm.sp-1].ref.(*nameRef)
+			v, err = vm.getRef(ref, code.names[insns[pc+1]].name, code.strict)
+			if err != nil {
+				goto throw
+			}
+			vm.push(v)
+			pc += 2
+		case opPutRef:
+			v = vm.pop()
+			ref, _ := vm.stack[vm.sp-1].ref.(*nameRef)
+			if err = vm.putRef(ref, code.names[insns[pc+1]].name, v, insns[pc+2] != 0); err != nil {
+				goto throw
+			}
+			vm.stack[vm.sp-1] = v
 			pc += 3
 		case opTypeofName:
 			v, err = vm.getName(f.env, code.names[insns[pc+1]].name, true)
@@ -768,10 +804,12 @@ func (vm *vm) run() (Value, error) {
 			pc += 2
 
 		case opNewObject:
+			rt.alloc(allocObject)
 			vm.push(Value{kind: KindObject, ref: &Object{shape: rt.emptyShape, proto: rt.objectProto}})
 			pc++
 		case opNewArray:
 			n := int(insns[pc+1])
+			rt.alloc(allocObject + 32*n)
 			vm.push(rt.newArray(n).Value())
 			pc += 2
 		case opArrayPush:
@@ -855,6 +893,12 @@ func (vm *vm) run() (Value, error) {
 				o.proto = nil
 			}
 			pc++
+		case opToPropertyKeyObj:
+			if ov := vm.stack[vm.sp-2]; ov.IsNullish() {
+				err = rt.typeError("Cannot read properties of %s", rt.describeValue(ov))
+				goto throw
+			}
+			fallthrough
 		case opToPropertyKey:
 			kv := vm.stack[vm.sp-1]
 			if kv.kind != KindString && kv.kind != KindSymbol {
@@ -932,8 +976,9 @@ func (vm *vm) run() (Value, error) {
 						goto throw
 					}
 					if rt.interruptFlag.Load() != 0 {
-						err = rt.checkInterrupt()
-						goto throw
+						if err = rt.checkInterrupt(); err != nil {
+							goto throw
+						}
 					}
 					rt.callDepth++
 					f.pc = pc + 2
@@ -995,7 +1040,7 @@ func (vm *vm) run() (Value, error) {
 			}
 			vm.sp = fnIdx
 			if fv.kind == KindObject && fv.obj() == rt.evalFn {
-				v, err = vm.directEval(f, args)
+				v, err = vm.directEval(f, args, !code.simpleParams && int32(pc) < code.paramsEnd)
 			} else if !fv.IsCallable() {
 				err = vm.notCallable(code, pc, fv)
 			} else {
@@ -1194,10 +1239,10 @@ func (vm *vm) run() (Value, error) {
 					err = rt.rangeError("Invalid string length")
 					goto throw
 				}
-				if bs.n > 256 || as.n > 256 {
-					if err = rt.chargeMem(bs.nb + 64); err != nil {
-						goto throw
-					}
+				if as.nb+bs.nb <= 48 {
+					rt.alloc(48)
+				} else {
+					rt.alloc(allocRope)
 				}
 				vm.stack[vm.sp-2] = Value{kind: KindString, ref: concatStrings(as, bs)}
 			} else {
@@ -1376,8 +1421,9 @@ func (vm *vm) run() (Value, error) {
 		case opJump:
 			t := int(insns[pc+1])
 			if t <= pc && rt.interruptFlag.Load() != 0 {
-				err = rt.checkInterrupt()
-				goto throw
+				if err = rt.checkInterrupt(); err != nil {
+					goto throw
+				}
 			}
 			pc = t
 		case opJumpIfFalse:
@@ -1392,8 +1438,9 @@ func (vm *vm) run() (Value, error) {
 			if !truthy {
 				t := int(insns[pc+1])
 				if t <= pc && rt.interruptFlag.Load() != 0 {
-					err = rt.checkInterrupt()
-					goto throw
+					if err = rt.checkInterrupt(); err != nil {
+						goto throw
+					}
 				}
 				pc = t
 			} else {
@@ -1411,8 +1458,9 @@ func (vm *vm) run() (Value, error) {
 			if truthy {
 				t := int(insns[pc+1])
 				if t <= pc && rt.interruptFlag.Load() != 0 {
-					err = rt.checkInterrupt()
-					goto throw
+					if err = rt.checkInterrupt(); err != nil {
+						goto throw
+					}
 				}
 				pc = t
 			} else {
@@ -1515,8 +1563,9 @@ func (vm *vm) run() (Value, error) {
 			if done {
 				pc = int(insns[pc+2])
 				if rt.interruptFlag.Load() != 0 {
-					err = rt.checkInterrupt()
-					goto throw
+					if err = rt.checkInterrupt(); err != nil {
+						goto throw
+					}
 				}
 			} else {
 				vm.push(v)
@@ -1605,8 +1654,9 @@ func (vm *vm) run() (Value, error) {
 				vm.push(v)
 				pc += 3
 				if rt.interruptFlag.Load() != 0 {
-					err = rt.checkInterrupt()
-					goto throw
+					if err = rt.checkInterrupt(); err != nil {
+						goto throw
+					}
 				}
 			}
 

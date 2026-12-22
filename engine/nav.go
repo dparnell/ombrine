@@ -27,10 +27,15 @@ type navRequest struct {
 	traversal   bool // history traversal to entry histIdx
 	histIdx     int
 	initiator   *url.URL
-	srcdoc      *string // iframe srcdoc navigation
-	userTyped   bool
-	reload      bool
-	viewSource  bool
+	// source is the initiating document (nil for browser-initiated
+	// navigations: address bar, history traversal, reload). Its
+	// effective origin authorizes javascript: URLs and is inherited by
+	// about:blank documents (navsec.go).
+	source     *docState
+	srcdoc     *string // iframe srcdoc navigation
+	userTyped  bool
+	reload     bool
+	viewSource bool
 }
 
 type pendingNav struct {
@@ -170,9 +175,19 @@ func (p *Page) navigate(req navRequest) {
 		p.showError(raw, fmt.Errorf("invalid address %q", raw))
 		return
 	}
+	if err := navigationAllowed(req.initiator, u, true); err != nil {
+		p.console("error", err.Error()+": "+redactURL(u))
+		return
+	}
 	switch u.Scheme {
 	case "javascript":
+		// runs in the active document only if the initiator is same
+		// origin-domain with it (checked now, when it would run)
 		if p.cur != nil && p.cur.scripting {
+			if !jsURLAllowed(req, p.cur) {
+				p.console("error", "Unsafe attempt to run a javascript: URL in a document of another origin was blocked")
+				return
+			}
 			src, _ := url.PathUnescape(strings.TrimPrefix(u.String(), "javascript:"))
 			p.cur.runScript(nil, src, "javascript:", false)
 		}
@@ -207,6 +222,10 @@ func (p *Page) navigate(req navRequest) {
 	p.nav = nav
 	p.mu.Unlock()
 	p.setLoading(true)
+	if aboutName(u) == "search" {
+		go p.fetchSearch(nav)
+		return
+	}
 	if u.Scheme == "about" {
 		p.mu.Lock()
 		p.nav = nil
@@ -282,7 +301,8 @@ func (p *Page) commit(nav *pendingNav, resp *netload.Response, err error) {
 		p.saveScroll()
 		old.unload()
 	}
-	ds := p.newDoc(finalURL)
+	// about:blank inherits the initiator's origin; error pages are opaque
+	ds := p.newDocIn(finalURL, nil, nil, sandboxFlags{}, req.source, err != nil)
 	ds.viewSource = req.viewSource
 	p.install(ds)
 	entry := &histEntry{url: finalURL, docGen: ds.gen}
@@ -440,7 +460,7 @@ func (p *Page) pushState(state any, title, rawURL string, replace bool) error {
 		if err != nil {
 			return &dom.DOMException{Name: "SecurityError", Message: "invalid URL"}
 		}
-		if netload.Origin(nu) != netload.Origin(ds.url) || nu.Scheme != ds.url.Scheme {
+		if !canRewriteDocURL(ds, nu) {
 			return &dom.DOMException{Name: "SecurityError", Message: "pushState to a different origin"}
 		}
 		u = nu
@@ -507,7 +527,8 @@ func (ds *docState) metaRefresh(n *dom.Node) {
 	p := ds.p
 	time.AfterFunc(time.Duration(sec*float64(time.Second)), func() {
 		p.postGen("navigation", gen, func() {
-			p.navigate(navRequest{url: target, replace: sec < 1, initiator: ds.url})
+			// a frame's refresh navigates the frame, not the page
+			ds.navigate(navRequest{url: target, replace: sec < 1, initiator: ds.url, source: ds})
 		})
 	})
 }

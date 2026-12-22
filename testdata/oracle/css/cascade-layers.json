@@ -1,0 +1,9 @@
+{
+  "title": "@layer order beats specificity",
+  "probes": [
+    {
+      "css": "#a",
+      "prop": "color"
+    }
+  ]
+}

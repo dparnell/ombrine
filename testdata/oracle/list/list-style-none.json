@@ -1,0 +1,12 @@
+{
+  "title": "list-style:none",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "css": "#u",
+      "prop": "list-style-type"
+    }
+  ]
+}

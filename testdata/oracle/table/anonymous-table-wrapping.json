@@ -1,0 +1,11 @@
+{
+  "title": "table-cells get an anonymous table and row",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    }
+  ]
+}

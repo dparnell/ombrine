@@ -1,0 +1,8 @@
+{
+  "title": "RegExp: named groups, lookbehind, sticky, unicode",
+  "probes": [
+    {
+      "js": "(function(){var m='2024-05-06'.match(/(?<y>\\d{4})-(?<m>\\d\\d)-(?<d>\\d\\d)/);var re=/a/y;re.lastIndex=1;return [m.groups.y+m.groups.d,'$12 and $5'.match(/(?<=\\$)\\d+/g),re.test('ba'),'aBc'.replace(/b/i,'[$&]'),Array.from('a1b2'.matchAll(/[a-z](\\d)/g)).map(function(x){return x[1]}),/\\u{1F600}/u.test('\\u{1F600}'),'x'.split(/(?:)/u),/^.$/su.test('\\n'),'aaa'.lastIndexOf('a'),/(a)|(b)/.exec('b')];})()"
+    }
+  ]
+}

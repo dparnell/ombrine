@@ -144,6 +144,27 @@ const (
 	ImageBroken                      // the request failed (network or decode error)
 )
 
+// ImageProvenancer is implemented by hosts that record the provenance of
+// the image data they return from ImageFor: canvas drawImage,
+// createPattern and createImageBitmap taint the canvas unless the image
+// is origin-clean. clean reports that the bytes came from a response that
+// was same-origin with the document's effective origin (all redirect hops
+// included) or passed the CORS check of the CORS request the element's
+// crossorigin attribute selected when the load started; known is false
+// if the host has no record for n (treated as not clean).
+type ImageProvenancer interface {
+	ImageOriginClean(n *dom.Node) (clean, known bool)
+}
+
+// SheetProvenancer is implemented by hosts that record the provenance of
+// <link rel=stylesheet> responses: CSSStyleSheet.cssRules throws a
+// SecurityError unless the sheet is origin-clean (same-origin response or
+// a passed CORS check). known is false if the host has no loaded sheet
+// for link.
+type SheetProvenancer interface {
+	SheetOriginClean(link *dom.Node) (clean, known bool)
+}
+
 // ImageStater reports the request state of <img> elements, so that
 // img.complete, decode() and canvas drawImage (InvalidStateError for
 // broken images) are exact.

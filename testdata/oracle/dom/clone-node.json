@@ -1,0 +1,8 @@
+{
+  "title": "shallow and deep cloneNode",
+  "probes": [
+    {
+      "js": "(function(a){var s=a.cloneNode(false),d=a.cloneNode(true);return [s.outerHTML,d.outerHTML,d.id,d.parentNode];})(document.getElementById('a'))"
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "title": "overflow:clip clips without a scroll container",
+  "probes": [
+    {
+      "hit": [
+        150,
+        10
+      ]
+    },
+    {
+      "js": "document.getElementById('p').scrollWidth"
+    }
+  ],
+  "known_failure": "layout: scrollWidth of an overflow:clip box is its clientWidth (100) instead of the content width (200)"
+}

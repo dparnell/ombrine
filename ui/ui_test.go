@@ -80,6 +80,23 @@ func TestBrowserHeadlessWindow(t *testing.T) {
 	waitTitle("First page")
 	key("t", "t", platform.ModCtrl)
 	waitTitle("New Tab")
+	// Ctrl+Shift+D: forced dark reading mode (about:blank gets a dark
+	// canvas), and back
+	waitPixel := func(ok func(c color.RGBA) bool, what string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) && !ok(win.Image().RGBAAt(400, 300)) {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if c := win.Image().RGBAAt(400, 300); !ok(c) {
+			t.Errorf("%s: page pixel %v", what, c)
+		}
+	}
+	waitPixel(func(c color.RGBA) bool { return c == color.RGBA{255, 255, 255, 255} }, "blank tab")
+	key("D", "", platform.ModCtrl|platform.ModShift)
+	waitPixel(func(c color.RGBA) bool { return c.R < 60 && c.G < 60 && c.B < 60 }, "forced dark")
+	key("D", "", platform.ModCtrl|platform.ModShift)
+	waitPixel(func(c color.RGBA) bool { return c == color.RGBA{255, 255, 255, 255} }, "dark mode off")
 	key("w", "w", platform.ModCtrl)
 	waitTitle("First page")
 	key("q", "q", platform.ModCtrl)

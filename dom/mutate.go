@@ -272,8 +272,22 @@ func (n *Node) insert(node, child *Node, suppress bool) {
 		n.link(c, child)
 		doc.baseTreeChanged(c)
 		optionListChanged(n, c)
+		slotInsertionSteps(n, c)
 	}
 	doc.bump()
+	if doc.CustomElements != nil || doc.ceDefsAnywhere {
+		var cands []*Node
+		for _, c := range nodes {
+			if c.Parent == n && hasCECandidate(c, false) {
+				cands = append(cands, c)
+			}
+		}
+		if len(cands) > 0 && n.IsConnected() {
+			for _, c := range cands {
+				ceConnected(doc, c)
+			}
+		}
+	}
 	if !suppress {
 		doc.queueChildList(n, nodes, nil, prev, child)
 	}
@@ -341,11 +355,16 @@ func (n *Node) remove(suppress bool) {
 		doc.iteratorsPreRemove(n)
 	}
 	prev, next := n.PrevSibling, n.NextSibling
+	wasConnected := (doc.CustomElements != nil || doc.ceDefsAnywhere) && hasCECandidate(n, true) && parent.IsConnected()
 	n.unlink()
 	doc.baseTreeChanged(n)
 	optionListChanged(parent, n)
+	slotRemovalSteps(parent, n)
 	doc.removedSubtreeState(n, parent)
 	doc.bump()
+	if wasConnected {
+		ceDisconnected(doc, n)
+	}
 	if !suppress {
 		doc.queueChildList(parent, nil, []*Node{n}, prev, next)
 	}
@@ -360,8 +379,16 @@ func (d *Document) adopt(node *Node) {
 	if old == d {
 		return
 	}
-	node.Walk(func(x *Node) bool {
+	var customs []*Node
+	node.WalkShadowIncluding(func(x *Node) bool {
 		x.OwnerDocument = d
+		if x.rare != nil && x.rare.shadow != nil {
+			d.hasShadowRoots = true
+		}
+		if x.Type == ElementNode && x.CEState() == CECustom {
+			customs = append(customs, x)
+			d.ceDefsAnywhere = true
+		}
 		if x.Type == ElementNode && x.LocalName == "base" && x.Namespace == NamespaceHTML {
 			d.hasBase = true
 		}
@@ -378,6 +405,13 @@ func (d *Document) adopt(node *Node) {
 		old.bump()
 	}
 	d.bump()
+	if len(customs) > 0 {
+		for _, x := range customs {
+			if h := ceHooks(x, old); h != nil {
+				h.Adopted(x, old, d)
+			}
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -593,6 +627,9 @@ func (n *Node) Normalize() {
 
 // CloneNode implements Node.cloneNode.
 func (n *Node) CloneNode(deep bool) (*Node, error) {
+	if n.IsShadowRoot() {
+		return nil, newErr("NotSupportedError", "shadow roots cannot be cloned")
+	}
 	return cloneNode(n, nil, deep, nil), nil
 }
 
@@ -625,6 +662,12 @@ func cloneSingle(n *Node, doc *Document) *Node {
 			if n.rare.scriptAlreadyStarted {
 				c.rareData().scriptAlreadyStarted = true
 			}
+			if is := n.IsValue(); is != "" {
+				c.SetIsValue(is)
+			}
+		}
+		if c.CEState() != CEUncustomized && doc.CustomElements != nil {
+			doc.CustomElements.Cloned(c)
 		}
 	default:
 		c = doc.newNode(n.Type)
@@ -647,9 +690,10 @@ func cloneNode(n *Node, doc *Document, deep bool, _ *Node) *Node {
 	if n.Type == DocumentNode {
 		doc = root.OwnerDocument
 	}
-	if n.TemplateContent != nil && deep {
+	if n.TemplateContent != nil && deep && root.TemplateContent != nil {
 		cloneChildrenInto(n.TemplateContent, root.TemplateContent, root.TemplateContent.OwnerDocument)
 	}
+	cloneShadowInto(n, root, doc)
 	if !deep {
 		return root
 	}
@@ -657,15 +701,42 @@ func cloneNode(n *Node, doc *Document, deep bool, _ *Node) *Node {
 	return root
 }
 
+// cloneShadowInto clones src's shadow root into dst if it is clonable.
+// Recursion is bounded by MaxShadowDepth (every level is a shadow tree).
+func cloneShadowInto(src, dst *Node, doc *Document) {
+	sr := src.ShadowRoot()
+	if sr == nil || dst.Type != ElementNode {
+		return
+	}
+	s := sr.rare.shadow
+	if !s.Clonable {
+		return
+	}
+	nsr, err := dst.AttachShadow(ShadowRootInit{Mode: s.Mode, DelegatesFocus: s.DelegatesFocus,
+		SlotAssignment: s.SlotAssignment, Clonable: true, Serializable: s.Serializable})
+	if err != nil {
+		return
+	}
+	nsr.rare.shadow.Declarative = s.Declarative
+	cloneChildrenInto(sr, nsr, doc)
+	if nsr.FirstChild != nil {
+		assignSlottablesForTree(nsr)
+	}
+}
+
 func cloneChildrenInto(src, dstRoot *Node, doc *Document) {
 	x := src.FirstChild
 	dst := dstRoot
 	for x != nil {
 		c := cloneSingle(x, doc)
-		if x.TemplateContent != nil {
+		if x.TemplateContent != nil && c.TemplateContent != nil {
 			cloneChildrenInto(x.TemplateContent, c.TemplateContent, c.TemplateContent.OwnerDocument)
 		}
+		cloneShadowInto(x, c, doc)
 		dst.link(c, nil)
+		if dst.rare != nil && dst.rare.shadowRoot != nil && c.IsSlottable() {
+			assignASlot(c)
+		}
 		if x.FirstChild != nil {
 			x = x.FirstChild
 			dst = c

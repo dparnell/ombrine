@@ -1,0 +1,14 @@
+{
+  "title": "solid, linear and radial gradient backgrounds",
+  "probes": [
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        300,
+        200
+      ]
+    }
+  ]
+}

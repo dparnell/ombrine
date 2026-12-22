@@ -13,6 +13,7 @@ import (
 	"browser/dom"
 	htmlp "browser/html"
 	"browser/internal/geom"
+	"browser/internal/origin"
 	"browser/layout"
 	"browser/netload"
 	"browser/style"
@@ -32,6 +33,7 @@ type docState struct {
 	doc       *dom.Document
 	res       *style.Resolver
 	anim      *anim.Timeline // CSS animations/transitions (lazily created)
+	textMode  bool           // text-mode user sheet installed (textgrid.go)
 	win       scriptWindow
 	h         *host
 	scripting bool
@@ -66,9 +68,11 @@ type docState struct {
 	fontScan   bool
 	images     map[string]*imgEntry
 	imgNodes   map[*dom.Node]string
+	imgPending map[*dom.Node]string // pending image requests (imageKey) of <img> elements
 	resCount   int
 	resBytes   int64
 	resGen     uint64
+	loadGen    uint64 // subresource arrivals read at paint time (tile cache)
 
 	// animated images
 	anims       []*imgEntry
@@ -89,6 +93,7 @@ type docState struct {
 	// viewport + scrolling
 	scrollX, scrollY float64
 	elemScroll       map[*dom.Node][2]float64
+	elemScrollGen    uint64 // bumped by element scrolling (tile cache)
 	restoreScroll    *[2]float64
 	fragmentPending  bool
 
@@ -107,19 +112,32 @@ type docState struct {
 	frameW, frameH float64                 // viewport of a frame (CSS px)
 	blockingParent bool                    // holds a load blocker of parent
 	srcdocText     *string                 // srcdoc source (reload)
-	sandbox        sandboxFlags            // frame sandbox flags at creation
-	originStr      string                  // origin override (srcdoc, about:blank, sandbox)
-	opaque         bool                    // opaque origin (sandboxed)
+	sandbox        sandboxFlags            // active sandboxing flags (frame attribute + inherited)
+	org            origin.Origin           // effective origin, fixed at creation (see newDocIn)
+	opaque         bool                    // org.IsOpaque() (kept for tests and logging)
 }
 
-func (p *Page) newDoc(u *url.URL) *docState { return p.newDocIn(u, nil, nil, sandboxFlags{}) }
+func (p *Page) newDoc(u *url.URL) *docState {
+	return p.newDocIn(u, nil, nil, sandboxFlags{}, nil, false)
+}
 
 // newChildDoc creates the document of a frame element el of parent.
 func (p *Page) newChildDoc(u *url.URL, parent *docState, el *dom.Node, sb sandboxFlags) *docState {
-	return p.newDocIn(u, parent, el, sb)
+	return p.newDocIn(u, parent, el, sb, nil, false)
 }
 
-func (p *Page) newDocIn(u *url.URL, parent *docState, el *dom.Node, sb sandboxFlags) *docState {
+// newDocIn creates a document. Its effective origin follows HTML's rules:
+// about:blank and about:srcdoc inherit the origin (and base URL) of their
+// creator (the initiating document, or the parent for frames); data:
+// documents, documents of sandboxed frames without allow-same-origin,
+// error pages (failed) and internal pages get a fresh opaque origin; every
+// other document gets its URL's origin. Sandboxing flags are inherited
+// from the parent: a frame nested in a sandboxed document is sandboxed
+// at least as strictly.
+func (p *Page) newDocIn(u *url.URL, parent *docState, el *dom.Node, sb sandboxFlags, creator *docState, failed bool) *docState {
+	if parent != nil && parent.sandbox.on {
+		sb = inheritSandbox(parent.sandbox, sb)
+	}
 	p.gen++
 	base := context.Background()
 	if parent != nil {
@@ -129,6 +147,10 @@ func (p *Page) newDocIn(u *url.URL, parent *docState, el *dom.Node, sb sandboxFl
 	scripting := p.cfg.ScriptingEnabled && windowFactory != nil
 	if sb.on && !sb.scripts {
 		scripting = false // sandboxed frame without allow-scripts
+	}
+	internal := isInternalPage(u)
+	if internal {
+		scripting = false // internal pages (about:search, about:error) never run scripts
 	}
 	ds := &docState{
 		p: p, gen: p.gen, ctx: ctx, stopC: cancel, url: u, start: time.Now(),
@@ -150,24 +172,36 @@ func (p *Page) newDocIn(u *url.URL, parent *docState, el *dom.Node, sb sandboxFl
 	doc.ScriptingEnabled = ds.scripting
 	doc.ReadyState = "loading"
 	ds.doc = doc
-	if parent != nil {
-		// about:blank and about:srcdoc inherit the creator's origin and
-		// base URL; sandboxed frames without allow-same-origin get an
-		// opaque origin
-		if u.Scheme == "about" {
-			ds.originStr = parent.origin()
-			ds.opaque = parent.opaque
-			doc.FallbackBaseURL = parent.baseURL().String()
-		}
-		if sb.on && !sb.sameOrigin {
-			ds.originStr, ds.opaque = "null", true
-		}
+	if creator == nil {
+		creator = parent
 	}
+	if n := aboutName(u); (n == "blank" || n == "srcdoc") && creator != nil {
+		doc.FallbackBaseURL = creator.baseURL().String()
+	}
+	switch n := aboutName(u); {
+	case internal || failed:
+		ds.org = origin.NewOpaque()
+	case sb.on && !sb.sameOrigin:
+		ds.org = origin.NewOpaque()
+	case n == "blank" || n == "srcdoc":
+		if creator != nil {
+			ds.org = creator.org // inherited: same identity, also when opaque
+		} else {
+			ds.org = origin.NewOpaque()
+		}
+	default:
+		ds.org = origin.FromURL(u) // fresh opaque for data: and other non-tuple URLs
+	}
+	if ds.org.IsZero() {
+		ds.org = origin.NewOpaque()
+	}
+	ds.opaque = ds.org.IsOpaque()
 	if p.docs == nil {
 		p.docs = map[uint64]*docState{}
 	}
 	p.docs[ds.gen] = ds
 	ds.res = style.NewResolver(doc)
+	ds.res.ForcedDark = p.dark
 	ds.res.SetMedia(ds.mediaEnv())
 	doc.ActivationHook = ds.activation
 	doc.OnSelectionChange = func() { p.dirty = true }
@@ -731,6 +765,7 @@ func (ds *docState) nodeRemoved(root *dom.Node) {
 			ds.styleChanged()
 		case n.IsHTMLElement("img"):
 			delete(ds.imgNodes, n)
+			delete(ds.imgPending, n)
 		case isFrameElement(n):
 			ds.frameRemoved(n)
 		}
@@ -785,7 +820,9 @@ func (ds *docState) viewport() layout.Viewport {
 
 func (ds *docState) mediaEnv() css.MediaEnv {
 	vp := ds.viewport()
-	return css.MediaEnv{Width: vp.W, Height: vp.H, DPR: vp.DPR, NoScripting: !ds.scripting}
+	// forced dark mode also reports a dark preference, so pages with their
+	// own dark theme use it (and are then not remapped, see style/dark.go)
+	return css.MediaEnv{Width: vp.W, Height: vp.H, DPR: vp.DPR, NoScripting: !ds.scripting, PrefersDark: ds.p.dark}
 }
 
 func (ds *docState) viewportChanged() {

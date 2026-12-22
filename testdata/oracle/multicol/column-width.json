@@ -1,0 +1,12 @@
+{
+  "title": "column-width picks the column count",
+  "probes": [
+    {
+      "layout": "#m"
+    },
+    {
+      "layout": ".x",
+      "all": true
+    }
+  ]
+}

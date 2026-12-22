@@ -1,0 +1,17 @@
+{
+  "title": "auto-fill keeps empty tracks",
+  "probes": [
+    {
+      "layout": "#g"
+    },
+    {
+      "layout": "#i1"
+    },
+    {
+      "layout": "#i2"
+    },
+    {
+      "layout": "#i3"
+    }
+  ]
+}

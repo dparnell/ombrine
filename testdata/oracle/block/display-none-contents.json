@@ -1,0 +1,20 @@
+{
+  "title": "display:none and display:contents produce no box",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#c"
+    },
+    {
+      "layout": "#d"
+    },
+    {
+      "layout": "#e"
+    }
+  ]
+}

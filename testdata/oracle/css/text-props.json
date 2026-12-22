@@ -1,0 +1,29 @@
+{
+  "title": "text property computed values",
+  "probes": [
+    {
+      "css": "#a",
+      "prop": "text-transform"
+    },
+    {
+      "css": "#a",
+      "prop": "text-align"
+    },
+    {
+      "css": "#a",
+      "prop": "white-space"
+    },
+    {
+      "css": "#a",
+      "prop": "letter-spacing"
+    },
+    {
+      "css": "#a",
+      "prop": "text-decoration-line"
+    },
+    {
+      "css": "#a",
+      "prop": "text-decoration-style"
+    }
+  ]
+}

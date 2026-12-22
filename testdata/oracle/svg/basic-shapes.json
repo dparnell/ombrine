@@ -1,0 +1,14 @@
+{
+  "title": "rect, circle, ellipse, polygon fills",
+  "probes": [
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        200,
+        150
+      ]
+    }
+  ]
+}

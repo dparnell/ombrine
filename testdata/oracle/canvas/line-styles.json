@@ -1,0 +1,14 @@
+{
+  "title": "caps, joins and dashes",
+  "probes": [
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        200,
+        150
+      ]
+    }
+  ]
+}

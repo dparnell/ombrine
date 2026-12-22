@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"browser/dom"
-	"browser/netload"
 	"browser/style"
 )
 
@@ -74,7 +73,7 @@ func (w *Window) attrChanged(rec dom.MutationRecord) {
 				w.maybeRunScript(el)
 			case el.LocalName == "img" && (name == "src" || name == "srcset" || name == "sizes" || name == "crossorigin"):
 				w.imageRequest(el)
-			case el.LocalName == "link" && (name == "href" || name == "rel" || name == "media") && el.IsConnected():
+			case el.LocalName == "link" && (name == "href" || name == "rel" || name == "media" || name == "crossorigin") && el.IsConnected():
 				if style.IsStylesheetLink(el) && w.OnStylesheetChange != nil {
 					w.OnStylesheetChange(el)
 				}
@@ -210,25 +209,22 @@ func (w *Window) runScriptElement(el *dom.Node) {
 		w.Post("script", func() { w.FireEvent(el, "error", false, false) })
 		return
 	}
-	initiator := w.docURL()
+	module := kind == "module"
+	cors := CrossOriginSetting(el) // the CORS mode is fixed when the fetch starts
 	go func() {
 		ctx, cancel := context.WithTimeout(w.ctx, 60*time.Second)
 		defer cancel()
-		resp, err := ld.Fetch(ctx, netload.Request{URL: u, Dest: netload.DestScript, Initiator: initiator})
-		var text string
-		if err == nil && resp.OK() {
-			text, err = resp.Text()
-		}
-		ok := err == nil && resp != nil && resp.OK()
+		sf, err := w.fetchScript(ctx, u, module, cors)
 		w.Post("script", func() {
-			if !ok {
+			if err != nil {
+				w.consoleOut("error", "Failed to load script "+redactForConsole(u)+": "+err.Error())
 				w.FireEvent(el, "error", false, false)
 				return
 			}
-			if kind == "module" {
-				w.ExecuteModule(el, text, u.String())
+			if module {
+				w.ExecuteModule(el, sf.text, sf.url)
 			} else {
-				w.ExecuteScript(el, text, u.String())
+				w.ExecuteClassicScript(el, sf.text, sf.url, sf.muted)
 			}
 			w.FireEvent(el, "load", false, false)
 		})

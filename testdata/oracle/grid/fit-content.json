@@ -1,0 +1,17 @@
+{
+  "title": "fit-content() clamps auto tracks",
+  "probes": [
+    {
+      "layout": "#g"
+    },
+    {
+      "layout": "#i1"
+    },
+    {
+      "layout": "#i2"
+    },
+    {
+      "layout": "#i3"
+    }
+  ]
+}

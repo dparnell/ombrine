@@ -1,0 +1,15 @@
+{
+  "title": "disc and square list markers (the hr half of this case moved to paint/hr-inset)",
+  "probes": [
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        120,
+        70
+      ]
+    }
+  ],
+  "known_failure": "layout (paint): disc marker ~5px further right than Chromium and square marker 8x9px instead of 5x5px"
+}

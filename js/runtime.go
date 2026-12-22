@@ -56,6 +56,7 @@ type Runtime struct {
 	errorProtos                                                                       [numErrorKinds]*Object
 	errorCtors                                                                        [numErrorKinds]*Object
 	objectCtor, functionCtor, arrayCtor, promiseCtor, regexpCtor, symbolCtor          *Object
+	arraySpeciesGetter                                                                *Object // original get Array[@@species]
 	stringCtor, numberCtor, booleanCtor, mapCtor, setCtor, dateCtor, typedArrayCtor   *Object
 	arrayBufferCtor                                                                   *Object
 	evalFn, throwTypeErrorFn, arrayProtoValues, promiseResolveFn, promiseThen         *Object
@@ -89,7 +90,7 @@ type Runtime struct {
 	timer           *time.Timer
 	apiDepth        int
 	memLimit        int64
-	memCounter      int64
+	mem             memStats
 
 	// host
 	hostClasses        map[*Class]bool
@@ -99,6 +100,21 @@ type Runtime struct {
 	dateNow            func() time.Time
 	location           *time.Location
 	collator           *collate.Collator // lazily created by localeCompare
+
+	// Intl
+	defaultLocale         string
+	intlObj               *Object
+	intlNumberFormatProto *Object
+	defaultNF             *numberFormat
+	defaultNFLocale       string
+	collators             map[string]*collate.Collator
+	dtfCache              map[string]*dateTimeFormat
+	defaultCollator       *collatorObj
+
+	// weak references
+	weakQ      *weakQueue
+	weakNotify *weakNotify
+	kept       []Value // WeakRef targets kept alive until the end of the job
 }
 
 // New creates a runtime with a fresh global environment.
@@ -112,6 +128,7 @@ func New() *Runtime {
 		randState:       uint64(time.Now().UnixNano()) | 1,
 		regexpStepLimit: 50_000_000,
 		location:        time.Local,
+		weakQ:           &weakQueue{},
 	}
 	rt.vm = newVM(rt)
 	rt.initRealm()
@@ -138,7 +155,16 @@ const MaxCallDepthLimit = 100000
 // SetMemoryLimit sets an approximate heap budget in bytes for large
 // allocations made by scripts (0 disables). Exceeding it terminates the
 // running script with an uncatchable InterruptedError.
-func (rt *Runtime) SetMemoryLimit(bytes int64) { rt.memLimit = bytes }
+//
+// The budget is per Runtime: the engine charges the allocations it makes
+// for this Runtime's scripts and periodically measures the memory reachable
+// from this Runtime, so a Runtime over its limit cannot get the scripts of
+// other Runtimes terminated. See SetProcessMemoryLimit for the process-wide
+// safety net.
+func (rt *Runtime) SetMemoryLimit(bytes int64) {
+	rt.memLimit = bytes
+	rt.resetMemAccounting()
+}
 
 // SetTimeLimit bounds the wall-clock time of each top-level entry into the
 // engine (RunScript, Call, Construct, RunJobs). 0 disables.
@@ -167,7 +193,7 @@ func (rt *Runtime) Interrupt(reason any) {
 	rt.interruptMu.Lock()
 	rt.interruptReason = reason
 	rt.interruptMu.Unlock()
-	rt.interruptFlag.Store(1)
+	rt.interruptFlag.Store(flagInterrupt)
 }
 
 // ClearInterrupt resets a pending interrupt.
@@ -176,7 +202,10 @@ func (rt *Runtime) ClearInterrupt() {
 }
 
 func (rt *Runtime) checkInterrupt() error {
-	if rt.interruptFlag.Load() != 0 {
+	if f := rt.interruptFlag.Load(); f != 0 {
+		if f == flagMemCheck {
+			return rt.memCheckRequested()
+		}
 		rt.interruptMu.Lock()
 		r := rt.interruptReason
 		rt.interruptMu.Unlock()
@@ -187,43 +216,6 @@ func (rt *Runtime) checkInterrupt() error {
 	}
 	return nil
 }
-
-// chargeMem accounts for a large allocation.
-func (rt *Runtime) chargeMem(n int) error {
-	if rt.memLimit <= 0 || n <= 0 {
-		return nil
-	}
-	rt.memCounter += int64(n)
-	if rt.memCounter <= rt.memLimit {
-		return nil
-	}
-	// A single request larger than the whole budget can never be satisfied;
-	// refuse it without paying for a collection.
-	if int64(n) > rt.memLimit {
-		rt.memCounter -= int64(n)
-		return &InterruptedError{Reason: "out of memory: heap limit exceeded"}
-	}
-	// reconcile with the actual live heap
-	runtime.GC()
-	live := liveHeapBytes()
-	rt.memCounter = live
-	// Requests of at least chargeUpFront bytes are charged before the
-	// allocation is made, so they must fit on top of what is already live.
-	// (Smaller periodic charges account for memory that is already part of
-	// the live heap.)
-	if live > rt.memLimit || (n >= chargeUpFront && live+int64(n) > rt.memLimit) {
-		rt.memCounter = 0
-		return &InterruptedError{Reason: "out of memory: heap limit exceeded"}
-	}
-	if n >= chargeUpFront {
-		rt.memCounter += int64(n)
-	}
-	return nil
-}
-
-// chargeUpFront is the request size from which chargeMem treats a charge as
-// a reservation for an allocation that has not happened yet.
-const chargeUpFront = 8 << 20
 
 // chargeKeys accounts for an own-key list of n integer-indexed keys (the
 // key slice plus the index strings) before it is built.
@@ -302,7 +294,7 @@ func (rt *Runtime) interruptEntry(epoch uint64, reason any) {
 	rt.interruptMu.Lock()
 	if rt.entryEpoch == epoch {
 		rt.interruptReason = reason
-		rt.interruptFlag.Store(1)
+		rt.interruptFlag.Store(flagInterrupt)
 	}
 	rt.interruptMu.Unlock()
 }
@@ -310,7 +302,8 @@ func (rt *Runtime) interruptEntry(epoch uint64, reason any) {
 func (rt *Runtime) startMemWatch(epoch uint64) {
 	w := &memWatch{}
 	limit := rt.memLimit
-	var lastForced time.Time
+	rt.mem.walkHeap.Store(heapObjectBytes())
+	registerActive(rt)
 	var tick func()
 	tick = func() {
 		w.mu.Lock()
@@ -318,21 +311,29 @@ func (rt *Runtime) startMemWatch(epoch uint64) {
 		if w.stopped {
 			return
 		}
-		// The live-heap figure is only refreshed by a collection, and the
-		// collector lets the heap double first. So a collection is also
-		// forced (at most every few ticks) when the bytes allocated since
-		// then push the heap well past the limit: a script that allocates
-		// without pause is stopped near the limit, not at twice the limit.
-		force := false
-		if heapObjectBytes() > limit+limit/4 && time.Since(lastForced) > 8*memWatchInterval {
-			force = true
-			lastForced = time.Now()
+		ceilingCheck()
+		// Ask the Runtime to measure itself when the process heap has grown
+		// a lot since its last measurement: some allocation was not
+		// charged (or another Runtime is allocating; the request is cheap
+		// and rate-limited by the cost of the previous walk).
+		growth := heapObjectBytes() - rt.mem.walkHeap.Load()
+		min := limit / 4
+		if min < 32<<20 {
+			min = 32 << 20
 		}
-		if force || liveHeapBytes() > limit {
-			runtime.GC()
-			if liveHeapBytes() > limit {
-				rt.interruptEntry(epoch, "out of memory: heap limit exceeded")
-				return
+		if growth > min {
+			now := time.Now().UnixNano()
+			gap := 10 * rt.mem.walkDur.Load()
+			if gap < int64(100*time.Millisecond) {
+				gap = int64(100 * time.Millisecond)
+			}
+			if now-rt.mem.walkReqAt.Load() > gap {
+				rt.mem.walkReqAt.Store(now)
+				rt.interruptMu.Lock()
+				if rt.entryEpoch == epoch {
+					rt.interruptFlag.CompareAndSwap(0, flagMemCheck)
+				}
+				rt.interruptMu.Unlock()
 			}
 		}
 		w.t = time.AfterFunc(memWatchInterval, tick)
@@ -364,7 +365,11 @@ func (rt *Runtime) exitAPI() {
 		if rt.memWatch != nil {
 			rt.memWatch.stop()
 			rt.memWatch = nil
+			unregisterActive(rt)
 		}
+		rt.mem.inNative = false
+		rt.mem.inflight = 0
+		rt.clearKeptObjects()
 		rt.interruptMu.Lock()
 		rt.entryEpoch++ // limit timers of this entry are now void
 		rt.interruptFlag.Store(0)
@@ -379,8 +384,10 @@ func (rt *Runtime) guard(f func() (Value, error)) (v Value, err error) {
 	rt.enterAPI()
 	frames, sp, handlers, depth := len(rt.vm.frames), rt.vm.sp, len(rt.vm.handlers), rt.callDepth
 	reentry := rt.vm.reentry
+	inNative, inflight := rt.mem.inNative, rt.mem.inflight
 	defer func() {
 		if r := recover(); r != nil {
+			rt.mem.inNative, rt.mem.inflight = inNative, inflight
 			// restore VM state
 			rt.vm.truncateFrames(frames)
 			rt.vm.sp = sp
@@ -427,6 +434,7 @@ func (rt *Runtime) RunJobs() { rt.RunJobsErr() }
 func (rt *Runtime) RunJobsErr() error {
 	var stop error
 	rt.guard(func() (Value, error) {
+		rt.drainWeak()
 		for rt.jobsHead < len(rt.jobs) {
 			if err := rt.checkInterrupt(); err != nil {
 				stop = err
@@ -461,11 +469,13 @@ func (rt *Runtime) RunJobsErr() error {
 }
 
 // PendingJobs reports whether microtasks are queued.
-func (rt *Runtime) PendingJobs() bool { return rt.jobsHead < len(rt.jobs) }
+// This includes FinalizationRegistry callbacks queued by the collector.
+func (rt *Runtime) PendingJobs() bool { return rt.jobsHead < len(rt.jobs) || rt.weakQ.n.Load() > 0 }
 
 // ---- object creation ----
 
 func (rt *Runtime) newObjectProto(proto *Object) *Object {
+	rt.alloc(allocObject)
 	return &Object{shape: rt.emptyShape, proto: proto}
 }
 
@@ -480,6 +490,7 @@ func (rt *Runtime) NewArray(vals ...Value) *Object {
 }
 
 func (rt *Runtime) newArrayFromSlice(elems []Value) *Object {
+	rt.alloc(allocObject + 32*cap(elems))
 	return &Object{shape: rt.emptyShape, proto: rt.arrayProto, class: classArray, elems: elems, alen: uint32(len(elems))}
 }
 
@@ -487,6 +498,7 @@ func (rt *Runtime) newArray(capacity int) *Object {
 	if capacity > 1<<16 {
 		capacity = 1 << 16
 	}
+	rt.alloc(allocObject + 32*capacity)
 	return &Object{shape: rt.emptyShape, proto: rt.arrayProto, class: classArray, elems: make([]Value, 0, capacity)}
 }
 
@@ -498,6 +510,7 @@ func (rt *Runtime) arrayCreate(length int64, proto *Object) (*Object, error) {
 	if proto == nil {
 		proto = rt.arrayProto
 	}
+	rt.alloc(allocObject)
 	a := &Object{shape: rt.emptyShape, proto: proto, class: classArray, alen: uint32(length)}
 	if length > 0 && length <= 1<<16 {
 		if err := rt.chargeMem(int(length) * 32); err != nil {
@@ -512,6 +525,7 @@ func (rt *Runtime) arrayCreate(length int64, proto *Object) (*Object, error) {
 }
 
 func (rt *Runtime) newStringObject(s *jsString, proto *Object) *Object {
+	rt.alloc(allocObject)
 	o := &Object{shape: rt.emptyShape, proto: proto, class: classString, primitive: strVal(s)}
 	o.ex = stringExotic{}
 	o.setOwn(wkey("length"), Number(float64(s.n)), 0)

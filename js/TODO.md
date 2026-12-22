@@ -7,22 +7,41 @@ for ES2024/2025 methods that Node 20 lacks. The test suite also includes the
 hardening tests in `hardening_test.go`.
 
 ## Missing features
-- **Intl** is not implemented.
-  - The `toLocale*String`, `localeCompare` and `toLocale{Upper,Lower}Case`
-    methods validate their `locales` argument (a malformed tag throws a
-    RangeError), but otherwise ignore it.
-  - Output uses fixed en-US formats. Collation uses the x/text/collate
-    root locale.
+- **Intl** (intl*.go) covers NumberFormat, PluralRules, DateTimeFormat,
+  RelativeTimeFormat, Collator, ListFormat, Segmenter, DisplayNames, Locale,
+  getCanonicalLocales and supportedValuesOf, with locale data for en, fr,
+  de, es, it, pt, nl, ja, zh, ko, ru and ar (plus en-GB/AU/CA/IN, fr-CA,
+  de-CH/AT, pt-PT, es-MX/US/419, zh-TW, ar-AE/MA/DZ/TN). Other languages
+  fall back to en (and are not reported by `supportedLocalesOf`). Gaps:
+  - only the Gregorian calendar; `calendar`, `collation` and `caseFirst`
+    are validated and reported but not applied (x/text/collate has no
+    case-first);
+  - unit names and currency names are English in every locale; compact
+    long forms exist for European languages only;
+  - DateTimeFormat builds patterns from a small skeleton table, so rare
+    field combinations get a generic space-joined pattern; time zone names
+    other than offsets are English (`short`/`long`/`*Generic` for common
+    zones);
+  - `formatRange` does not collapse shared date fields;
+  - DisplayNames has a small English-only name table (falls back to the
+    code);
+  - plural ranges use the end value's category.
+  `rt.SetDefaultLocale(tag)` sets the default locale (default `en-US`).
+  Dates use `\u0020` rather than ICU 72's `\u202f` before AM/PM, like
+  browsers do for compatibility.
 - **Atomics** are missing. A `SharedArrayBuffer` constructor exists, but there
   is no cross-thread sharing, since a Runtime is single-threaded.
 - **Explicit resource management** is not supported: no `using`,
   `await using`, `DisposableStack` or `Symbol.dispose`.
 - **Other recent proposals** that are not done: `Math.sumPrecise`,
   `Uint8Array.fromBase64`/`toBase64`, and `Iterator.concat`.
-- **Weak references are strong.**
-  - `WeakMap`, `WeakSet` and `WeakRef` keep their keys and targets alive for
-    the life of the Runtime.
-  - `FinalizationRegistry` never calls its cleanup callbacks.
+- **Weak references** (weak.go) are real: `WeakRef`, `WeakMap`/`WeakSet`
+  (ephemerons: the value is stored on the key object, so a value that
+  references its own key does not keep the pair alive) and
+  `FinalizationRegistry` (cleanup callbacks are queued from Go cleanups
+  and run as jobs by `RunJobs`). Collection depends on the Go GC, so it is
+  not deterministic. Symbol-keyed WeakMap entries (registered symbols are
+  rejected) hold their values strongly while the symbol is alive.
 - **`caller` and `arguments` on functions.** Sloppy functions have no own
   `caller`/`arguments` properties, and `Function.prototype` has no poison-pill
   accessors (matching SpiderMonkey's observable shape for own keys).
@@ -57,11 +76,20 @@ hardening tests in `hardening_test.go`.
   the error is constructed.
 - **for-in over a Proxy** does not re-check `has` for each key while
   iterating (like V8).
-- **Memory limit.** `SetMemoryLimit` measures the process-wide live Go heap.
-  - The heap is sampled every 25 ms while script runs, and large allocations
-    (strings, arrays, buffers, JSON) are charged up front.
-  - With several Runtimes in one process, choose a process-wide budget.
-  - The default is 1 GiB.
+- **Memory limit.** `SetMemoryLimit` is per Runtime (memacct.go).
+  - Allocations made by script are charged to the Runtime (objects,
+    closures, environments, strings, array and buffer storage, ...). When
+    the charge since the last measurement passes a trigger, the Runtime
+    measures what it really retains by walking its reachable graph, and is
+    terminated only if that exceeds its limit. Garbage therefore never
+    counts against a Runtime.
+  - A watcher also requests a walk when the process heap grows a lot with
+    little charged (an allocation path that is not charged).
+  - `SetProcessMemoryLimit` (default 4 GiB) is a last-resort ceiling on the
+    process heap: the Runtime with the largest measured usage is
+    terminated.
+  - `rt.MemoryUsage()` / `rt.MeasureMemory()` report usage.
+  - The default limit is 1 GiB.
 
 ## Performance
 - The interpreter runs at about 10–15 ns per simple opcode, with no JIT.
@@ -87,43 +115,89 @@ enforce this:
   - The parser counts nesting (`syntax.MaxDepth`, 1000), including nested
     function and class declarations, `new new …` and `a ** b ** …`.
   - The analyzer and compiler refuse trees deeper than `maxCompileDepth`
-    (1200; the analyzer allows 4x). Operator, member and call chains are
-    built in a loop by the parser, so this is what bounds them.
-    **Compatibility gap:** `a + b + …` with more than about 1200 terms, or
-    `else if` chains longer than 1000, are a SyntaxError. Real code rarely
-    has them, but generated code can. Fixing it needs an iterative walk of
-    left-deep chains in the analyzer and compiler.
+    (1200; the analyzer allows 4x). Binary/logical operator chains
+    (`a + b + …`, `a || b || …`, also in conditions) and `else if` chains
+    are compiled iteratively, so 10^6 terms work. Member, call, optional,
+    tagged-template and comma-in-call chains still count as nesting:
+    `a.b.c…` with more than about 1200 links is "code too deeply nested".
   - Natives that walk nested values (JSON, `flat`, nested `join`, proxy
     chains) charge each level to the call depth (`enterNative`), so nesting
     walks inside callbacks cannot multiply their limits.
     `SetMaxCallDepth` is clamped to `MaxCallDepthLimit`.
   - `TestReviewRecursion` runs all of this with a 64 MB Go stack.
-- **Memory.** One hostile Runtime can get the scripts of the *other*
-  Runtimes in the process terminated, because the limit measures the
-  process heap. Per-runtime accounting would be a large change.
-  - The resident size can reach about twice the limit (garbage that the
-    collector has not yet freed), and a single native call can overshoot by
-    the size of its own result before the 25 ms sampler notices.
+- **Memory.** Accounting is per Runtime (see above). A single native call
+  can overshoot by the size of its own result before the next check.
 - **Regular expressions** are limited to 2^18 code units of source, 65535
   capturing groups and 1024 groups sharing one name.
 - **BigInt** values are limited to 2^20 bits.
-- Still slow but interruptible: `s = "x" + s` in a loop is quadratic (the
-  rope is flattened on each prepend), as are thousands of labels on one
-  statement.
-
-Conformance bugs noticed during the review (no safety impact):
-- `(function () { let x; { eval("var x") } })()` must be a SyntaxError.
-- `%TypedArray%.prototype.slice` with a species result on the same buffer
-  must copy byte by byte, front to back (overlap is observable).
-- The completion value of `try { class B extends F {} }` leaks `null` when
-  `F.prototype` is null.
-- `toLowerCase` on strings longer than 64 KiB uses the streaming x/text
-  transformer, whose handling of final sigma is correct; the whole-string
-  `cases.Lower(...).String` used for short strings loses the context once
-  its buffer grows (an x/text inconsistency), so the two can differ at
-  position 513 of a long run of capital sigmas.
+- Still slow but interruptible: thousands of labels on one statement.
 
 Cross-package (webapi): `console.*` goes through `js.Inspect`, which is now
 bounded per value, but the console keeps no limit on the number or size of
 messages: `for (;;) console.log("x".repeat(1e5))` is only stopped by the
 time limit, and a top-level string argument is passed through whole.
+
+## Site-compat findings
+
+1. Fixed: `await` in async arrow functions inside class field initializers.
+2. Fixed: `Intl` exists (see Missing features for its gaps).
+
+## For webapi
+
+- **Host classes across windows.** `rt.NewConstructor(name, length, fn)`
+  makes a native constructor: `fn(rt, this, args, newTarget)` gets
+  `newTarget == nil` for a plain call and the `new.target` object for
+  `new`, `Reflect.construct` and `super(...)` from a subclass, whatever
+  realm the caller is in. Use `rt.PrototypeFromNewTarget(newTarget,
+  defaultProto)` to pick the prototype (it follows `newTarget.prototype`,
+  so subclasses and other windows' constructors work), set the
+  `prototype` property yourself, and return the new object.
+  `rt.ConstructWithNewTarget(fn, newTarget, args...)` constructs from Go;
+  `(*Object).IsConstructor()` tests constructability. For cross-window
+  access (`new otherWindow.Foo()`), expose the *other* runtime's
+  constructor object through the membrane as a constructor: wrap it with
+  `NewConstructor` and forward to `ConstructWithNewTarget` in the owning
+  runtime.
+- **Binary data without copies** (binary.go):
+  - `rt.NewArrayBuffer(data []byte) *Object` takes ownership of `data`
+    (no copy; charged to the Runtime's memory limit);
+    `rt.NewTypedArray(kind, buf)`, `rt.NewUint8Array(buf)`,
+    `rt.NewUint8ClampedArray(buf)` view it.
+  - `(o *Object) ArrayBufferBytes() ([]byte, bool)` and
+    `TypedArrayBytes() ([]byte, TypedArrayKind, bool)` return the live
+    backing bytes (aliasing: writes from either side are visible to the
+    other; do not keep the slice across script execution if the buffer can
+    be detached or resized). `BufferSourceBytes(v)` accepts any
+    BufferSource (ArrayBuffer, typed array, DataView).
+    `rt.DetachArrayBuffer(o)` detaches (transfer semantics).
+  - A 4 MB round trip (Go -> ArrayBuffer -> Uint8ClampedArray -> Go) costs
+    about 0.4 ms.
+  - Switch over: canvas `ImageData` should build its `data` with
+    `NewUint8ClampedArray(NewArrayBuffer(pixels))` and read pixels back
+    with `TypedArrayBytes` (no per-element Set/Get); `TextEncoder.encode`
+    should return `NewUint8Array(NewArrayBuffer(utf8))`;
+    `TextDecoder.decode`, `Blob` parts, `fetch` bodies and `WebSocket.send`
+    should read input with `BufferSourceBytes`; `Response.arrayBuffer()`
+    and `Blob.arrayBuffer()` should hand their byte slice to
+    `NewArrayBuffer` (copy first if the slice is shared).
+- **Weak references.** FinalizationRegistry callbacks are queued from a Go
+  cleanup goroutine. `rt.SetWeakNotify(f)` registers a callback (called
+  from any goroutine) when a callback becomes pending, so the event loop
+  can schedule `RunJobs` on the runtime's goroutine; `PendingJobs`
+  includes them.
+- **Memory.** `SetMemoryLimit` is now per Runtime; a window's runtime can
+  be given its own budget. `js.SetProcessMemoryLimit` sets the process
+  ceiling.
+- **Locale / time zone.** `rt.SetDefaultLocale(navigator.language)` and
+  `rt.SetTimeZone(loc)` set the defaults Intl and `toLocale*String` use.
+
+## Oracle findings
+
+Found by the differential harness against headless Chromium
+(`go run ./cmd/oracle -filter <case>`, cases in `testdata/oracle/`, marked
+`known_failure`; remove the marker when fixed — the run reports XPASS).
+
+- (fixed) **js/scope-hoisting** — function-level `let` TDZ
+  (`(function(){ var x = m; let m = 1 })()` must throw ReferenceError)
+  was missing in the first oracle run and now matches Chromium; the case
+  guards it.

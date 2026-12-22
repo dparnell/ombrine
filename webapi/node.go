@@ -153,7 +153,6 @@ func (w *Window) installNode() {
 		c.Check(c.Node().RemoveChild(c.NodeArg(0)))
 		return c.Arg(0)
 	})
-	n.Method("getRootNode", 0, func(c *Call) js.Value { return w.Wrap(c.Node().Root()) })
 
 	// DocumentType
 	dt := w.DefineClass("DocumentType", "Node", nil, 0)
@@ -280,7 +279,6 @@ func (w *Window) installCharacterData() {
 		return w.Wrap(r)
 	})
 	t.Getter("wholeText", func(c *Call) js.Value { return Str(c.Node().WholeText()) })
-	t.Getter("assignedSlot", func(c *Call) js.Value { return js.Null })
 	w.DefineClass("CDATASection", "Text", nil, 0)
 	w.DefineClass("Comment", "CharacterData", func(c *Call) js.Value {
 		w.setWrapper(w.doc.CreateComment(c.StrOr(0, "")), c.This.Object())

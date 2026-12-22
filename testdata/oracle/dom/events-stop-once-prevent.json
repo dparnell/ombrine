@@ -1,0 +1,8 @@
+{
+  "title": "once, stopImmediatePropagation, preventDefault and CustomEvent detail",
+  "probes": [
+    {
+      "js": "(function(){var log=[],a=document.getElementById('a'),o=document.getElementById('o');a.addEventListener('t',function(e){log.push('once')},{once:true});a.addEventListener('t',function(e){log.push('1');e.stopImmediatePropagation()});a.addEventListener('t',function(e){log.push('2')});o.addEventListener('t',function(){log.push('outer')});var e1=new Event('t',{bubbles:true,cancelable:true});var r1=a.dispatchEvent(e1);a.dispatchEvent(new Event('t',{bubbles:true}));var e2=new CustomEvent('c',{cancelable:true,detail:{k:5}});a.addEventListener('c',function(e){log.push(e.detail.k);e.preventDefault()});return [log,r1,a.dispatchEvent(e2),e2.defaultPrevented,location.hash];})()"
+    }
+  ]
+}

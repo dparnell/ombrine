@@ -1,0 +1,14 @@
+{
+  "title": "arcs, beziers, ellipse",
+  "probes": [
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        200,
+        150
+      ]
+    }
+  ]
+}

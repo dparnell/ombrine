@@ -1,0 +1,17 @@
+{
+  "title": "align-self overrides",
+  "probes": [
+    {
+      "layout": "#f"
+    },
+    {
+      "layout": "#i1"
+    },
+    {
+      "layout": "#i2"
+    },
+    {
+      "layout": "#i3"
+    }
+  ]
+}

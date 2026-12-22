@@ -1,0 +1,8 @@
+{
+  "title": "Date UTC arithmetic and ISO parsing",
+  "probes": [
+    {
+      "js": "(function(){var d=new Date(Date.UTC(2020,1,29,23,59,59,999));return [d.toISOString(),d.getUTCDay(),d.getTime(),new Date('2021-03-04T05:06:07Z').getTime(),Date.UTC(1970,0,1),new Date(8.64e15+1).getTime(),new Date(2020,0,31).getMonth(),d.toJSON(),Date.parse('2000-01-01')];})()"
+    }
+  ]
+}

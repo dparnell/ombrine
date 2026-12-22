@@ -1,0 +1,8 @@
+{
+  "title": "String methods",
+  "probes": [
+    {
+      "js": "['abc'.padStart(6,'12'),'a-b-c'.replaceAll('-','+'),'abc'.at(-1),' x '.trim()+'|','\\u0041\\u030a'.normalize('NFC').length,'ab'.localeCompare('ab'),'aXbX'.split('X'),'abc'.codePointAt(1),String.fromCodePoint(128512).length,'Straße'.toUpperCase(),'İ'.toLowerCase().length,'%E4'.length,encodeURIComponent('a b&é'),decodeURIComponent('%F0%9F%98%80').length,'x'.repeat(3)]"
+    }
+  ]
+}

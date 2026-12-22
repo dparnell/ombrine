@@ -1,0 +1,12 @@
+{
+  "title": "column-fill:auto fills columns sequentially",
+  "probes": [
+    {
+      "layout": "#m"
+    },
+    {
+      "layout": ".x",
+      "all": true
+    }
+  ]
+}

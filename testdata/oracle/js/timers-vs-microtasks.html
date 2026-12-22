@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>timers-vs-microtasks</title>
+<style>
+html,body{margin:0}body{font:16px/20px "DejaVu Sans",sans-serif;color:#000;background:#fff}
+</style></head>
+<body>
+<script>window.log=[];setTimeout(function(){log.push("t0");Promise.resolve().then(function(){log.push("t0-micro")})},0);setTimeout(function(){log.push("t0b")},0);setTimeout(function(){log.push("t5")},5);Promise.resolve().then(function(){log.push("p1")}).then(function(){log.push("p2")});queueMicrotask(function(){log.push("qm")});log.push("sync");</script>
+</body></html>

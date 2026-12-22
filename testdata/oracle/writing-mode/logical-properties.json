@@ -1,0 +1,11 @@
+{
+  "title": "logical properties in horizontal-tb",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    }
+  ]
+}

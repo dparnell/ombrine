@@ -1,0 +1,13 @@
+{
+  "title": "specificity, !important and zero-specificity :where",
+  "probes": [
+    {
+      "css": "#a",
+      "prop": "color"
+    },
+    {
+      "css": "#a",
+      "prop": "background-color"
+    }
+  ]
+}

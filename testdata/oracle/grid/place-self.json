@@ -1,0 +1,14 @@
+{
+  "title": "place-self shorthand",
+  "probes": [
+    {
+      "layout": "#g"
+    },
+    {
+      "layout": "#i1"
+    },
+    {
+      "layout": "#i2"
+    }
+  ]
+}

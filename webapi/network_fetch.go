@@ -9,8 +9,11 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 
+	"browser/internal/origin"
+	"browser/internal/secfetch"
 	"browser/js"
 	"browser/netload"
 )
@@ -31,7 +34,10 @@ type netRequest struct {
 	referrer    string // "client", "" (no referrer) or an absolute URL
 	refPolicy   string
 	docURL      *url.URL
-	origin      string
+	origin      string        // serialized request origin ("null" if opaque)
+	org         origin.Origin // the request origin: the document's effective origin
+	topURL      *url.URL      // top-level document URL (site for cookies)
+	preflight   bool          // use-CORS-preflight flag (XHR upload listeners)
 	loader      *netload.Loader
 }
 
@@ -83,24 +89,7 @@ func splitList(v string) []string {
 
 // corsCheck implements the CORS check on a response.
 func corsCheck(h http.Header, origin string, include bool) error {
-	acao := h.Values("Access-Control-Allow-Origin")
-	if len(acao) != 1 {
-		return errors.New("No 'Access-Control-Allow-Origin' header is present on the requested resource.")
-	}
-	v := trimHTTPWS(acao[0])
-	if !include && v == "*" {
-		return nil
-	}
-	if v != origin {
-		return errors.New("The 'Access-Control-Allow-Origin' header has a value '" + v + "' that is not equal to the supplied origin.")
-	}
-	if !include {
-		return nil
-	}
-	if trimHTTPWS(h.Get("Access-Control-Allow-Credentials")) != "true" {
-		return errors.New("The value of the 'Access-Control-Allow-Credentials' header in the response is not 'true' when the request's credentials mode is 'include'.")
-	}
-	return nil
+	return secfetch.Check(h, origin, include)
 }
 
 func credMode(s string) netload.CredentialsMode {
@@ -184,91 +173,75 @@ func containsFold(list []string, s string) bool {
 }
 
 // doFetch performs a request with the Fetch Standard's mode/CORS rules.
-// It may be called from any goroutine.
+// Every decision (same-origin shortcut, credentials, CORS check, Origin
+// header, preflight, redirect tainting) is made against the request's
+// origin r.org, the document's effective origin: an opaque origin (a
+// sandboxed document without allow-same-origin, a data: document) is
+// cross-origin with every URL, including its own document URL, and sends
+// "Origin: null". It may be called from any goroutine.
 func doFetch(ctx context.Context, r *netRequest) (*netResponse, error) {
 	if r.loader == nil {
 		return nil, &netError{msg: "no network loader"}
 	}
+	if r.org.IsZero() {
+		// callers always set the origin; fail closed if one does not
+		r.org = origin.NewOpaque()
+	}
 	scheme := strings.ToLower(r.url.Scheme)
-	isSame := false
 	switch scheme {
-	case "http", "https":
-		isSame = netload.SameOrigin(r.docURL, r.url)
-	case "data", "about":
-		isSame = true
+	case "http", "https", "data", "about":
 	case "blob":
-		isSame = netload.Origin(r.url) == r.origin
+		return r.blobFetch()
 	case "file":
-		isSame = r.docURL != nil && r.docURL.Scheme == "file"
-		if !isSame {
+		if !origin.SameOriginURL(r.org, r.url) {
 			return nil, &netError{msg: "Not allowed to load local resource: " + r.url.String()}
 		}
 	default:
 		return nil, &netError{msg: "URL scheme \"" + scheme + "\" is not supported."}
 	}
-	if !isSame {
-		switch {
-		case r.mode == "same-origin":
-			return nil, &netError{msg: "Request mode is \"same-origin\" but the URL's origin is not same as the request origin " + r.origin + "."}
-		case r.mode == "cors" && scheme != "http" && scheme != "https":
-			return nil, &netError{msg: "Cross origin requests are only supported for HTTP."}
+	sr := secfetch.Request{
+		URL: r.url, Method: r.method, Header: r.header, Body: r.body, Dest: netload.DestEmpty,
+		Origin: r.org, Initiator: r.docURL, TopLevel: r.topURL,
+		ReferrerPolicy: r.refPolicy, Cache: cacheMode(r.cache),
+		UnsafeHeaders: unsafeHeaderNames(r.header), ForcePreflight: r.preflight,
+	}
+	if sr.TopLevel == nil {
+		sr.TopLevel = r.docURL
+	}
+	switch r.mode {
+	case "no-cors":
+		sr.Mode = secfetch.NoCORS
+	case "same-origin":
+		sr.Mode = secfetch.SameOrigin
+	default:
+		sr.Mode = secfetch.CORS
+	}
+	switch r.credentials {
+	case "omit":
+		sr.Credentials = secfetch.CredOmit
+	case "include":
+		sr.Credentials = secfetch.CredInclude
+	}
+	switch r.redirect {
+	case "error":
+		sr.Redirect = netload.RedirectError
+	case "manual":
+		sr.Redirect = netload.RedirectManual
+	}
+	switch r.referrer {
+	case "client":
+	case "":
+		sr.NoReferrer = true
+	default:
+		if u, err := netload.ParseURL(r.referrer); err == nil {
+			sr.Referrer = u
 		}
 	}
-	header := r.header.Clone()
-	if header == nil {
-		header = http.Header{}
-	}
-	include := r.credentials == "include"
-	httpish := scheme == "http" || scheme == "https"
-	if httpish && ((!isSame && r.mode == "cors") || (r.method != "GET" && r.method != "HEAD")) {
-		header.Set("Origin", r.origin)
-	}
-	// CORS preflight
-	if !isSame && r.mode == "cors" {
-		unsafe := unsafeHeaderNames(r.header)
-		if !isSimpleMethod(r.method) || len(unsafe) > 0 {
-			ph := http.Header{}
-			ph.Set("Origin", r.origin)
-			ph.Set("Access-Control-Request-Method", r.method)
-			if len(unsafe) > 0 {
-				ph.Set("Access-Control-Request-Headers", strings.Join(unsafe, ","))
-			}
-			pr := netload.Request{URL: r.url, Method: "OPTIONS", Header: ph, Initiator: r.docURL, TopLevel: r.docURL,
-				Credentials: netload.CredentialsOmit, Redirect: netload.RedirectError, Cache: netload.CacheNoStore, NoReferrer: r.referrer == ""}
-			presp, err := r.loader.Fetch(ctx, pr)
-			if err != nil {
-				return nil, wrapNetErr(ctx, err)
-			}
-			if presp.Status < 200 || presp.Status > 299 {
-				return nil, &netError{msg: "Response to preflight request doesn't pass access control check: It does not have HTTP ok status."}
-			}
-			if err := corsCheck(presp.Header, r.origin, include); err != nil {
-				return nil, &netError{msg: "Response to preflight request doesn't pass access control check: " + err.Error()}
-			}
-			methods := splitList(strings.Join(presp.Header.Values("Access-Control-Allow-Methods"), ","))
-			if !isSimpleMethod(r.method) && !containsFold(methods, r.method) && !(!include && containsFold(methods, "*")) {
-				return nil, &netError{msg: "Method " + r.method + " is not allowed by Access-Control-Allow-Methods in preflight response."}
-			}
-			allowed := splitList(strings.Join(presp.Header.Values("Access-Control-Allow-Headers"), ","))
-			for _, n := range unsafe {
-				if containsFold(allowed, n) || (!include && containsFold(allowed, "*") && n != "authorization") {
-					continue
-				}
-				return nil, &netError{msg: "Request header field " + n + " is not allowed by Access-Control-Allow-Headers in preflight response."}
-			}
-		}
-	}
-	req := *r
-	req.header = header
-	lr := req.loadReq()
-	if r.mode == "no-cors" && !isSame {
-		// no-cors requests may only follow redirects.
-		lr.Redirect = netload.RedirectFollow
-	}
-	resp, err := r.loader.Fetch(ctx, lr)
+	sresp, err := secfetch.Fetch(ctx, r.loader, sr)
 	if err != nil {
 		return nil, wrapNetErr(ctx, err)
 	}
+	resp := sresp.Response
 	out := &netResponse{
 		typ:        "basic",
 		status:     resp.Status,
@@ -282,28 +255,15 @@ func doFetch(ctx context.Context, r *netRequest) (*netResponse, error) {
 	for _, u := range resp.URLList {
 		out.urlList = append(out.urlList, u.String())
 	}
-	crossOrigin := !isSame
-	if httpish {
-		for _, u := range resp.URLList {
-			if !netload.SameOrigin(r.docURL, u) {
-				crossOrigin = true
-			}
-		}
-	}
 	if r.redirect == "manual" && isRedirectStatus(resp.Status) && resp.Header.Get("Location") != "" {
 		return &netResponse{typ: "opaqueredirect", url: out.url, urlList: out.urlList, header: &headers{}, nullBody: true}, nil
 	}
-	if crossOrigin {
-		switch r.mode {
-		case "no-cors":
-			return &netResponse{typ: "opaque", header: &headers{}, nullBody: true}, nil
-		case "same-origin":
-			return nil, &netError{msg: "Request mode is \"same-origin\" but the response was redirected cross-origin."}
-		}
-		if err := corsCheck(resp.Header, r.origin, include); err != nil {
-			return nil, &netError{msg: "Access to resource at '" + r.url.String() + "' from origin '" + r.origin + "' has been blocked by CORS policy: " + err.Error()}
-		}
+	switch sresp.Tainting {
+	case secfetch.Opaque:
+		return &netResponse{typ: "opaque", header: &headers{}, nullBody: true}, nil
+	case secfetch.CORSOK:
 		out.typ = "cors"
+		include := r.credentials == "include"
 		exposed := splitList(strings.Join(resp.Header.Values("Access-Control-Expose-Headers"), ","))
 		all := !include && containsFold(exposed, "*")
 		h := &headers{}
@@ -316,7 +276,7 @@ func doFetch(ctx context.Context, r *netRequest) (*netResponse, error) {
 			}
 		}
 		out.header = h
-	} else {
+	default:
 		h := headersFromHTTP(resp.Header)
 		h.del("set-cookie")
 		h.del("set-cookie2")
@@ -326,6 +286,29 @@ func doFetch(ctx context.Context, r *netRequest) (*netResponse, error) {
 		out.nullBody = len(out.body) == 0
 	}
 	return out, nil
+}
+
+// blobFetch serves a blob: URL from the blob URL store. A blob URL can only
+// be fetched by documents of the origin that created it (compared as
+// origins, so a blob URL created by one opaque document is not readable
+// by another, and a sandboxed document cannot read blob URLs of its URL's
+// origin).
+func (r *netRequest) blobFetch() (*netResponse, error) {
+	if r.method != "" && r.method != "GET" {
+		return nil, &netError{msg: "blob URLs only support GET"}
+	}
+	e := lookupBlobURL(r.url.String())
+	if e == nil || e.key != r.org.Key() {
+		return nil, &netError{msg: "Failed to fetch: blob URL not found"}
+	}
+	h := http.Header{}
+	h.Set("Content-Length", strconv.Itoa(len(e.blob.data)))
+	if e.blob.typ != "" {
+		h.Set("Content-Type", e.blob.typ)
+	}
+	u := netload.StripFragment(r.url).String()
+	return &netResponse{typ: "basic", url: u, urlList: []string{u}, status: 200, statusText: "OK",
+		header: headersFromHTTP(h), body: append([]byte(nil), e.blob.data...)}, nil
 }
 
 func wrapNetErr(ctx context.Context, err error) error {
@@ -338,10 +321,13 @@ func wrapNetErr(ctx context.Context, err error) error {
 	return &netError{msg: err.Error()}
 }
 
-// netContext returns the document URL and origin for requests.
-func (w *Window) netContext() (*url.URL, string) {
-	return w.docURL(), w.origin()
+// netContext returns the document URL and effective origin for requests.
+func (w *Window) netContext() (*url.URL, origin.Origin) {
+	return w.docURL(), w.effOrigin()
 }
+
+// topDocURL is the top-level document's URL (site for cookies).
+func (w *Window) topDocURL() *url.URL { return w.topWindow().docURL() }
 
 // toLoadURL converts a URL record to a netload URL.
 func toLoadURL(rec *urlRec) (*url.URL, error) {
@@ -583,7 +569,8 @@ func (w *Window) buildRequest(c *Call, input, init js.Value) *request {
 				if !ok {
 					c.TypeError("Failed to construct 'Request': Referrer '%s' is not a valid URL.", s)
 				}
-				if rec.String() == "about:client" || rec.origin() != w.origin() {
+				ru, rerr := netload.ParseURL(rec.String())
+				if rec.String() == "about:client" || rerr != nil || !origin.SameOriginURL(w.effOrigin(), ru) {
 					r.referrer = "client"
 				} else {
 					r.referrer = rec.String()
@@ -896,11 +883,11 @@ func (w *Window) startFetch(r *request) js.Value {
 		reject(w.ErrorValue(TypeErr("Failed to fetch")))
 		return p.Value()
 	}
-	docURL, origin := w.netContext()
+	docURL, org := w.netContext()
 	nr := &netRequest{
 		url: u, method: r.method, header: r.headers.toHTTP(), mode: r.mode, credentials: r.credentials,
 		cache: r.cache, redirect: r.redirect, referrer: r.referrer, refPolicy: r.refPolicy,
-		docURL: docURL, origin: origin, loader: w.host.Loader(),
+		docURL: docURL, origin: org.Serialize(), org: org, topURL: w.topDocURL(), loader: w.host.Loader(),
 	}
 	if !r.body.null {
 		nr.body = r.body.data

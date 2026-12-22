@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>async-await-order</title>
+<style>
+html,body{margin:0}body{font:16px/20px "DejaVu Sans",sans-serif;color:#000;background:#fff}
+</style></head>
+<body>
+<script>window.log=[];async function a(){log.push("a1");await null;log.push("a2");await new Promise(function(r){setTimeout(r,0)});log.push("a3")}a().then(function(){log.push("done")});Promise.resolve().then(function(){log.push("p")});log.push("sync");</script>
+</body></html>

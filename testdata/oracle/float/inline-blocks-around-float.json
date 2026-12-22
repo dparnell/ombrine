@@ -1,0 +1,14 @@
+{
+  "title": "line boxes shorten next to a float",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#c"
+    }
+  ]
+}

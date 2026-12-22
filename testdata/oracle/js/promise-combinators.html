@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>promise-combinators</title>
+<style>
+html,body{margin:0}body{font:16px/20px "DejaVu Sans",sans-serif;color:#000;background:#fff}
+</style></head>
+<body>
+<script>window.res=null;var d=function(v,ms,bad){return new Promise(function(ok,no){setTimeout(function(){bad?no(new Error(v)):ok(v)},ms)})};Promise.all([Promise.all([d("a",5),d("b",1)]),Promise.allSettled([d("x",1),d("y",2,true)]).then(function(r){return r.map(function(s){return s.status+":"+(s.value||s.reason.message)})}),Promise.race([d("slow",8),d("fast",2)]),Promise.any([d("e1",1,true),d("ok",3)])]).then(function(v){window.res=v});</script>
+</body></html>

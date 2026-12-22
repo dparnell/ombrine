@@ -1,0 +1,18 @@
+{
+  "title": "equal-width tab bar with an active underline",
+  "source": "top-site pattern reduction (repository tabs pattern), rewritten as original markup",
+  "probes": [
+    {
+      "layout": "#t1"
+    },
+    {
+      "layout": "#t2"
+    },
+    {
+      "layout": "#t3"
+    },
+    {
+      "layout": "#panel"
+    }
+  ]
+}

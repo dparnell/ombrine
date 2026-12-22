@@ -1,0 +1,13 @@
+{
+  "title": "computed transform is a matrix",
+  "probes": [
+    {
+      "css": "#a",
+      "prop": "transform"
+    },
+    {
+      "css": "#b",
+      "prop": "transform"
+    }
+  ]
+}

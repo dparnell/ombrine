@@ -231,7 +231,7 @@ func TestFeatureDetection(t *testing.T) {
 		`typeof Element.prototype.matches + typeof Element.prototype.closest`, "functionfunction",
 		`typeof Node.prototype.contains + typeof Element.prototype.getBoundingClientRect`, "functionfunction",
 		`typeof DOMRect + typeof DOMMatrix + typeof DOMPoint`, "functionfunctionfunction",
-		`typeof window.HTMLElement.prototype.attachShadow`, "undefined",
+		`typeof window.HTMLElement.prototype.attachShadow + typeof Element.prototype.attachShadow`, "functionfunction",
 		`typeof customElements.define`, "function",
 	)
 	noErrors(t, e)

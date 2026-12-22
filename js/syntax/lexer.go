@@ -302,7 +302,6 @@ func (l *Lexer) Next() Token {
 				l.scanIdentifier(&t)
 				t.Type = TPrivateName
 				t.Kw = KwNone
-				t.Pos--
 				break
 			}
 		}

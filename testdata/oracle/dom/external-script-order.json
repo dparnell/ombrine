@@ -1,0 +1,12 @@
+{
+  "title": "a parser-blocking external script runs before the next inline script",
+  "wait": "window.extLoaded===2",
+  "probes": [
+    {
+      "js": "window.extOrder.slice(0,2)"
+    },
+    {
+      "js": "window.extLoaded"
+    }
+  ]
+}

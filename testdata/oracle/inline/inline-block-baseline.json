@@ -1,0 +1,17 @@
+{
+  "title": "empty inline-blocks align their bottom margin edges on the baseline",
+  "probes": [
+    {
+      "layout": "#p"
+    },
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#c"
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "title": "microtasks run before timers; timers run in delay order",
+  "wait": "window.log.length>=7",
+  "probes": [
+    {
+      "js": "window.log"
+    }
+  ]
+}

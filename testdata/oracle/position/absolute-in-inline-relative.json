@@ -1,0 +1,12 @@
+{
+  "title": "an inline relative box is the containing block of its absolute child",
+  "tolerance": 1,
+  "probes": [
+    {
+      "layout": "#r"
+    },
+    {
+      "layout": "#a"
+    }
+  ]
+}

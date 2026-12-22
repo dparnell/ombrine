@@ -1,0 +1,20 @@
+{
+  "title": "hidden boxes paint nothing",
+  "probes": [
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        100,
+        120
+      ]
+    },
+    {
+      "paint": "#dd0000"
+    },
+    {
+      "paint": "#0000dd"
+    }
+  ]
+}

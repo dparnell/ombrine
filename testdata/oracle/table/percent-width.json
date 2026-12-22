@@ -1,0 +1,14 @@
+{
+  "title": "percentage table and cell widths",
+  "probes": [
+    {
+      "layout": "#t"
+    },
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    }
+  ]
+}

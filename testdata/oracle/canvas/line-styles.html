@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>line-styles</title>
+<style>
+html,body{margin:0}body{font:16px/20px "DejaVu Sans",sans-serif;color:#000;background:#fff}canvas{display:block}
+</style></head>
+<body>
+<canvas id=c width="200" height="150"></canvas><script>var c=document.getElementById("c"),x=c.getContext("2d");x.lineWidth=12;[["butt","miter",20],["round","round",60],["square","bevel",100]].forEach(function(s){x.lineCap=s[0];x.lineJoin=s[1];x.beginPath();x.moveTo(20,s[2]);x.lineTo(90,s[2]+20);x.lineTo(160,s[2]);x.stroke()});x.setLineDash([10,6]);x.lineWidth=4;x.beginPath();x.moveTo(10,140);x.lineTo(190,140);x.stroke();</script>
+</body></html>

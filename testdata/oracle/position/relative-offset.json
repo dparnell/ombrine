@@ -1,0 +1,11 @@
+{
+  "title": "relative offsets do not affect siblings",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    }
+  ]
+}

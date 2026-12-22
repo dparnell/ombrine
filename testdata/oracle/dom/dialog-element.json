@@ -1,0 +1,8 @@
+{
+  "title": "dialog show/close",
+  "probes": [
+    {
+      "js": "(function(){var g=document.getElementById('g');var a=getComputedStyle(g).display;g.show();var b=getComputedStyle(g).display;var o=g.open;g.close('rv');return [a,b,o,g.open,g.returnValue];})()"
+    }
+  ]
+}

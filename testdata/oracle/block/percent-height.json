@@ -1,0 +1,17 @@
+{
+  "title": "percentage heights need a definite containing block height",
+  "probes": [
+    {
+      "layout": "#p"
+    },
+    {
+      "layout": "#c"
+    },
+    {
+      "layout": "#q"
+    },
+    {
+      "layout": "#d"
+    }
+  ]
+}

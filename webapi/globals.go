@@ -519,9 +519,8 @@ func (w *Window) installHistory(win *Class) {
 				if err != nil {
 					c.DOMError("SecurityError", "Invalid URL")
 				}
-				cur := w.docURL()
-				if netload.Origin(u) != netload.Origin(cur) || (netload.Origin(cur) == "null" && (u.Scheme != cur.Scheme || u.Host != cur.Host)) {
-					c.DOMError("SecurityError", "A history state object with URL '"+u.String()+"' cannot be created in a document with origin '"+netload.Origin(cur)+"'.")
+				if !w.canRewrite(u) {
+					c.DOMError("SecurityError", "A history state object with URL '"+u.String()+"' cannot be created in a document with origin '"+w.origin()+"' and URL '"+w.docURL().String()+"'.")
 				}
 				nu = u
 			}
@@ -632,18 +631,27 @@ func (w *Window) installNavigator(win *Class) {
 		if ld == nil {
 			return Bool(false)
 		}
-		req := netload.Request{URL: u, Method: "POST", Body: body, Header: http.Header{}, Initiator: w.docURL(), Credentials: netload.CredentialsInclude}
+		// Beacon: credentials "include"; mode "cors" when the body's type
+		// is not CORS-safelisted (then a preflight is needed), else
+		// "no-cors"; the request origin is the effective origin
+		hdr := http.Header{}
+		mode := "no-cors"
 		if ctype != "" {
-			req.Header.Set("Content-Type", ctype)
+			hdr.Set("Content-Type", ctype)
+			if !isCORSSafelistedRequestHeader("Content-Type", ctype) {
+				mode = "cors"
+			}
 		}
+		docURL, org := w.netContext()
+		nr := &netRequest{url: u, method: "POST", header: hdr, body: body, mode: mode, credentials: "include",
+			cache: "no-store", redirect: "follow", referrer: "client", docURL: docURL, origin: org.Serialize(), org: org,
+			topURL: w.topDocURL(), loader: ld}
 		ctx := w.ctx
 		go func() {
 			defer func() { recover() }()
 			tctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
-			if resp, err := ld.Fetch(tctx, req); err == nil && resp != nil {
-				_ = resp
-			}
+			_, _ = doFetch(tctx, nr)
 		}()
 		return Bool(true)
 	})
@@ -749,63 +757,7 @@ func (w *Window) installCrypto(win *Class) {
 	win.Getter("crypto", func(c *Call) js.Value { return obj.Value() })
 }
 
-// ---------------------------------------------------------------------------
-// customElements (registry only; no upgrades)
-
-type ceRegistry struct {
-	defs    map[string]js.Value
-	waiting map[string][]func(js.Value)
-}
-
-func (w *Window) installCustomElements(win *Class) {
-	ce := w.DefineClass("CustomElementRegistry", "", nil, 0)
-	reg := &ceRegistry{defs: map[string]js.Value{}, waiting: map[string][]func(js.Value){}}
-	ce.Method("define", 2, func(c *Call) js.Value {
-		c.Need(2)
-		name := c.Str(0)
-		if !isValidCustomName(name) {
-			c.DOMError("SyntaxError", "'"+name+"' is not a valid custom element name")
-		}
-		if !c.Arg(1).IsCallable() {
-			c.TypeError("The provided value is not a constructor.")
-		}
-		if _, ok := reg.defs[name]; ok {
-			c.DOMError("NotSupportedError", "the name '"+name+"' has already been used with this registry")
-		}
-		reg.defs[name] = c.Arg(1)
-		for _, f := range reg.waiting[name] {
-			f(c.Arg(1))
-		}
-		delete(reg.waiting, name)
-		return js.Undefined
-	})
-	ce.Method("get", 1, func(c *Call) js.Value {
-		if v, ok := reg.defs[c.Str(0)]; ok {
-			return v
-		}
-		return js.Undefined
-	})
-	ce.Method("getName", 1, func(c *Call) js.Value {
-		for k, v := range reg.defs {
-			if v.Object() == c.Arg(0).Object() {
-				return Str(k)
-			}
-		}
-		return js.Null
-	})
-	ce.Method("whenDefined", 1, func(c *Call) js.Value {
-		name := c.Str(0)
-		if v, ok := reg.defs[name]; ok {
-			return w.ResolvedPromise(v)
-		}
-		p, resolve, _ := w.NewPromise()
-		reg.waiting[name] = append(reg.waiting[name], resolve)
-		return p.Value()
-	})
-	ce.Method("upgrade", 1, func(c *Call) js.Value { return js.Undefined })
-	w.customElements = w.rt.NewHostObject(ce.JS, reg)
-	win.Getter("customElements", func(c *Call) js.Value { return w.customElements.Value() })
-}
+// customElements: see customelements.go
 
 // blobBytesOf returns the bytes and type of a Blob value (via the network
 // bindings' hook).

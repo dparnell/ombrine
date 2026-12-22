@@ -226,6 +226,8 @@ type nameRef struct {
 	obj  *Object // with object or global object
 	lex  *globalBinding
 	vars bool
+	// unresolved marks a reference that resolved to no binding
+	unresolved bool
 }
 
 func (vm *vm) lookupName(env *Env, name string) (nameRef, bool, error) {
@@ -279,6 +281,118 @@ func (vm *vm) lookupName(env *Env, name string) (nameRef, bool, error) {
 		return nameRef{obj: rt.global}, true, nil
 	}
 	return nameRef{}, false, nil
+}
+
+// resolveRef resolves an identifier reference ahead of an assignment
+// (ResolveBinding); the result is used by getRef and putRef.
+func (vm *vm) resolveRef(env *Env, name string) (*nameRef, error) {
+	r, ok, err := vm.lookupName(env, name)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		r = nameRef{unresolved: true}
+	}
+	return &r, nil
+}
+
+// getRef implements GetValue on a resolved reference.
+func (vm *vm) getRef(r *nameRef, name string, strict bool) (Value, error) {
+	rt := vm.rt
+	switch {
+	case r == nil || r.unresolved:
+		return Undefined, rt.referenceError("%s is not defined", name)
+	case r.lex != nil:
+		if r.lex.v.kind == kindEmpty {
+			return Undefined, vm.tdzError(name)
+		}
+		return r.lex.v, nil
+	case r.obj != nil:
+		// object environment record: the binding may have been deleted
+		k := PropertyKey{name: name}
+		has, err := r.obj.hasProperty(rt, k)
+		if err != nil {
+			return Undefined, err
+		}
+		if !has {
+			if strict {
+				return Undefined, rt.referenceError("%s is not defined", name)
+			}
+			return Undefined, nil
+		}
+		return r.obj.get(rt, k, r.obj.Value())
+	case r.vars:
+		return r.env.vars[name], nil
+	default:
+		v := r.env.slots[r.slot]
+		if v.kind == kindEmpty {
+			return Undefined, vm.tdzError(name)
+		}
+		return v, nil
+	}
+}
+
+// putRef implements PutValue on a resolved reference.
+func (vm *vm) putRef(r *nameRef, name string, v Value, strict bool) error {
+	rt := vm.rt
+	k := PropertyKey{name: name}
+	switch {
+	case r == nil || r.unresolved:
+		if strict {
+			return rt.referenceError("%s is not defined", name)
+		}
+		_, err := rt.global.set(rt, k, v, rt.global.Value())
+		return err
+	case r.obj != nil:
+		has, err := r.obj.hasProperty(rt, k)
+		if err != nil {
+			return err
+		}
+		if !has && strict {
+			return rt.referenceError("%s is not defined", name)
+		}
+		okSet, err := r.obj.set(rt, k, v, r.obj.Value())
+		if err != nil {
+			return err
+		}
+		if !okSet && strict {
+			return rt.typeError("Cannot assign to read only property '%s'", name)
+		}
+		return nil
+	case r.vars:
+		if _, ok := r.env.vars[name]; !ok {
+			// deleted (sloppy eval var): assign as an unresolved name
+			if strict {
+				return rt.referenceError("%s is not defined", name)
+			}
+			_, err := rt.global.set(rt, k, v, rt.global.Value())
+			return err
+		}
+		r.env.vars[name] = v
+		return nil
+	}
+	if r.lex != nil {
+		if r.lex.v.kind == kindEmpty {
+			return vm.tdzError(name)
+		}
+		if r.lex.isConst {
+			return rt.typeError("Assignment to constant variable.")
+		}
+		r.lex.v = v
+		return nil
+	}
+	d := r.env.desc
+	if r.env.slots[r.slot].kind == kindEmpty {
+		return vm.tdzError(name)
+	}
+	if d.consts[r.slot] {
+		if d.strictC[r.slot] || strict {
+			return rt.typeError("Assignment to constant variable.")
+		}
+		return nil
+	}
+	r.env.slots[r.slot] = v
+	return nil
 }
 
 func (vm *vm) getName(env *Env, name string, typeofMode bool) (Value, error) {
@@ -421,8 +535,22 @@ func (vm *vm) declareEvalVar(env *Env, name string) error {
 		}
 		return nil
 	}
-	for _, n := range ve.desc.names {
+	// a var declared by eval may not hoist over a lexical binding of the
+	// same name in any scope between the eval and the function
+	for e := env; e != nil && e != ve; e = e.parent {
+		if e.desc != nil && e.with == nil {
+			for i, n := range e.desc.names {
+				if n == name && i < len(e.desc.tdz) && e.desc.tdz[i] {
+					return rt.NewError(SyntaxErrorKind, "Identifier '%s' has already been declared", name)
+				}
+			}
+		}
+	}
+	for i, n := range ve.desc.names {
 		if n == name {
+			if i < len(ve.desc.tdz) && ve.desc.tdz[i] {
+				return rt.NewError(SyntaxErrorKind, "Identifier '%s' has already been declared", name)
+			}
 			return nil
 		}
 	}
@@ -541,6 +669,9 @@ func (vm *vm) putPropSlow(o *Object, k PropertyKey, v Value, ic *propIC, strict 
 	if o.ex == nil {
 		if t := ic.trans; t != nil && ic.holder == transSentinel && o.shape == ic.shape && o.flags&ofNonExtensible == 0 && t.chainValid(o) {
 			o.shape = t.newShape
+			if len(o.slots) == cap(o.slots) {
+				rt.alloc(len(o.slots)*32 + 64)
+			}
 			o.slots = append(o.slots, v)
 			return nil
 		}
@@ -1044,6 +1175,7 @@ func (vm *vm) createArguments(f *frame) *Object {
 	}
 	rt := vm.rt
 	elems := append([]Value(nil), vm.stack[f.base:f.base+f.argc]...)
+	rt.alloc(allocObject)
 	o := &Object{shape: rt.emptyShape, proto: rt.objectProto, class: classArguments, elems: elems}
 	o.addSlot(wkey("length"), pWritable|pConfigurable, Int(f.argc))
 	o.addSlot(SymKey(SymIterator), pWritable|pConfigurable, rt.arrayProtoValues.Value())
@@ -1064,7 +1196,7 @@ func (vm *vm) createArguments(f *frame) *Object {
 
 // ---- eval ----
 
-func (vm *vm) directEval(f *frame, args []Value) (Value, error) {
+func (vm *vm) directEval(f *frame, args []Value, inParams bool) (Value, error) {
 	rt := vm.rt
 	if len(args) == 0 {
 		return Undefined, nil
@@ -1074,6 +1206,9 @@ func (vm *vm) directEval(f *frame, args []Value) (Value, error) {
 		return src, nil
 	}
 	ctx := &evalContext{strict: f.code.strict, direct: true}
+	if inParams {
+		ctx.paramNames = f.code.paramNames
+	}
 	af := activeFunc(f)
 	if af != nil && af.fn != nil && af.fn.code != nil {
 		ctx.inFunction = true
@@ -1135,6 +1270,7 @@ func (rt *Runtime) addSlow(a, b Value) (Value, error) {
 		if ls.n+rs.n > MaxStringLength {
 			return Undefined, rt.rangeError("Invalid string length")
 		}
+		rt.alloc(allocRope)
 		return strVal(concatStrings(ls, rs)), nil
 	}
 	ln, err := rt.toNumeric(lp)
@@ -1634,6 +1770,7 @@ func (vm *vm) delegateCall(r int, recv Value, f *frame) (Value, error) {
 
 // iterResult creates {value, done}.
 func (rt *Runtime) iterResult(v Value, done bool) *Object {
+	rt.alloc(allocObject)
 	o := &Object{shape: rt.emptyShape, proto: rt.objectProto}
 	o.addSlot(wkey("value"), pDefault, v)
 	o.addSlot(wkey("done"), pDefault, Bool(done))

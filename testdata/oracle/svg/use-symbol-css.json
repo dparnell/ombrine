@@ -1,0 +1,17 @@
+{
+  "title": "use, symbol and CSS fills",
+  "probes": [
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        200,
+        150
+      ]
+    },
+    {
+      "js": "document.querySelector('use').getBBox ? [document.getElementById('base').getBBox().width] : 'nobbox'"
+    }
+  ]
+}

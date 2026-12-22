@@ -1,0 +1,18 @@
+{
+  "title": "hit testing and rects after scrolling a container",
+  "wait": "(document.getElementById('p').scrollTop=60)===60",
+  "probes": [
+    {
+      "hit": [
+        50,
+        50
+      ]
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "js": "document.getElementById('p').scrollTop"
+    }
+  ]
+}

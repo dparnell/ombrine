@@ -1,0 +1,14 @@
+{
+  "title": "fillRect, clearRect, strokeRect and alpha",
+  "probes": [
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        200,
+        150
+      ]
+    }
+  ]
+}

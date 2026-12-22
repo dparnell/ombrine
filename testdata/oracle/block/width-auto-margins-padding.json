@@ -1,0 +1,15 @@
+{
+  "title": "auto width fills the containing block minus margins, borders, padding",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#c",
+      "marker": "#00aa00"
+    }
+  ]
+}

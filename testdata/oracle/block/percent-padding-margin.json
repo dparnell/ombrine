@@ -1,0 +1,11 @@
+{
+  "title": "percentage padding and vertical margins resolve against the containing block width",
+  "probes": [
+    {
+      "layout": "#p"
+    },
+    {
+      "layout": "#c"
+    }
+  ]
+}

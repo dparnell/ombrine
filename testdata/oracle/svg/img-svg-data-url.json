@@ -1,0 +1,17 @@
+{
+  "title": "an SVG data: URL image has an intrinsic size and renders",
+  "probes": [
+    {
+      "layout": "#i"
+    },
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        120,
+        60
+      ]
+    }
+  ]
+}

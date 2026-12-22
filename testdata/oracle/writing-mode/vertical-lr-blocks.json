@@ -1,0 +1,14 @@
+{
+  "title": "vertical-lr stacks blocks left to right; logical sizes",
+  "probes": [
+    {
+      "layout": "#w"
+    },
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    }
+  ]
+}

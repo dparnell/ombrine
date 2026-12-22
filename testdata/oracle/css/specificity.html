@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>specificity</title>
+<style>
+html,body{margin:0}body{font:16px/20px "DejaVu Sans",sans-serif;color:#000;background:#fff}#a{color:rgb(1,1,1)}.x.y{color:rgb(2,2,2)}div{color:rgb(3,3,3)!important}:where(#a){background-color:rgb(4,4,4)}div{background-color:rgb(5,5,5)}
+</style></head>
+<body>
+<div id=a class="x y">t</div>
+</body></html>

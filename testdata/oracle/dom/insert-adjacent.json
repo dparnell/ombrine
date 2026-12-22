@@ -1,0 +1,8 @@
+{
+  "title": "insertAdjacentHTML/Text positions",
+  "probes": [
+    {
+      "js": "(function(s){s.insertAdjacentHTML('beforebegin','<i>1</i>');s.insertAdjacentHTML('afterend','<i>4</i>');s.insertAdjacentHTML('afterbegin','2');s.insertAdjacentText('beforeend','3');return document.getElementById('p').innerHTML;})(document.getElementById('s'))"
+    }
+  ]
+}

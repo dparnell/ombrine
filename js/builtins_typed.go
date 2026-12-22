@@ -275,10 +275,17 @@ func taRawSet(k taKind, b []byte, v Value, little bool) {
 		bo = binary.LittleEndian
 	}
 	if k == taBigInt64 || k == taBigUint64 {
+		if v.kind != KindBigInt {
+			bo.PutUint64(b, 0) // defensive: callers convert first
+			return
+		}
 		bo.PutUint64(b, taBigToUint64(v.big()))
 		return
 	}
 	f := v.num
+	if v.kind != KindNumber {
+		f = math.NaN() // defensive: callers convert first
+	}
 	switch k {
 	case taInt8, taUint8:
 		b[0] = byte(toUint32(f))
@@ -533,6 +540,10 @@ func (rt *Runtime) abCreate(proto *Object, byteLen int64, maxLen int64, resizabl
 	if resizable && byteLen > maxLen {
 		return nil, rt.rangeError("Invalid array buffer length")
 	}
+	if resizable && maxLen > 1<<40 {
+		// an absurd maximum (over 1 TiB) is rejected up front, as browsers do
+		return nil, rt.rangeError("Invalid array buffer max length")
+	}
 	data, err := rt.abAllocBytes(byteLen)
 	if err != nil {
 		return nil, err
@@ -550,6 +561,7 @@ func (rt *Runtime) abCreate(proto *Object, byteLen int64, maxLen int64, resizabl
 	} else {
 		ab.maxLen = int(byteLen)
 	}
+	rt.alloc(allocObject)
 	return &Object{shape: rt.emptyShape, proto: proto, class: classArrayBuffer, internal: ab}, nil
 }
 
@@ -562,6 +574,7 @@ func abOf(o *Object) *arrayBuffer {
 }
 
 func (rt *Runtime) newTAObject(proto *Object, ta *typedArray) *Object {
+	rt.alloc(allocObject)
 	return &Object{shape: rt.emptyShape, proto: proto, class: classTypedArray, internal: ta, ex: taExotic{}}
 }
 
@@ -1207,6 +1220,7 @@ func (rt *Runtime) initArrayBuffer() {
 			}
 			ab.data = nil
 			ab.detached = true
+			rt.alloc(allocObject)
 			return (&Object{shape: rt.emptyShape, proto: rt.arrayBufferProto, class: classArrayBuffer, internal: nab}).Value(), nil
 		}
 	}
@@ -1940,7 +1954,16 @@ func (rt *Runtime) initTypedArrayIntrinsic() {
 					nb = lim
 				}
 				if nb > 0 {
-					copy(ata.ab.data[dstB:dstB+nb], ta.ab.data[srcB:srcB+nb])
+					if ata.ab == ta.ab {
+						// same buffer: the spec copies byte by byte, front
+						// to back, and the overlap is observable
+						d := ata.ab.data
+						for i := 0; i < nb; i++ {
+							d[dstB+i] = d[srcB+i]
+						}
+					} else {
+						copy(ata.ab.data[dstB:dstB+nb], ta.ab.data[srcB:srcB+nb])
+					}
 				}
 			} else {
 				for i := 0; i < count; i++ {
@@ -2031,7 +2054,7 @@ func (rt *Runtime) initTypedArrayIntrinsic() {
 			}
 			v := ta.getOr(i)
 			if !v.IsNullish() {
-				r, err := rt.invoke(v, wkey("toLocaleString"))
+				r, err := rt.invoke(v, wkey("toLocaleString"), args[:min(len(args), 2)]...)
 				if err != nil {
 					return Undefined, err
 				}
@@ -2128,8 +2151,10 @@ func (rt *Runtime) initTypedArrayIntrinsic() {
 			}
 			if float64(i) == idx {
 				ata.putNumeric(i, nv)
-			} else {
-				ata.putNumeric(i, ta.getOr(i))
+			} else if err := ata.set(rt, i, ta.getOr(i)); err != nil {
+				// the source may have shrunk while the arguments were
+				// coerced: reading past its end yields undefined
+				return Undefined, err
 			}
 		}
 		return a.Value(), nil
@@ -2267,6 +2292,7 @@ func (rt *Runtime) initDataView() {
 			return Undefined, rt.rangeError("Invalid DataView length %d", viewLen)
 		}
 		dv := &dataView{buf: bv.obj(), ab: ab, offset: int(off), fixedLen: int(viewLen), tracking: tracking}
+		rt.alloc(allocObject)
 		o := &Object{shape: rt.emptyShape, proto: p, class: classDataView, internal: dv}
 		return o.Value(), nil
 	}, proto)

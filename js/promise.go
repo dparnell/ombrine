@@ -18,6 +18,7 @@ type promiseReaction struct {
 	onFul Value
 	onRej Value
 	goFn  func(v Value, rejected bool) error
+	ref   any // what goFn keeps alive (memory accounting)
 }
 
 // promiseCap is a PromiseCapability record. When p is set, resolution
@@ -31,6 +32,7 @@ type promiseCap struct {
 }
 
 func (rt *Runtime) newPromiseObject(proto *Object) *Object {
+	rt.alloc(allocObject)
 	return &Object{shape: rt.emptyShape, proto: proto, class: classPromise, internal: &promise{}}
 }
 

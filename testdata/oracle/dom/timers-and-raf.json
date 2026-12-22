@@ -1,0 +1,12 @@
+{
+  "title": "requestAnimationFrame runs and chains",
+  "wait": "window.log.indexOf('raf2')>=0",
+  "probes": [
+    {
+      "js": "window.log.indexOf('raf2')>window.log.indexOf('raf:number')"
+    },
+    {
+      "js": "window.log.filter(function(x){return x!=='timeout'})"
+    }
+  ]
+}

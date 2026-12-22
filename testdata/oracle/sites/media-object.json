@@ -1,0 +1,18 @@
+{
+  "title": "avatar + text media object",
+  "source": "top-site pattern reduction (comment thread pattern), rewritten as original markup",
+  "probes": [
+    {
+      "layout": "#av"
+    },
+    {
+      "layout": "#body"
+    },
+    {
+      "layout": "#l1"
+    },
+    {
+      "layout": "#l2"
+    }
+  ]
+}

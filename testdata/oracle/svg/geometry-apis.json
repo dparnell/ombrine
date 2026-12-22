@@ -1,0 +1,17 @@
+{
+  "title": "SVG geometry APIs",
+  "probes": [
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        200,
+        150
+      ]
+    },
+    {
+      "js": "(function(){var b=document.getElementById('r').getBBox();return [b.x,b.y,b.width,b.height,document.getElementById('p').getTotalLength(),document.getElementById('r').width.baseVal.value]})()"
+    }
+  ]
+}

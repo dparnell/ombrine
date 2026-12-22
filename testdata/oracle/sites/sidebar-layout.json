@@ -1,0 +1,19 @@
+{
+  "title": "three-column app shell",
+  "source": "top-site pattern reduction (social feed shell pattern), rewritten as original markup",
+  "width": 1000,
+  "probes": [
+    {
+      "layout": "#app"
+    },
+    {
+      "layout": "#side"
+    },
+    {
+      "layout": "#main"
+    },
+    {
+      "layout": "#right"
+    }
+  ]
+}

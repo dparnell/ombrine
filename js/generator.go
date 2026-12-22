@@ -54,6 +54,7 @@ func (rt *Runtime) newGenFrame(fn *Object, this Value, args []Value) (*generator
 	g := &generator{state: genSuspendedStart, frame: f}
 	f.gen = g
 	g.saved = append([]Value(nil), vm.stack[base:vm.sp]...)
+	rt.alloc(allocObject + 400 + 32*cap(g.saved))
 	for i := base; i < vm.sp; i++ {
 		vm.stack[i] = Undefined
 	}
@@ -66,6 +67,9 @@ func (rt *Runtime) newGenFrame(fn *Object, this Value, args []Value) (*generator
 // suspend saves the frame state of a yielding/awaiting entry frame.
 func (vm *vm) suspend(f *frame, op int32) {
 	g := f.gen
+	if n := vm.sp - f.base; n > cap(g.saved) {
+		vm.rt.alloc(32 * n)
+	}
 	g.saved = append(g.saved[:0], vm.stack[f.base:vm.sp]...)
 	g.handlers = g.handlers[:0]
 	for _, h := range vm.handlers[f.hbase:] {
@@ -289,7 +293,7 @@ func (rt *Runtime) asyncStep(g *generator, v Value, mode int) error {
 	if g.state == genCompleted {
 		return rt.capResolve(g.cap, res)
 	}
-	return rt.await(res, func(val Value, rejected bool) error {
+	return rt.await(res, g, func(val Value, rejected bool) error {
 		m := resumeNext
 		if rejected {
 			m = resumeThrow
@@ -299,7 +303,10 @@ func (rt *Runtime) asyncStep(g *generator, v Value, mode int) error {
 }
 
 // await subscribes cb to the settlement of v.
-func (rt *Runtime) await(v Value, cb func(Value, bool) error) error {
+//
+// ref is what cb keeps alive (the suspended generator), for the memory
+// accounting, which cannot look inside Go closures.
+func (rt *Runtime) await(v Value, ref any, cb func(Value, bool) error) error {
 	p, err := rt.promiseResolve(rt.promiseCtor, v)
 	if err != nil {
 		if !isCatchable(err) {
@@ -310,6 +317,9 @@ func (rt *Runtime) await(v Value, cb func(Value, bool) error) error {
 		return nil
 	}
 	rt.performThen(p.obj(), Undefined, Undefined, nil, cb)
+	if pr := promiseOf(p.obj()); pr != nil && pr.state == promisePending && ref != nil {
+		pr.reactions[len(pr.reactions)-1].ref = ref
+	}
 	return nil
 }
 
@@ -373,7 +383,7 @@ func (rt *Runtime) agResumeNext(g *generator) error {
 			if g.state == genCompleted {
 				if req.mode == resumeReturn {
 					g.awaitingReturn = true
-					return rt.await(req.v, func(val Value, rejected bool) error {
+					return rt.await(req.v, g, func(val Value, rejected bool) error {
 						g.awaitingReturn = false
 						r := g.agShift()
 						if rejected {
@@ -419,7 +429,7 @@ func (rt *Runtime) agHandle(g *generator, res Value, err error) error {
 	}
 	if g.lastOp == opAwait {
 		g.inAwait = true
-		return rt.await(res, func(val Value, rejected bool) error {
+		return rt.await(res, g, func(val Value, rejected bool) error {
 			g.inAwait = false
 			m := resumeNext
 			if rejected {
@@ -444,6 +454,7 @@ type asyncFromSync struct {
 }
 
 func (rt *Runtime) createAsyncFromSyncIterator(it, next Value) *Object {
+	rt.alloc(allocObject)
 	return &Object{shape: rt.emptyShape, proto: rt.asyncFromSyncIteratorProto, class: classIterator, internal: &asyncFromSync{it: it, next: next}}
 }
 
@@ -466,7 +477,7 @@ func (rt *Runtime) initAsyncFromSync() {
 			rt.capRejectErr(cap, err)
 			return cap.promise
 		}
-		err = rt.await(val, func(v Value, rejected bool) error {
+		err = rt.await(val, nil, func(v Value, rejected bool) error {
 			if rejected {
 				if !done && closeIt.kind != KindUndefined {
 					rt.iteratorCloseQuiet(closeIt)

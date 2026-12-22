@@ -1,0 +1,9 @@
+{
+  "title": "static position of an absolute box in rtl is on the right",
+  "probes": [
+    {
+      "layout": "#a"
+    }
+  ],
+  "known_failure": "layout: static position of an auto-offset absolute box in a dir=rtl container is x=-40 (left of the container) instead of x=260 (right-aligned)"
+}

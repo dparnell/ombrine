@@ -1,0 +1,47 @@
+{
+  "title": "points over text, inline link and nested bold",
+  "probes": [
+    {
+      "hit": [
+        5,
+        10
+      ]
+    },
+    {
+      "hit": [
+        80,
+        10
+      ]
+    },
+    {
+      "hit": [
+        160,
+        10
+      ]
+    },
+    {
+      "hit": [
+        300,
+        10
+      ]
+    },
+    {
+      "link": [
+        5,
+        10
+      ]
+    },
+    {
+      "link": [
+        80,
+        10
+      ]
+    },
+    {
+      "link": [
+        160,
+        10
+      ]
+    }
+  ]
+}

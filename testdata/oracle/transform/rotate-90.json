@@ -1,0 +1,8 @@
+{
+  "title": "rotate 90deg swaps the bounding box",
+  "probes": [
+    {
+      "layout": "#a"
+    }
+  ]
+}

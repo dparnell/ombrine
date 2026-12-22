@@ -1,0 +1,23 @@
+{
+  "title": "label and input hit targets",
+  "probes": [
+    {
+      "hit": [
+        50,
+        15
+      ]
+    },
+    {
+      "hit": [
+        50,
+        40
+      ]
+    },
+    {
+      "hit": [
+        150,
+        40
+      ]
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "title": "opacity clamps; z-index",
+  "probes": [
+    {
+      "css": "#a",
+      "prop": "opacity"
+    },
+    {
+      "css": "#a",
+      "prop": "z-index"
+    },
+    {
+      "css": "#b",
+      "prop": "opacity"
+    },
+    {
+      "css": "#b",
+      "prop": "z-index"
+    }
+  ]
+}

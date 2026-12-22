@@ -1,0 +1,11 @@
+{
+  "title": "percent widths and margins of floats",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    }
+  ]
+}

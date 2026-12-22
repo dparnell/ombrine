@@ -1,0 +1,21 @@
+{
+  "title": "invalid declarations are dropped",
+  "probes": [
+    {
+      "css": "#a",
+      "prop": "color"
+    },
+    {
+      "css": "#a",
+      "prop": "width"
+    },
+    {
+      "css": "#a",
+      "prop": "margin-left"
+    },
+    {
+      "css": "#a",
+      "prop": "padding-left"
+    }
+  ]
+}

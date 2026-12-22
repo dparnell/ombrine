@@ -1,0 +1,8 @@
+{
+  "title": "dataset maps to data-* attributes",
+  "probes": [
+    {
+      "js": "(function(e){e.dataset.newThing='v';delete e.dataset.x;return [e.dataset.fooBar,e.getAttribute('data-new-thing'),e.hasAttribute('data-x'),Array.from(e.attributes).map(function(a){return a.name})];})(document.getElementById('a'))"
+    }
+  ]
+}

@@ -14,8 +14,10 @@ import (
 	"browser/gfx/text"
 	"browser/imagecodec"
 	"browser/internal/geom"
+	"browser/internal/secfetch"
 	"browser/netload"
 	"browser/svg"
+	"browser/webapi"
 	"browser/xml"
 )
 
@@ -34,8 +36,14 @@ const (
 )
 
 type imgEntry struct {
-	url    string
-	state  imgState
+	url   string // cache key (imageKey: the URL, prefixed for CORS loads)
+	state imgState
+	// provenance, recorded when the response arrives: clean reports
+	// that the decoded bytes are CORS-same-origin with the document
+	// (same-origin redirect chain, or a passed CORS check of the CORS
+	// request selected by crossorigin at load start)
+	cors   webapi.CORSSetting
+	clean  bool
 	img    image.Image
 	svg    *dom.Document
 	raster image.Image // rasterized SVG for ImageFor
@@ -92,14 +100,20 @@ func decodeStill(resp *netload.Response) (image.Image, *dom.Document, bool) {
 	return img, nil, true
 }
 
-// startImage starts loading url (absolute) if it is not known yet.
-func (ds *docState) startImage(u string) *imgEntry {
+// startImage starts loading url (absolute, no-cors) if it is not known
+// yet.
+func (ds *docState) startImage(u string) *imgEntry { return ds.startImageMode(u, webapi.CORSNone) }
+
+// startImageMode starts loading url with the CORS mode of a crossorigin
+// attribute (CORSNone: no-cors) if it is not known yet.
+func (ds *docState) startImageMode(rawURL string, mode webapi.CORSSetting) *imgEntry {
+	u := imageKey(rawURL, mode)
 	if e := ds.images[u]; e != nil {
 		return e
 	}
-	e := &imgEntry{url: u}
+	e := &imgEntry{url: u, cors: mode}
 	ds.images[u] = e
-	pu, err := netload.ParseURL(u)
+	pu, err := netload.ParseURL(rawURL)
 	if err != nil {
 		e.state = imgBroken
 		return e
@@ -110,7 +124,7 @@ func (ds *docState) startImage(u string) *imgEntry {
 	}
 	ds.addBlocker()
 	var res decoded
-	fut := ds.fetchSubWith(pu, netload.DestImage, func(f *future) {
+	hook := func(f *future) {
 		// worker goroutine: decode off the loop
 		defer func() {
 			if r := recover(); r != nil {
@@ -118,11 +132,26 @@ func (ds *docState) startImage(u string) *imgEntry {
 			}
 		}()
 		res = decodeImage(f.resp, &ds.animPixels)
-	})
+	}
+	var fut *future
+	var prov *fetchProv
+	if mode != webapi.CORSNone {
+		// crossorigin: a CORS request; an image that fails the CORS
+		// check does not load at all
+		prov = &fetchProv{}
+		fut = ds.decodeAfter(ds.fetchCORS(pu, netload.DestImage, mode, prov), hook)
+	} else {
+		fut = ds.fetchSubWith(pu, netload.DestImage, hook)
+	}
 	ds.onDone(fut, "networking", func() {
 		ds.accountBytes(fut.resp)
 		ok := res.ok
 		if ok {
+			if prov != nil {
+				e.clean = prov.tainting != secfetch.Opaque
+			} else {
+				e.clean = ds.noCORSClean(fut.resp)
+			}
 			e.state = imgOK
 			e.img, e.svg = res.img, res.svg
 			if res.anim != nil {
@@ -133,10 +162,16 @@ func (ds *docState) startImage(u string) *imgEntry {
 			e.state = imgBroken
 		}
 		ds.resGen++
+		ds.loadGen++
 		ds.p.dirty = true
 		nodes := e.nodes
 		e.nodes = nil
 		for _, n := range nodes {
+			if ds.imgPending[n] == u {
+				// the pending request completed: it becomes current
+				ds.imgNodes[n] = u
+				delete(ds.imgPending, n)
+			}
 			if ds.imgNodes[n] == u {
 				if ok {
 					ds.fireSimple(n, "load")
@@ -154,7 +189,12 @@ func (ds *docState) startImage(u string) *imgEntry {
 // goroutine before the future is observed by onDone.
 func (ds *docState) fetchSubWith(u interface{ String() string }, dest netload.Destination, hook func(*future)) *future {
 	pu, _ := netload.ParseURL(u.String())
-	inner := ds.fetchSub(pu, dest)
+	return ds.decodeAfter(ds.fetchSub(pu, dest), hook)
+}
+
+// decodeAfter returns a future that resolves like inner after hook ran on
+// a worker goroutine.
+func (ds *docState) decodeAfter(inner *future, hook func(*future)) *future {
 	out := newFuture(inner.url)
 	go func() {
 		select {
@@ -173,11 +213,35 @@ func (ds *docState) fetchSubWith(u interface{ String() string }, dest netload.De
 }
 
 // updateImage (re)selects an <img> element's source and starts loading it.
+// The crossorigin attribute's state at this point selects the request
+// mode; changing it later calls updateImage again (a new load), it never
+// changes the provenance of bytes already loaded.
 func (ds *docState) updateImage(n *dom.Node) {
-	u := ds.selectImageSource(n)
+	raw := ds.selectImageSource(n)
+	mode := webapi.CrossOriginSetting(n)
+	u := ""
+	if raw != "" {
+		u = imageKey(raw, mode)
+	}
 	old, had := ds.imgNodes[n]
+	delete(ds.imgPending, n)
 	if had && old == u {
 		return
+	}
+	if had && old != "" && u != "" {
+		if oe := ds.images[old]; oe != nil && oe.state == imgOK && old == imageKey(raw, oe.cors) {
+			// a relevant mutation (crossorigin changed) of an available
+			// image: the current request (and its provenance) stays until
+			// the new request completes (HTML "pending request")
+			if e := ds.startImageMode(raw, mode); e.state == imgLoading {
+				if ds.imgPending == nil {
+					ds.imgPending = map[*dom.Node]string{}
+				}
+				ds.imgPending[n] = u
+				e.nodes = append(e.nodes, n)
+				return
+			}
+		}
 	}
 	ds.imgNodes[n] = u
 	if u == "" {
@@ -190,7 +254,7 @@ func (ds *docState) updateImage(n *dom.Node) {
 		}
 		return
 	}
-	e := ds.startImage(u)
+	e := ds.startImageMode(raw, mode)
 	switch e.state {
 	case imgLoading:
 		e.nodes = append(e.nodes, n)
@@ -209,6 +273,7 @@ func (ds *docState) updateImage(n *dom.Node) {
 		})
 	}
 	ds.resGen++
+	ds.loadGen++
 }
 
 type srcCandidate struct {

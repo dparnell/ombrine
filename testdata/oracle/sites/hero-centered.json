@@ -1,0 +1,18 @@
+{
+  "title": "centered hero with place-items",
+  "source": "top-site pattern reduction (landing page hero pattern), rewritten as original markup",
+  "probes": [
+    {
+      "layout": "#hero"
+    },
+    {
+      "layout": "#inner"
+    },
+    {
+      "layout": "#t"
+    },
+    {
+      "layout": "#cta"
+    }
+  ]
+}

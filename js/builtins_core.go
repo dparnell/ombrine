@@ -1,6 +1,7 @@
 package js
 
 import (
+	"math"
 	"strings"
 )
 
@@ -652,6 +653,7 @@ func (rt *Runtime) initReflect() {
 // ---- iterators ----
 
 func (rt *Runtime) newArrayIterator(o *Object, kind int) *Object {
+	rt.alloc(allocObject)
 	return &Object{shape: rt.emptyShape, proto: rt.arrayIteratorProto, class: classIterator, internal: &arrayIter{obj: o, kind: kind}}
 }
 
@@ -728,6 +730,7 @@ type nativeIter struct {
 }
 
 func (rt *Runtime) newNativeIterator(proto *Object, next func() (Value, bool, error)) *Object {
+	rt.alloc(allocObject)
 	return &Object{shape: rt.emptyShape, proto: proto, class: classIterator, internal: &nativeIter{next: next}}
 }
 
@@ -779,6 +782,29 @@ func (rt *Runtime) getIteratorDirect(v Value) (*iterRecord, error) {
 	return &iterRecord{it: v, next: next}, nil
 }
 
+// getIteratorFlattenable implements GetIteratorFlattenable(obj,
+// reject-primitives).
+func (rt *Runtime) getIteratorFlattenable(v Value) (*iterRecord, error) {
+	if v.kind != KindObject {
+		return nil, rt.typeError("%s is not an object", rt.describeValue(v))
+	}
+	m, err := rt.getMethod(v, SymKey(SymIterator))
+	if err != nil {
+		return nil, err
+	}
+	it := v
+	if m != nil {
+		it, err = rt.call(m, v, nil)
+		if err != nil {
+			return nil, err
+		}
+		if it.kind != KindObject {
+			return nil, rt.typeError("%s is not an object", rt.describeValue(it))
+		}
+	}
+	return rt.getIteratorDirect(it)
+}
+
 func (rt *Runtime) initIteratorHelpers() {
 	ip := rt.iteratorProto
 	ctor := rt.newNativeCtor("Iterator", 0, func(rt *Runtime, this Value, args []Value, nt *Object) (Value, error) {
@@ -792,27 +818,69 @@ func (rt *Runtime) initIteratorHelpers() {
 		return o.Value(), nil
 	}, ip)
 	rt.setGlobal("Iterator", ctor.Value())
-	ip.setOwn(SymKey(SymToStringTag), strVal(newFlatString("Iterator")), pConfigurable)
+	// Iterator.prototype[@@toStringTag] and .constructor are accessors
+	// whose setters ignore the prototype itself (web compatibility).
+	weird := func(key PropertyKey, name string, val Value) {
+		g := rt.newNativeFunc("get "+name, 0, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+			return val, nil
+		})
+		st := rt.newNativeFunc("set "+name, 1, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+			if this.kind != KindObject {
+				return Undefined, rt.typeError("Iterator.prototype setter called on non-object")
+			}
+			o := this.obj()
+			if o == ip {
+				return Undefined, rt.typeError("Cannot assign to read only property of Iterator.prototype")
+			}
+			_, has, err := o.getOwnProperty(rt, key)
+			if err != nil {
+				return Undefined, err
+			}
+			if !has {
+				ok, err := o.defineOwnProperty(rt, key, PropertyDescriptor{Value: arg(args, 0), HasValue: true, Writable: true, HasWritable: true,
+					Enumerable: true, HasEnumerable: true, Configurable: true, HasConfigurable: true})
+				if err != nil {
+					return Undefined, err
+				}
+				if !ok {
+					return Undefined, rt.typeError("Cannot define property")
+				}
+				return Undefined, nil
+			}
+			ok, err := o.set(rt, key, arg(args, 0), this)
+			if err == nil && !ok {
+				err = rt.typeError("Cannot assign to read only property")
+			}
+			return Undefined, err
+		})
+		ip.setOwnAccessor(key, g, st, pConfigurable)
+	}
+	weird(SymKey(SymToStringTag), "[Symbol.toStringTag]", strVal(newFlatString("Iterator")))
+	weird(wkey("constructor"), "constructor", ctor.Value())
 
 	hp := rt.iteratorHelperProto
 	type helper struct {
-		src  *iterRecord
-		step func() (Value, bool, error)
-		done bool
-		run  bool
+		src   *iterRecord
+		inner *iterRecord // flatMap: the active inner iterator
+		step  func() (Value, bool, error)
+		done  bool
+		run   bool
+		// started is set once next has run the helper's body
+		started bool
 	}
 	rt.defineMethod(hp, "next", 0, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
 		h, ok := this.objInternal().(*helper)
 		if !ok {
 			return Undefined, rt.typeError("Iterator helper next called on incompatible receiver")
 		}
-		if h.done {
-			return rt.iterResult(Undefined, true).Value(), nil
-		}
 		if h.run {
 			return Undefined, rt.typeError("Generator is already running")
 		}
+		if h.done {
+			return rt.iterResult(Undefined, true).Value(), nil
+		}
 		h.run = true
+		h.started = true
 		v, done, err := h.step()
 		h.run = false
 		if err != nil || done {
@@ -829,9 +897,23 @@ func (rt *Runtime) initIteratorHelpers() {
 		if !ok {
 			return Undefined, rt.typeError("Iterator helper return called on incompatible receiver")
 		}
+		if h.run {
+			return Undefined, rt.typeError("Generator is already running")
+		}
 		if !h.done {
 			h.done = true
-			if err := rt.iteratorClose(h.src.it); err != nil {
+			// a started helper is resumed (and so running) while it closes
+			h.run = h.started
+			if h.inner != nil {
+				if err := rt.iteratorClose(h.inner.it); err != nil {
+					h.run = false
+					rt.iteratorCloseQuiet(h.src.it)
+					return Undefined, err
+				}
+			}
+			err := rt.iteratorClose(h.src.it)
+			h.run = false
+			if err != nil {
 				return Undefined, err
 			}
 		}
@@ -840,6 +922,7 @@ func (rt *Runtime) initIteratorHelpers() {
 	hp.setOwn(SymKey(SymToStringTag), strVal(newFlatString("Iterator Helper")), pConfigurable)
 
 	newHelper := func(src *iterRecord, step func() (Value, bool, error)) Value {
+		rt.alloc(allocObject)
 		return (&Object{shape: rt.emptyShape, proto: hp, class: classIterator, internal: &helper{src: src, step: step}}).Value()
 	}
 	srcNext := func(rt *Runtime, src *iterRecord) (Value, bool, error) {
@@ -923,7 +1006,7 @@ func (rt *Runtime) initIteratorHelpers() {
 				return Undefined, rt.rangeError("%s must be positive", rt.describeValue(arg(args, 0)))
 			}
 			lim := toIntegerOrInfinity(n)
-			if lim < 0 {
+			if lim < 0 || lim > maxSafeInt && lim < math.Inf(1) {
 				rt.iteratorCloseQuiet(this)
 				return Undefined, rt.rangeError("%s must be positive", rt.describeValue(arg(args, 0)))
 			}
@@ -942,9 +1025,28 @@ func (rt *Runtime) initIteratorHelpers() {
 				}
 				for remaining > 0 {
 					remaining--
-					_, done, err := srcNext(rt, src)
-					if err != nil || done {
+					// IteratorStep: the values of dropped results are not read
+					if !src.next.IsCallable() {
+						return Undefined, true, rt.typeError("%s is not a function", rt.describeValue(src.next))
+					}
+					r, err := rt.call(src.next.obj(), src.it, nil)
+					if err != nil {
 						return Undefined, true, err
+					}
+					if r.kind != KindObject {
+						return Undefined, true, rt.typeError("Iterator result %s is not an object", rt.describeValue(r))
+					}
+					d, err := r.obj().getV(rt, wkey("done"))
+					if err != nil {
+						return Undefined, true, err
+					}
+					if toBoolean(d) {
+						return Undefined, true, nil
+					}
+					if int64(remaining)&1023 == 0 {
+						if err := rt.checkInterrupt(); err != nil {
+							return Undefined, true, err
+						}
 					}
 				}
 				return srcNext(rt, src)
@@ -959,10 +1061,10 @@ func (rt *Runtime) initIteratorHelpers() {
 			return Undefined, err
 		}
 		i := 0
-		var inner *iterRecord
-		return newHelper(src, func() (Value, bool, error) {
+		var h *helper
+		hv := newHelper(src, func() (Value, bool, error) {
 			for {
-				if inner != nil {
+				if inner := h.inner; inner != nil {
 					v, done, err := rt.iterStepValues(inner.it, inner.next)
 					if err != nil {
 						return Undefined, true, closeWith(rt, src, err)
@@ -970,7 +1072,7 @@ func (rt *Runtime) initIteratorHelpers() {
 					if !done {
 						return v, false, nil
 					}
-					inner = nil
+					h.inner = nil
 				}
 				v, done, err := srcNext(rt, src)
 				if err != nil || done {
@@ -981,16 +1083,15 @@ func (rt *Runtime) initIteratorHelpers() {
 				if err != nil {
 					return Undefined, true, closeWith(rt, src, err)
 				}
-				if mapped.kind != KindObject {
-					return Undefined, true, closeWith(rt, src, rt.typeError("flatMap mapper must return an iterable object"))
-				}
-				it, next, err := rt.vm.getIterator(mapped, false)
+				inner, err := rt.getIteratorFlattenable(mapped)
 				if err != nil {
 					return Undefined, true, closeWith(rt, src, err)
 				}
-				inner = &iterRecord{it: it, next: next}
+				h.inner = inner
 			}
-		}), nil
+		})
+		h = hv.obj().internal.(*helper)
+		return hv, nil
 	})
 	consume := func(name string, n int, body func(rt *Runtime, src *iterRecord, fn *Object, args []Value) (Value, error)) {
 		m(name, n, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
@@ -1175,6 +1276,7 @@ func (rt *Runtime) initIteratorHelpers() {
 				return rec.it, nil
 			}
 		}
+		rt.alloc(allocObject)
 		return (&Object{shape: rt.emptyShape, proto: wrapProto, internal: &wrapped{rec}}).Value(), nil
 	})
 }

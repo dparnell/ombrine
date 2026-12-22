@@ -3,7 +3,7 @@
 Pure-Go web browser. Read ARCHITECTURE.md first: it defines package ownership and cross-package contracts.
 
 - Build/test: `go build ./... && go vet ./... && go test ./...` (CGO_ENABLED=0 is set globally).
-- No cgo, no C libraries, no os/exec, no deps beyond stdlib + golang.org/x/{image,text,net}.
+- No cgo, no C libraries, no os/exec, no deps beyond stdlib + golang.org/x/{image,text,net}. Sole exception: github.com/ebitengine/purego, only inside platform/darwin (macOS Cocoa calls).
 - Untrusted input must never panic or hang the process; bound recursion, allocations and loops.
 - Only edit the package(s) you own; record cross-package needs in that package's TODO.md.
 - Scratch files go in /tmp/claude-1000/s/968943146601/scratchpad, not the repo.

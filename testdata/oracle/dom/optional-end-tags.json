@@ -1,0 +1,8 @@
+{
+  "title": "optional end tags and implied tbody",
+  "probes": [
+    {
+      "js": "[document.querySelectorAll('#u li').length,document.querySelectorAll('p').length,document.getElementById('t').querySelector('tbody')!==null]"
+    }
+  ]
+}

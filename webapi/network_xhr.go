@@ -402,7 +402,7 @@ func (w *Window) installXHR() {
 		if err != nil {
 			c.DOMError("SyntaxError", "Failed to execute 'send' on 'XMLHttpRequest': Invalid URL")
 		}
-		docURL, origin := w.netContext()
+		docURL, org := w.netContext()
 		hdr := x.headers.toHTTP()
 		if x.auth != "" && hdr.Get("Authorization") == "" {
 			hdr.Set("Authorization", x.auth)
@@ -412,7 +412,8 @@ func (w *Window) installXHR() {
 			cred = "include"
 		}
 		nr := &netRequest{url: u, method: x.method, header: hdr, body: data, mode: "cors", credentials: cred,
-			cache: "default", redirect: "follow", referrer: "client", docURL: docURL, origin: origin, loader: w.host.Loader()}
+			cache: "default", redirect: "follow", referrer: "client", docURL: docURL, origin: org.Serialize(), org: org,
+			topURL: w.topDocURL(), preflight: x.uploadListeners && hasBody, loader: w.host.Loader()}
 		if !hasBody {
 			nr.body = nil
 		}

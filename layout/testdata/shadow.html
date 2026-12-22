@@ -1,0 +1,70 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Shadow DOM / web components</title>
+<style>
+  body { font: 16px sans-serif; margin: 20px; background: #f4f5f7; }
+  h1 { font-size: 22px; margin: 0 0 12px; }
+  /* outer context wins over :host for normal declarations */
+  ui-card.wide { width: 520px; }
+  ui-card::part(title) { color: #0b5394; }
+  ui-card::part(badge) { background: #e8590c; }
+  .row { display: flex; gap: 16px; align-items: flex-start; }
+  p.light { color: #444; margin: 0; }
+  ui-card:not(:defined) .hint { font-style: italic; }
+</style>
+</head>
+<body>
+<h1>Web components rendered through the flat tree</h1>
+<div class="row">
+  <ui-card class="wide">
+    <template shadowrootmode="open">
+      <style>
+        :host { display: block; width: 260px; background: white; border: 1px solid #ccd;
+                border-radius: 8px; box-shadow: 0 2px 6px rgba(0,0,0,.15); overflow: hidden; }
+        :host(.wide) header { background: #dbe8f7; }
+        header { display: flex; align-items: center; gap: 8px; padding: 10px 14px; background: #eef; }
+        h2 { font-size: 18px; margin: 0; flex: 1; color: red; }
+        .badge { color: white; border-radius: 10px; padding: 2px 8px; font-size: 12px; background: gray; }
+        .body { padding: 12px 14px; }
+        ::slotted(p) { margin: 0 0 6px !important; }
+        ::slotted(.accent) { color: #2b8a3e; font-weight: bold; }
+        footer { border-top: 1px solid #eee; padding: 8px 14px; font-size: 13px; color: #888; }
+        slot[name=footer]::slotted(*) { color: #a61e4d; }
+      </style>
+      <header><h2 part="title"><slot name="title">Untitled</slot></h2><span class="badge" part="badge">NEW</span></header>
+      <div class="body"><slot></slot></div>
+      <footer><slot name="footer">default footer (fallback)</slot></footer>
+    </template>
+    <span slot="title">Card with slots</span>
+    <p class="light">First paragraph, slotted into the default slot.</p>
+    <p class="light accent">Second paragraph (::slotted(.accent)).</p>
+    <span slot="footer">custom footer</span>
+  </ui-card>
+
+  <ui-card>
+    <template shadowrootmode="open">
+      <style>
+        :host { display: block; width: 220px; background: #fff8e1; border: 2px dashed #f08c00; padding: 10px; }
+        .count { font-size: 32px; font-weight: bold; color: #e67700; }
+        x-icon { display: inline-block; }
+      </style>
+      <div class="count"><slot name="value">0</slot></div>
+      <x-icon>
+        <template shadowrootmode="open">
+          <style>:host { width: 20px; height: 20px; background: #1971c2; border-radius: 50%; vertical-align: middle; }</style>
+        </template>
+      </x-icon>
+      <slot>nothing slotted: fallback text</slot>
+    </template>
+    <b slot="value">42</b>
+  </ui-card>
+</div>
+<p class="hint">Unassigned light children of a host are not rendered:</p>
+<div id="host3">
+  <template shadowrootmode="closed"><div style="padding:6px;background:#e6fcf5;border:1px solid #63e6be">closed shadow root, no slot</div></template>
+  <p>THIS TEXT MUST NOT BE VISIBLE</p>
+</div>
+</body>
+</html>

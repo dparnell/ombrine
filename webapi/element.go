@@ -119,8 +119,6 @@ func (w *Window) installElement() {
 		h.el = nil
 		return c.Arg(0)
 	})
-	e.Getter("shadowRoot", func(c *Call) js.Value { return js.Null })
-	e.Getter("assignedSlot", func(c *Call) js.Value { return js.Null })
 	e.Method("closest", 1, func(c *Call) js.Value {
 		c.Need(1)
 		r, err := el(c).Closest(c.Str(0))
@@ -277,7 +275,7 @@ func finiteOr(f, def float64) float64 {
 // HTMLElement
 
 func (w *Window) installHTMLElement() {
-	he := w.DefineClass("HTMLElement", "Element", nil, 0)
+	he := w.DefineClass("HTMLElement", "Element", w.htmlElementCtor("HTMLElement"), 0)
 	el := func(c *Call) *dom.Node { return c.Node() }
 	he.Reflect("title", "lang", "accessKey=accesskey", "nonce", "autofocus:bool", "inert:bool",
 		"dir:enum:ltr|rtl|auto::", "translate=translate:enum:yes|no:yes:yes",
@@ -597,6 +595,9 @@ func (w *Window) Click(n *dom.Node, trusted bool) {
 // Focus implements element.focus(): focusing steps with blur/focusout and
 // focus/focusin events.
 func (w *Window) Focus(n *dom.Node) {
+	if t := n.FocusTarget(); t != nil {
+		n = t // delegatesFocus shadow hosts focus their delegate
+	}
 	if n == nil || n.OwnerDocument == nil || !n.IsConnected() || !n.IsFocusable() {
 		return
 	}

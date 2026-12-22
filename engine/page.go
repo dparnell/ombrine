@@ -43,6 +43,13 @@ type Config struct {
 	ScriptTimeLimit time.Duration
 	// Clipboard is used for Ctrl+C/X/V in text fields (optional).
 	Clipboard platform.Clipboard
+	// NoTileCache disables the tiled paint cache: every frame repaints
+	// the whole viewport (debugging, reference rendering in tests).
+	NoTileCache bool
+
+	// ForcedDark starts the page in forced dark reading mode (see
+	// SetForcedDark).
+	ForcedDark bool
 
 	// OnFrame receives a finished frame in device pixels. img is only
 	// valid during the call (copy what you need); dirty is the changed
@@ -100,6 +107,9 @@ type Page struct {
 	dpr       float64
 	frame     *image.RGBA
 	dirty     bool // something changed visually
+	scrolled  bool // the top-level viewport scrolled (nothing else changed)
+	tiles     tileCache
+	prevFrame *image.RGBA // last presented frame (dirty-rect computation)
 	lastFrame time.Time
 	loading   bool
 	title     string
@@ -110,6 +120,7 @@ type Page struct {
 	panics    int
 	busyUntil time.Time // last time a task ran (idle detection)
 	hidden    bool      // page not visible (tab in background): animations pause
+	dark      bool      // forced dark reading mode (dark.go)
 
 	storage map[string]*memStorage // per-origin localStorage (page lifetime)
 	session map[string]*memStorage
@@ -146,6 +157,7 @@ func NewPage(cfg Config) *Page {
 		wake:    make(chan struct{}, 1),
 		quit:    make(chan struct{}),
 		done:    make(chan struct{}),
+		dark:    cfg.ForcedDark,
 		devW:    cfg.Width,
 		devH:    cfg.Height,
 		dpr:     cfg.DPR,
@@ -288,6 +300,8 @@ func (p *Page) SetVisible(visible bool) {
 		}
 		if visible {
 			p.dirty = true
+		} else {
+			p.tiles.reset() // free the band pixels of background tabs
 		}
 	})
 }

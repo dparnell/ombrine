@@ -304,6 +304,12 @@ func concatStrings(a, b *jsString) *jsString {
 		merged := newFlatStringKnown(wtf8.Concat(r.s, b.flat()), r.n+b.n, r.ascii && b.ascii)
 		return &jsString{left: a.left, right: merged, n: a.n + b.n, nb: nb, ascii: a.ascii && b.ascii}
 	}
+	// and right-deep ropes from s = "x" + s loops likewise
+	if b.left != nil && b.left.left == nil && a.left == nil && a.nb+b.left.nb <= 64 {
+		l := b.left
+		merged := newFlatStringKnown(wtf8.Concat(a.s, l.s), a.n+l.n, a.ascii && l.ascii)
+		return &jsString{left: merged, right: b.right, n: a.n + b.n, nb: nb, ascii: a.ascii && b.ascii}
+	}
 	return &jsString{left: a, right: b, n: a.n + b.n, nb: nb, ascii: a.ascii && b.ascii}
 }
 
@@ -316,9 +322,10 @@ func newFlatStringKnown(s string, n int, ascii bool) *jsString {
 
 // stringBuilder accumulates a JS string.
 type stringBuilder struct {
-	buf   []byte
-	n     int
-	ascii bool
+	buf     []byte
+	n       int
+	ascii   bool
+	charged int // bytes of buf already charged to a Runtime
 }
 
 func newStringBuilder() *stringBuilder { return &stringBuilder{ascii: true} }

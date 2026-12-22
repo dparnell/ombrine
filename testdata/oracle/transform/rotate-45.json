@@ -1,0 +1,9 @@
+{
+  "title": "rotate 45deg bounding box",
+  "round": 1,
+  "probes": [
+    {
+      "layout": "#a"
+    }
+  ]
+}

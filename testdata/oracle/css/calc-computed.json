@@ -1,0 +1,17 @@
+{
+  "title": "calc() results",
+  "probes": [
+    {
+      "css": "#a",
+      "prop": "width"
+    },
+    {
+      "css": "#a",
+      "prop": "margin-left"
+    },
+    {
+      "css": "#a",
+      "prop": "height"
+    }
+  ]
+}

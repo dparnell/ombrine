@@ -1,0 +1,14 @@
+{
+  "title": "vertical-align in table cells",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#c"
+    }
+  ]
+}

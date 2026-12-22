@@ -102,20 +102,14 @@ func (ds *docState) followLink(n *dom.Node, newTab bool) {
 	if href == "" {
 		return
 	}
-	if t, _ := n.GetAttribute("target"); strings.EqualFold(strings.TrimSpace(t), "_blank") {
-		newTab = true
+	// the link's target (frame name, _parent, _top, ...) selects the
+	// browsing context; the navigation carries this document as its
+	// initiator (javascript: URLs are authorized against the target)
+	target, _ := n.GetAttribute("target")
+	if newTab {
+		target = "_blank"
 	}
-	p := ds.p
-	if newTab && p.cfg.OnOpenTab != nil && !strings.HasPrefix(href, "javascript:") {
-		p.cfg.OnOpenTab(href)
-		return
-	}
-	init := ds.url
-	if u, err := url.Parse(href); err == nil && u.Fragment != "" && sameDocURL(ds.url, u) {
-		p.fragmentNavigate(u, false)
-		return
-	}
-	ds.post("navigation", func() { p.navigate(navRequest{url: href, initiator: init}) })
+	ds.navigateNamed(target, navRequest{url: href})
 }
 
 func labelable(n *dom.Node) bool {
@@ -399,12 +393,7 @@ func (ds *docState) submitForm(form, submitter *dom.Node, fromScript bool) {
 		u.Fragment, u.RawFragment = "", ""
 		req.url = u.String()
 	}
-	p := ds.p
-	if strings.EqualFold(tgt, "_blank") && req.method == "" && p.cfg.OnOpenTab != nil {
-		p.cfg.OnOpenTab(req.url)
-		return
-	}
-	ds.post("navigation", func() { p.navigate(req) })
+	ds.navigateNamed(tgt, req)
 }
 
 func escapeQuotes(s string) string {

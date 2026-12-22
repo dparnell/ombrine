@@ -1,0 +1,14 @@
+{
+  "title": "linear and radial gradients",
+  "probes": [
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        200,
+        150
+      ]
+    }
+  ]
+}

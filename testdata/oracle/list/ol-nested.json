@@ -1,0 +1,22 @@
+{
+  "title": "nested lists have no vertical margins",
+  "probes": [
+    {
+      "layout": "#o"
+    },
+    {
+      "layout": "#i"
+    },
+    {
+      "layout": "#n"
+    },
+    {
+      "css": "#i",
+      "prop": "margin-top"
+    },
+    {
+      "css": "#i",
+      "prop": "list-style-type"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "title": "UA styles of hr and blockquote",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#c"
+    }
+  ]
+}

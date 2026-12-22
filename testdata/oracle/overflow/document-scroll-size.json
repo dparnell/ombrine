@@ -1,0 +1,8 @@
+{
+  "title": "document scroll size",
+  "probes": [
+    {
+      "js": "[document.documentElement.scrollWidth,document.documentElement.scrollHeight,document.documentElement.clientWidth]"
+    }
+  ]
+}

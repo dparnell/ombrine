@@ -325,7 +325,7 @@ func (t *Tree) CursorAt(x, y float64) string {
 	if k != css.CursorKindAuto {
 		return k.String()
 	}
-	for n := nodeOf(b); n != nil; n = n.ParentElement() {
+	for n := nodeOf(b); n != nil; n = n.StyleParent() { // flat tree (links around slots)
 		if n.IsLink() {
 			return "pointer"
 		}
@@ -348,9 +348,14 @@ func (t *Tree) LinkAt(x, y float64) *dom.Node {
 	} else if b != nil {
 		n = nodeOf(b)
 	}
-	for ; n != nil; n = n.Parent {
+	for i := 0; n != nil && i < 1<<20; i++ {
 		if n.Type == dom.ElementNode && n.IsLink() {
 			return n
+		}
+		if p := n.StyleParent(); p != nil { // flat tree: crosses slots and shadow roots
+			n = p
+		} else {
+			n = n.Parent
 		}
 	}
 	return nil

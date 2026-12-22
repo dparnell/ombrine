@@ -1,0 +1,14 @@
+{
+  "title": "negative margins pull boxes and widen auto width",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#c"
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "title": "currentColor resolves to the element's own color",
+  "probes": [
+    {
+      "css": "#a",
+      "prop": "border-top-color"
+    },
+    {
+      "css": "#b",
+      "prop": "background-color"
+    }
+  ]
+}

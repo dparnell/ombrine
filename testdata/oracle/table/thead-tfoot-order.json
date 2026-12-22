@@ -1,0 +1,14 @@
+{
+  "title": "thead first and tfoot last regardless of source order",
+  "probes": [
+    {
+      "layout": "#h"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#f"
+    }
+  ]
+}

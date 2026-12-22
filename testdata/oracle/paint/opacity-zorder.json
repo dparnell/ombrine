@@ -1,0 +1,14 @@
+{
+  "title": "opacity and z-index painting order",
+  "probes": [
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        220,
+        200
+      ]
+    }
+  ]
+}

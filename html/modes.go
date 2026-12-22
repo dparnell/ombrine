@@ -330,7 +330,66 @@ func (p *Parser) startTemplate(t *token) {
 	p.framesetOK = false
 	p.mode = modeInTemplate
 	p.templateModes = append(p.templateModes, modeInTemplate)
+	if p.declarativeShadowRoot(t) {
+		return
+	}
 	p.insertHTML(t)
+}
+
+// declarativeShadowRoot handles <template shadowrootmode=open|closed>: the
+// template element is only pushed onto the stack (never inserted) and its
+// contents are the new shadow root of the adjusted current node. It returns
+// false when the template must be inserted normally.
+func (p *Parser) declarativeShadowRoot(t *token) bool {
+	allowed := !p.opts.NoDeclarativeShadowRoots
+	if p.fragment {
+		allowed = p.opts.AllowDeclarativeShadowRoots
+	}
+	modeAttr, ok := t.attr("shadowrootmode")
+	if !ok || !allowed || len(p.oe) == 0 {
+		return false
+	}
+	var mode dom.ShadowRootMode
+	switch dom.ASCIILower(modeAttr) {
+	case "open":
+		mode = dom.ShadowOpen
+	case "closed":
+		mode = dom.ShadowClosed
+	default:
+		return false
+	}
+	host := p.adjustedCurrentNode()
+	if host == nil || host == p.oe[0] {
+		return false
+	}
+	if !p.countNode() {
+		return true
+	}
+	parent, before := p.appropriatePlace(nil)
+	tmpl := p.createElement(t, dom.NamespaceHTML, parent)
+	_, delegates := t.attr("shadowrootdelegatesfocus")
+	_, clonable := t.attr("shadowrootclonable")
+	_, serializable := t.attr("shadowrootserializable")
+	if host.IsShadowHost() {
+		p.parseError("duplicate-declarative-shadow-root")
+		insertAt(parent, before, tmpl)
+		p.push(tmpl)
+		return true
+	}
+	sr, err := host.AttachShadow(dom.ShadowRootInit{Mode: mode, DelegatesFocus: delegates,
+		Clonable: clonable, Serializable: serializable})
+	if err != nil {
+		p.parseError("invalid-declarative-shadow-root")
+		insertAt(parent, before, tmpl)
+		p.push(tmpl)
+		return true
+	}
+	sh := sr.Shadow()
+	sh.Declarative = true
+	sh.AvailableToElementInternals = true
+	tmpl.TemplateContent = sr
+	p.push(tmpl)
+	return true
 }
 
 func (p *Parser) endTemplate() {

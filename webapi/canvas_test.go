@@ -3,12 +3,17 @@ package webapi_test
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/png"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
+	"browser/dom"
 	"browser/webapi"
 	"browser/webapi/webapitest"
 )
@@ -231,6 +236,9 @@ func TestCanvasImageElement(t *testing.T) {
 	e.Images[e.Doc.GetElementByID("so")] = solidImage(4, 4, color.RGBA{0, 0, 255, 255})
 	e.Images[e.Doc.GetElementByID("xo")] = solidImage(4, 4, color.RGBA{0, 255, 0, 255})
 	e.Images[e.Doc.GetElementByID("cors")] = solidImage(4, 4, color.RGBA{255, 255, 0, 255})
+	// the host fetched 'cors' in CORS mode and the CORS check passed
+	// (provenance; the crossorigin attribute alone never makes it clean)
+	e.CleanImages = map[*dom.Node]bool{e.Doc.GetElementByID("cors"): true}
 	e.Run(`ctx.drawImage(document.getElementById('so'), 0, 0)`)
 	e.Expect(`Array.from(ctx.getImageData(1, 1, 1, 1).data).join()`, "0,0,255,255")
 	e.Run(`ctx.drawImage(document.getElementById('cors'), 10, 0)`)
@@ -259,6 +267,11 @@ func TestCanvasImageElement(t *testing.T) {
 		try { k.getImageData(0, 0, 1, 1); r = 'clean' } catch (err) { r = err.name } });`)
 	e.RunTasks()
 	e.Expect(`r`, "SecurityError")
+	// Adding crossorigin to an image loaded without CORS does not launder
+	// it (audit F4): cleanliness comes from load provenance only.
+	e.Run(`document.getElementById('xo').setAttribute('crossorigin', 'anonymous');
+		var q = document.createElement('canvas').getContext('2d'); q.drawImage(document.getElementById('xo'), 0, 0);`)
+	e.Expect(cvErr(`q.getImageData(0, 0, 1, 1)`), "SecurityError")
 }
 
 func TestCanvasToDataURL(t *testing.T) {
@@ -494,4 +507,61 @@ func TestCanvasHostileInput(t *testing.T) {
 			t.Errorf("console: %s", l)
 		}
 	}
+}
+
+// hostilePNG returns a PNG header declaring a w x h image (no pixel data).
+func hostilePNG(w, h uint32) []byte {
+	var b bytes.Buffer
+	b.Write([]byte("\x89PNG\r\n\x1a\n"))
+	chunk := func(typ string, data []byte) {
+		binary.Write(&b, binary.BigEndian, uint32(len(data)))
+		td := append([]byte(typ), data...)
+		b.Write(td)
+		binary.Write(&b, binary.BigEndian, crc32.ChecksumIEEE(td))
+	}
+	ihdr := make([]byte, 13)
+	binary.BigEndian.PutUint32(ihdr[0:], w)
+	binary.BigEndian.PutUint32(ihdr[4:], h)
+	ihdr[8], ihdr[9] = 8, 6 // 8-bit RGBA
+	chunk("IHDR", ihdr)
+	chunk("IDAT", []byte{0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01})
+	chunk("IEND", nil)
+	return b.Bytes()
+}
+
+// createImageBitmap(blob) decodes with the project's own decoders and
+// their limits: a blob declaring huge dimensions is rejected from its
+// header, quickly and without a large allocation.
+func TestCreateImageBitmapHostileBlob(t *testing.T) {
+	e := cvEnv(t)
+	run := func(data []byte) {
+		e.Run(`var res = 'pending'; createImageBitmap(new Blob([Uint8Array.from(atob('` + base64.StdEncoding.EncodeToString(data) + `'), c => c.charCodeAt(0))], {type: 'image/png'}))
+			.then(b => { res = 'ok:' + b.width + 'x' + b.height }, err => { res = err.name })`)
+		deadline := time.Now().Add(5 * time.Second)
+		for e.String(`res`) == "pending" && time.Now().Before(deadline) {
+			e.RunTasks()
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	start := time.Now()
+	run(hostilePNG(30000, 30000)) // 900 MP, 3.6 GB of RGBA
+	elapsed := time.Since(start)
+	runtime.ReadMemStats(&after)
+	e.Expect(`res`, "InvalidStateError")
+	if elapsed > 2*time.Second {
+		t.Errorf("hostile blob took %v", elapsed)
+	}
+	if d := after.TotalAlloc - before.TotalAlloc; d > 64<<20 {
+		t.Errorf("hostile blob allocated %d MiB", d>>20)
+	}
+	run(hostilePNG(1, 1<<30)) // absurd height
+	e.Expect(`res`, "InvalidStateError")
+	// a valid image still decodes
+	var buf bytes.Buffer
+	png.Encode(&buf, solidImage(3, 2, color.RGBA{1, 2, 3, 255}))
+	run(buf.Bytes())
+	e.Expect(`res`, "ok:3x2")
 }

@@ -81,6 +81,11 @@ func writeStartTag(sb *strings.Builder, n *dom.Node) {
 		escapeString(sb, a.Value, true)
 		sb.WriteByte('"')
 	}
+	if is := n.IsValue(); is != "" && !n.HasAttribute("is") {
+		sb.WriteString(` is="`)
+		escapeString(sb, is, true)
+		sb.WriteByte('"')
+	}
 	sb.WriteByte('>')
 }
 
@@ -139,21 +144,84 @@ func serializeNode(sb *strings.Builder, n *dom.Node) {
 	sb.WriteByte('>')
 }
 
+// SerializeOptions are the getHTML() options.
+type SerializeOptions struct {
+	// SerializableShadowRoots includes shadow roots whose serializable
+	// flag is set.
+	SerializableShadowRoots bool
+	// ShadowRoots lists further shadow roots to include.
+	ShadowRoots []*dom.Node
+}
+
+// GetHTML implements Element/ShadowRoot.getHTML(options): the children of n
+// serialized with the given shadow roots as declarative shadow roots
+// (<template shadowrootmode=...>).
+func GetHTML(n *dom.Node, opts SerializeOptions) string {
+	if n == nil {
+		return ""
+	}
+	var sb strings.Builder
+	serializeChildrenOpts(&sb, n, &opts)
+	return sb.String()
+}
+
+func (o *SerializeOptions) includes(sr *dom.Node) bool {
+	if o == nil || sr == nil {
+		return false
+	}
+	if o.SerializableShadowRoots && sr.Shadow().Serializable {
+		return true
+	}
+	for _, x := range o.ShadowRoots {
+		if x == sr {
+			return true
+		}
+	}
+	return false
+}
+
+func writeShadowTemplate(sb *strings.Builder, sh *dom.ShadowRoot) {
+	sb.WriteString(`<template shadowrootmode="`)
+	sb.WriteString(sh.Mode.String())
+	sb.WriteByte('"')
+	if sh.DelegatesFocus {
+		sb.WriteString(` shadowrootdelegatesfocus=""`)
+	}
+	if sh.Serializable {
+		sb.WriteString(` shadowrootserializable=""`)
+	}
+	if sh.Clonable {
+		sb.WriteString(` shadowrootclonable=""`)
+	}
+	sb.WriteByte('>')
+}
+
 // serializeChildren is iterative so that deep trees cannot overflow the stack.
-func serializeChildren(sb *strings.Builder, n *dom.Node) {
+func serializeChildren(sb *strings.Builder, n *dom.Node) { serializeChildrenOpts(sb, n, nil) }
+
+func serializeChildrenOpts(sb *strings.Builder, n *dom.Node, opts *SerializeOptions) {
 	if serializesAsVoid(n) {
 		return
 	}
 	type frame struct {
 		el   *dom.Node // element whose end tag is pending (nil for the root)
 		next *dom.Node // next child to serialize
+		tmpl bool      // a declarative shadow root template: end tag </template>
 	}
-	stack := []frame{{nil, childrenRoot(n).FirstChild}}
+	stack := []frame{{nil, childrenRoot(n).FirstChild, false}}
+	if opts != nil && n.Type == dom.ElementNode {
+		if sr := n.ShadowRoot(); opts.includes(sr) {
+			writeShadowTemplate(sb, sr.Shadow())
+			stack = append(stack, frame{nil, sr.FirstChild, true})
+		}
+	}
 	for len(stack) > 0 {
 		top := &stack[len(stack)-1]
 		c := top.next
 		if c == nil {
-			if top.el != nil {
+			if top.tmpl {
+				sb.WriteString("</template>")
+			} else if top.el != nil {
 				sb.WriteString("</")
 				sb.WriteString(tagNameFor(top.el))
 				sb.WriteByte('>')
@@ -170,7 +238,13 @@ func serializeChildren(sb *strings.Builder, n *dom.Node) {
 		if serializesAsVoid(c) {
 			continue
 		}
-		stack = append(stack, frame{c, childrenRoot(c).FirstChild})
+		stack = append(stack, frame{c, childrenRoot(c).FirstChild, false})
+		if opts != nil {
+			if sr := c.ShadowRoot(); opts.includes(sr) {
+				writeShadowTemplate(sb, sr.Shadow())
+				stack = append(stack, frame{nil, sr.FirstChild, true})
+			}
+		}
 	}
 }
 

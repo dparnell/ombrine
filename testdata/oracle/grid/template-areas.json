@@ -1,0 +1,20 @@
+{
+  "title": "named template areas",
+  "probes": [
+    {
+      "layout": "#g"
+    },
+    {
+      "layout": "#i1"
+    },
+    {
+      "layout": "#i2"
+    },
+    {
+      "layout": "#i3"
+    },
+    {
+      "layout": "#i4"
+    }
+  ]
+}

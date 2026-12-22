@@ -1,0 +1,12 @@
+{
+  "title": "viewport units at 480x800",
+  "width": 480,
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "title": "a float that does not fit moves down below the obstructing float",
+  "probes": [
+    {
+      "layout": "#p"
+    },
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#c"
+    }
+  ]
+}

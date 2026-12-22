@@ -1,0 +1,14 @@
+{
+  "title": "min(), max(), clamp()",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#c"
+    }
+  ]
+}

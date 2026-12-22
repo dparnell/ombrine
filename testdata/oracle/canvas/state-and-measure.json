@@ -1,0 +1,17 @@
+{
+  "title": "context state, save/restore and serialized colours",
+  "probes": [
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        200,
+        150
+      ]
+    },
+    {
+      "js": "window.st"
+    }
+  ]
+}

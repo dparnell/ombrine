@@ -1,0 +1,14 @@
+{
+  "title": "auto table layout sizes columns to content",
+  "probes": [
+    {
+      "layout": "#t"
+    },
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    }
+  ]
+}

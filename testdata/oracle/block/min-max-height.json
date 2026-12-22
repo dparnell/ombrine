@@ -1,0 +1,14 @@
+{
+  "title": "min-height and max-height",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#c"
+    }
+  ]
+}

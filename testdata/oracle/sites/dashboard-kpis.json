@@ -1,0 +1,14 @@
+{
+  "title": "KPI tiles that reflow at 560px",
+  "source": "top-site pattern reduction (dashboard pattern), rewritten as original markup",
+  "width": 560,
+  "probes": [
+    {
+      "layout": "#k"
+    },
+    {
+      "layout": ".kpi",
+      "all": true
+    }
+  ]
+}

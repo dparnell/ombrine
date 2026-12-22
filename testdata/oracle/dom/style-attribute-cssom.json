@@ -1,0 +1,8 @@
+{
+  "title": "element.style and the style attribute stay in sync",
+  "probes": [
+    {
+      "js": "(function(a){a.style.paddingLeft='3px';a.style.setProperty('--v','x');a.style.removeProperty('color');return [a.style.cssText,a.style.marginLeft,a.style.length,a.getAttribute('style')];})(document.getElementById('a'))"
+    }
+  ]
+}

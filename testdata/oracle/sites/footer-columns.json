@@ -1,0 +1,14 @@
+{
+  "title": "footer link columns",
+  "source": "top-site pattern reduction (corporate footer pattern), rewritten as original markup",
+  "width": 640,
+  "probes": [
+    {
+      "layout": "#ft"
+    },
+    {
+      "layout": ".c",
+      "all": true
+    }
+  ]
+}

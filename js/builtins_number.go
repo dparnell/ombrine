@@ -103,10 +103,11 @@ func (rt *Runtime) initNumber() {
 		if err != nil {
 			return Undefined, err
 		}
-		if err := rt.checkLocales(arg(args, 0)); err != nil {
+		nf, err := rt.numberFormatFor(arg(args, 0), arg(args, 1))
+		if err != nil {
 			return Undefined, err
 		}
-		return strVal(newFlatString(formatLocaleNumber(x))), nil
+		return String(nf.formatFloat(x)), nil
 	})
 	rt.defineMethod(np, "valueOf", 0, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
 		x, err := rt.thisNumber(this, "valueOf")
@@ -248,37 +249,6 @@ func formatPrecision(x float64, p int) string {
 	return out
 }
 
-// formatLocaleNumber renders en-US style grouping with up to 3 decimals.
-func formatLocaleNumber(x float64) string {
-	if x != x {
-		return "NaN"
-	}
-	if math.IsInf(x, 1) {
-		return "∞"
-	}
-	if math.IsInf(x, -1) {
-		return "-∞"
-	}
-	s := strconv.FormatFloat(math.Abs(x), 'f', 3, 64)
-	ip, fp, _ := strings.Cut(s, ".")
-	fp = strings.TrimRight(fp, "0")
-	var b strings.Builder
-	if x < 0 && (ip != "0" || fp != "") {
-		b.WriteByte('-')
-	}
-	for i, c := range ip {
-		if i > 0 && (len(ip)-i)%3 == 0 {
-			b.WriteByte(',')
-		}
-		b.WriteRune(c)
-	}
-	if fp != "" {
-		b.WriteByte('.')
-		b.WriteString(fp)
-	}
-	return b.String()
-}
-
 // ---- BigInt ----
 
 func (rt *Runtime) toBigInt(v Value) (*big.Int, error) {
@@ -392,7 +362,11 @@ func (rt *Runtime) initBigInt() {
 		if err != nil {
 			return Undefined, err
 		}
-		return strVal(newFlatString(b.String())), nil
+		nf, err := rt.numberFormatFor(arg(args, 0), arg(args, 1))
+		if err != nil {
+			return Undefined, err
+		}
+		return String(nf.format(bigToIntlNum(b))), nil
 	})
 	rt.defineMethod(bp, "valueOf", 0, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
 		b, err := rt.thisBigInt(this, "valueOf")

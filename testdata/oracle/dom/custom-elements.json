@@ -1,0 +1,14 @@
+{
+  "title": "custom element upgrade and callbacks",
+  "probes": [
+    {
+      "js": "window.log"
+    },
+    {
+      "js": "document.getElementById('g').textContent"
+    },
+    {
+      "js": "customElements.get('x-greet')!==undefined"
+    }
+  ]
+}

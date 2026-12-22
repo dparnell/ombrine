@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"browser/dom"
+	"browser/internal/origin"
 	"browser/js"
 	"browser/netload"
 )
@@ -33,16 +34,44 @@ type FrameHost interface {
 	// (nil if el has none).
 	FrameDocument(el *dom.Node) *dom.Document
 	// FrameOriginKey identifies the origin of that document for
-	// same-origin checks ("" if el has no nested document).
+	// same-origin checks: origin.Origin.Key() of its effective origin (""
+	// if el has no nested document; "" never matches).
 	FrameOriginKey(el *dom.Node) string
+}
+
+// OriginHost is implemented by hosts that know the effective origin of
+// their document (inherited for about:blank/about:srcdoc, opaque for
+// data:, sandboxed and error documents). Without it the origin is derived
+// from the document URL (a per-window opaque origin for URLs without a
+// tuple origin).
+type OriginHost interface {
+	Origin() origin.Origin
+}
+
+// CrossNavigator is implemented by hosts that can navigate their
+// browsing context on behalf of a script of another window (source):
+// cross-window location assignment. The host checks that source may
+// navigate the target and runs javascript: URLs only when source is
+// same origin-domain with the target's active document.
+type CrossNavigator interface {
+	NavigateFrom(source Host, url string, replace bool)
+}
+
+// TargetNavigator is implemented by hosts that can navigate a named
+// browsing context ("_self", "_parent", "_top", "_blank" or a frame name)
+// chosen by this document (form submission target).
+type TargetNavigator interface {
+	NavigateTarget(url, target string, replace bool)
 }
 
 // frameState is the window's place in the frame tree.
 type frameState struct {
 	parent    *Window
-	el        *dom.Node // frame element in the parent document
-	origin    string    // serialized origin override ("" = from the URL)
-	originKey string    // same-origin comparison key override
+	el        *dom.Node     // frame element in the parent document
+	org       origin.Origin // effective origin set by the host
+	orgSet    bool
+	ownOpaque origin.Origin   // opaque origin of a document without a tuple-origin URL
+	muted     map[string]bool // URLs of muted (cross-origin no-cors) classic scripts
 	proxies   map[*Window]*js.Object
 	membrane  map[*js.Object]*js.Object // foreign object -> local proxy
 	proxied   map[*js.Object]proxyInfo  // local proxy -> foreign object
@@ -81,21 +110,43 @@ func (w *Window) SetFrameParent(parent *Window, el *dom.Node) {
 	f.parent, f.el = parent, el
 }
 
-// SetOrigin overrides the window's origin (about:srcdoc and about:blank
-// documents inherit their creator's origin; sandboxed frames are opaque).
-// key is the same-origin comparison key (unique for opaque origins).
-func (w *Window) SetOrigin(serialized, key string) {
+// SetEffectiveOrigin sets the window's effective origin (about:srcdoc and
+// about:blank documents inherit their creator's origin; data:, sandboxed
+// and error documents get a fresh opaque origin). It must be called before
+// scripts run.
+func (w *Window) SetEffectiveOrigin(o origin.Origin) {
 	f := w.frames()
-	f.origin, f.originKey = serialized, key
+	f.org, f.orgSet = o, true
 }
 
-// originKey returns the key used for same-origin checks between windows.
-func (w *Window) originKey() string {
-	if w.fr != nil && w.fr.originKey != "" {
-		return w.fr.originKey
+// effOrigin returns the effective origin of the window's document.
+func (w *Window) effOrigin() origin.Origin {
+	if w.fr != nil && w.fr.orgSet {
+		return w.fr.org
 	}
-	return w.origin()
+	if oh, ok := w.host.(OriginHost); ok {
+		if o := oh.Origin(); !o.IsZero() {
+			return o
+		}
+	}
+	if o := origin.FromURL(w.docURL()); !o.IsOpaque() {
+		return o
+	}
+	f := w.frames()
+	if f.ownOpaque.IsZero() {
+		f.ownOpaque = origin.NewOpaque()
+	}
+	return f.ownOpaque
 }
+
+// EffectiveOrigin returns the window's effective origin.
+func (w *Window) EffectiveOrigin() origin.Origin { return w.effOrigin() }
+
+// originKey returns the key used for same-origin checks between windows.
+func (w *Window) originKey() string { return w.effOrigin().Key() }
+
+// sameKey compares a frame's origin key with w's ("" never matches).
+func (w *Window) sameKey(k string) bool { return k != "" && k == w.originKey() }
 
 func (w *Window) parentWindow() *Window {
 	if w.fr == nil {
@@ -118,7 +169,7 @@ func (w *Window) topWindow() *Window {
 
 // sameOriginWith reports whether w may script t.
 func (w *Window) sameOriginWith(t *Window) bool {
-	return t != nil && !t.closed && w.originKey() == t.originKey()
+	return t != nil && !t.closed && w.effOrigin().SameOriginDomain(t.effOrigin())
 }
 
 // windowValue returns how window t appears to scripts of w.
@@ -169,7 +220,7 @@ func (w *Window) frameDocumentValue(el *dom.Node) js.Value {
 		return js.Null
 	}
 	d := fh.FrameDocument(el)
-	if d == nil || fh.FrameOriginKey(el) != w.originKey() {
+	if d == nil || !w.sameKey(fh.FrameOriginKey(el)) {
 		return js.Null
 	}
 	return w.Wrap(&d.Node)
@@ -228,7 +279,7 @@ func (hk *windowProxyHooks) sameOrigin() bool {
 		return h.w.sameOriginWith(h.target)
 	}
 	fh, ok := h.w.host.(FrameHost)
-	return ok && fh.FrameOriginKey(h.el) == h.w.originKey()
+	return ok && h.w.sameKey(fh.FrameOriginKey(h.el))
 }
 
 func (hk *windowProxyHooks) GetOwn(rt *js.Runtime, key js.PropertyKey) (js.Value, bool, error) {
@@ -434,10 +485,28 @@ func (hk *windowProxyHooks) crossOriginLocation() js.Value {
 	return o.Value()
 }
 
-// navigateFrom navigates window t on behalf of a script of window from.
+// navigateFrom navigates window t on behalf of a script of window from
+// (cross-origin location assignment). The URL is resolved against from's
+// base URL and the navigation carries from as its initiator: a
+// javascript: URL runs only if from is same origin-domain with t's
+// document (HTML "navigate", javascript: URL steps), otherwise it is
+// ignored.
 func (t *Window) navigateFrom(from *Window, rawURL string) {
 	u, err := netload.Resolve(from.baseURL(), rawURL)
-	if err != nil {
+	if err != nil || t.closed {
+		return
+	}
+	isJS := strings.EqualFold(u.Scheme, "javascript")
+	if isJS && !from.sameOriginWith(t) {
+		from.consoleOut("error", "Unsafe attempt to navigate a cross-origin frame to a javascript: URL was blocked.")
+		return
+	}
+	if cn, ok := t.host.(CrossNavigator); ok {
+		cn.NavigateFrom(from.host, u.String(), false)
+		return
+	}
+	if isJS {
+		t.navigate(u, false) // same origin-domain: runs in t
 		return
 	}
 	t.host.Navigate(u.String(), false)
@@ -458,14 +527,21 @@ func (w *Window) postMessageTo(c *Call, t *Window) {
 	} else if c.Has(1) {
 		target = c.Str(1)
 	}
-	if target != "*" && target != "/" {
+	// targetOrigin "*" matches any origin; "/" is the caller's own origin
+	// (an opaque origin matches only itself); a URL's origin otherwise
+	// (an opaque URL origin, e.g. of data:, matches nothing)
+	anyOrigin := target == "*"
+	var targetOrigin origin.Origin
+	switch target {
+	case "*":
+	case "/":
+		targetOrigin = w.effOrigin()
+	default:
 		u, err := netload.ParseURL(target)
 		if err != nil {
 			c.DOMError("SyntaxError", "Invalid target origin '"+target+"' in a call to 'postMessage'.")
 		}
-		target = netload.Origin(u)
-	} else if target == "/" {
-		target = w.origin()
+		targetOrigin = origin.FromURL(u)
 	}
 	data, err := w.serialize(c.Arg(0))
 	c.Check(err)
@@ -478,9 +554,8 @@ func (w *Window) postMessageTo(c *Call, t *Window) {
 		if t.closed {
 			return
 		}
-		// the target origin is checked when the message is delivered;
-		// opaque origins match only "*"
-		if target != "*" && (t.origin() != target || t.originKey() != t.origin()) {
+		// the target origin is checked when the message is delivered
+		if !anyOrigin && !t.effOrigin().SameOrigin(targetOrigin) {
 			return
 		}
 		d := &EventData{Origin: srcOrigin, Values: map[string]js.Value{

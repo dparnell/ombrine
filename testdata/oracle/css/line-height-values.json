@@ -1,0 +1,17 @@
+{
+  "title": "line-height computed values",
+  "probes": [
+    {
+      "css": "#a",
+      "prop": "line-height"
+    },
+    {
+      "css": "#b",
+      "prop": "line-height"
+    },
+    {
+      "css": "#c",
+      "prop": "line-height"
+    }
+  ]
+}

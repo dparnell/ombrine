@@ -1,0 +1,29 @@
+{
+  "title": "text hits report the parent element; empty line area hits the block",
+  "probes": [
+    {
+      "hit": [
+        10,
+        12
+      ]
+    },
+    {
+      "hit": [
+        90,
+        12
+      ]
+    },
+    {
+      "hit": [
+        250,
+        12
+      ]
+    },
+    {
+      "hit": [
+        10,
+        40
+      ]
+    }
+  ]
+}

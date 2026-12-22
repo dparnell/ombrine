@@ -1,0 +1,17 @@
+{
+  "title": "vertical-align lengths raise and lower boxes",
+  "probes": [
+    {
+      "layout": "#p"
+    },
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#c"
+    }
+  ]
+}

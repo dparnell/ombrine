@@ -1,0 +1,8 @@
+{
+  "title": "auto margins center an absolute box with all insets set",
+  "probes": [
+    {
+      "layout": "#a"
+    }
+  ]
+}

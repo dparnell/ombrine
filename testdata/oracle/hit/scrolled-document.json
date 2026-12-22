@@ -1,0 +1,30 @@
+{
+  "title": "hit testing after window.scrollTo uses viewport coordinates",
+  "wait": "(scrollTo(0,300), scrollY===300)",
+  "probes": [
+    {
+      "hit": [
+        10,
+        50
+      ]
+    },
+    {
+      "hit": [
+        10,
+        350
+      ]
+    },
+    {
+      "link": [
+        10,
+        50
+      ]
+    },
+    {
+      "link": [
+        10,
+        350
+      ]
+    }
+  ]
+}

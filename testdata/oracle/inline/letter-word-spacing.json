@@ -1,0 +1,15 @@
+{
+  "title": "letter-spacing and word-spacing widen monospace runs",
+  "tolerance": 1,
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#c"
+    }
+  ]
+}

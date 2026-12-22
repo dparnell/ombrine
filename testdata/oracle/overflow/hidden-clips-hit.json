@@ -1,0 +1,23 @@
+{
+  "title": "overflow:hidden clips hit testing",
+  "probes": [
+    {
+      "hit": [
+        50,
+        50
+      ]
+    },
+    {
+      "hit": [
+        150,
+        50
+      ]
+    },
+    {
+      "hit": [
+        10,
+        10
+      ]
+    }
+  ]
+}

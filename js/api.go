@@ -24,6 +24,78 @@ func (rt *Runtime) Construct(fn Value, args ...Value) (Value, error) {
 	})
 }
 
+// ConstructWithNewTarget is Reflect.construct(fn, args, newTarget): it
+// calls fn as a constructor with an explicit new.target (nil means fn).
+// Both must be constructors.
+func (rt *Runtime) ConstructWithNewTarget(fn Value, newTarget *Object, args ...Value) (Value, error) {
+	return rt.guard(func() (Value, error) {
+		if fn.kind != KindObject || !fn.obj().isConstructor() {
+			return Undefined, rt.typeError("%s is not a constructor", rt.describeValue(fn))
+		}
+		if newTarget != nil && !newTarget.isConstructor() {
+			return Undefined, rt.typeError("%s is not a constructor", rt.describeValue(newTarget.Value()))
+		}
+		return rt.construct(fn.obj(), append([]Value(nil), args...), newTarget)
+	})
+}
+
+// ConstructorFunc is a native function that may be called as a
+// constructor. newTarget is the new.target of the call: nil for a plain
+// call, the constructor itself (or a subclass, or whatever Reflect.construct
+// passed) for `new`.
+type ConstructorFunc func(rt *Runtime, this Value, args []Value, newTarget *Object) (Value, error)
+
+// NewConstructor creates a native function that can be called with `new`.
+// For a construct call, this is undefined and newTarget is non-nil; fn
+// creates and returns the new object (rt.PrototypeFromNewTarget gives the
+// prototype it should get). Returning a non-object from a construct call
+// is a TypeError. A "prototype" property is not created: define one with
+// DefineDataProperty if needed.
+func (rt *Runtime) NewConstructor(name string, length int, fn ConstructorFunc) *Object {
+	f := rt.newNativeFunc(name, length, func(rt *Runtime, this Value, args []Value, nt *Object) (v Value, err error) {
+		vm := rt.vm
+		frames, sp, handlers, depth, reentry := len(vm.frames), vm.sp, len(vm.handlers), rt.callDepth, vm.reentry
+		defer func() {
+			if r := recover(); r != nil {
+				vm.truncateFrames(frames)
+				vm.sp = sp
+				vm.handlers = vm.handlers[:handlers]
+				rt.callDepth = depth
+				vm.reentry = reentry
+				v = Undefined
+				if ie, ok := r.(*InterruptedError); ok {
+					err = ie
+					return
+				}
+				err = rt.internalError(r)
+			}
+		}()
+		v, err = fn(rt, this, args, nt)
+		if err == nil && nt != nil && v.kind != KindObject {
+			return Undefined, rt.typeError("%s constructor did not return an object", name)
+		}
+		return v, err
+	})
+	f.flags |= ofConstructor
+	return f
+}
+
+// PrototypeFromNewTarget returns newTarget.prototype if it is an object,
+// else def (GetPrototypeFromConstructor). Use it in a ConstructorFunc so
+// that subclasses get the right prototype.
+func (rt *Runtime) PrototypeFromNewTarget(newTarget *Object, def *Object) (*Object, error) {
+	var p *Object
+	_, err := rt.guard(func() (Value, error) {
+		var err error
+		p, err = rt.getPrototypeFromCtor(newTarget, def)
+		return Undefined, err
+	})
+	return p, err
+}
+
+// IsConstructor reports whether o can be called with new.
+func (o *Object) IsConstructor() bool { return o != nil && o.isConstructor() }
+
 // nilObjectError is the error for API calls made on a nil *Object.
 func (rt *Runtime) nilObjectError() error {
 	return rt.typeError("Cannot use a nil object")
@@ -269,6 +341,7 @@ func (rt *Runtime) DefineClass(def ClassDef) *Class {
 		if err != nil {
 			return Undefined, err
 		}
+		rt.alloc(allocObject)
 		obj := &Object{shape: rt.emptyShape, proto: proto, class: classHost}
 		obj.fn = nil
 		r, err := c.def.Constructor(rt, obj.Value(), args)
@@ -378,6 +451,7 @@ func (c *Class) InstanceOf(o *Object) bool {
 
 // NewHostObject creates an instance of c carrying host.
 func (rt *Runtime) NewHostObject(c *Class, host any) *Object {
+	rt.alloc(allocObject)
 	o := &Object{shape: rt.emptyShape, proto: rt.objectProto, class: classHost, host: host}
 	if c != nil {
 		o.proto = c.proto

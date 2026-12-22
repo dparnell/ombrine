@@ -1,0 +1,8 @@
+{
+  "title": "querySelectorAll document order, closest, matches",
+  "probes": [
+    {
+      "js": "(function(){var c=document.getElementById('c');return [Array.from(document.querySelectorAll('.k')).map(function(e){return e.id}),c.closest('div').id,c.closest('.k').id,c.matches('div span'),document.querySelector('#b > .k').id];})()"
+    }
+  ]
+}

@@ -134,7 +134,10 @@ func (n *Node) RemoveEventListener(typ string, callback any, capture bool) {
 	n.Listeners().Remove(typ, callback, capture)
 }
 
-// ParentTarget implements "get the parent" for nodes.
+// ParentTarget implements "get the parent" for nodes: the assigned slot of
+// an assigned slottable; null for a shadow root that is the root of the
+// event's first invocation target when the event is not composed, else the
+// host; the Window for a document (except for load events).
 func (n *Node) ParentTarget(ev *Event) EventTarget {
 	if n.Type == DocumentNode {
 		d := n.OwnerDocument
@@ -143,8 +146,19 @@ func (n *Node) ParentTarget(ev *Event) EventTarget {
 		}
 		return d.Window
 	}
+	if s := n.AssignedSlot(); s != nil {
+		return s
+	}
 	if n.Parent != nil {
 		return n.Parent
+	}
+	if sh := n.Shadow(); sh != nil {
+		if !ev.Composed && len(ev.structs) > 0 {
+			if first, ok := ev.structs[0].item.(*Node); ok && first.Root() == n {
+				return nil
+			}
+		}
+		return sh.Host
 	}
 	return nil
 }
@@ -175,7 +189,19 @@ type Event struct {
 	inPassive       bool
 	dispatching     bool
 	initialized     bool
-	path            []EventTarget
+	structs         []pathStruct
+	curStruct       int // index of the struct being invoked
+	origRelated     EventTarget
+}
+
+// pathStruct is one entry of an event path (DOM Standard "struct").
+type pathStruct struct {
+	item              EventTarget
+	inShadowTree      bool
+	shadowAdjusted    EventTarget // nil = none
+	relatedTarget     EventTarget
+	rootOfClosedTree  bool
+	slotInClosedTree  bool
 }
 
 // NewEvent creates an initialized event.
@@ -238,12 +264,82 @@ func (e *Event) Dispatching() bool { return e.dispatching }
 // Initialized reports the initialized flag.
 func (e *Event) Initialized() bool { return e.initialized }
 
-// ComposedPath returns the event path during dispatch (empty otherwise).
+// ComposedPath implements Event.composedPath(): the invocation targets of
+// the event path as seen from the current target (closed shadow trees the
+// current target cannot see are hidden). Empty when not dispatching.
 func (e *Event) ComposedPath() []EventTarget {
-	if !e.dispatching {
+	path := e.structs
+	if len(path) == 0 || e.CurrentTarget == nil {
 		return nil
 	}
-	return append([]EventTarget(nil), e.path...)
+	cur := e.CurrentTarget
+	out := []EventTarget{cur}
+	curIdx := 0
+	hiddenLevel := 0
+	for i := len(path) - 1; i >= 0; i-- {
+		if path[i].rootOfClosedTree {
+			hiddenLevel++
+		}
+		if sameTarget(path[i].item, cur) {
+			curIdx = i
+			break
+		}
+		if path[i].slotInClosedTree {
+			hiddenLevel--
+		}
+	}
+	level, maxLevel := hiddenLevel, hiddenLevel
+	var before []EventTarget
+	for i := curIdx - 1; i >= 0; i-- {
+		if path[i].rootOfClosedTree {
+			level++
+		}
+		if level <= maxLevel {
+			before = append(before, path[i].item)
+		}
+		if path[i].slotInClosedTree {
+			level--
+			if level < maxLevel {
+				maxLevel = level
+			}
+		}
+	}
+	// before was collected innermost-last; prepend in reverse
+	res := make([]EventTarget, 0, len(before)+len(path))
+	for i := len(before) - 1; i >= 0; i-- {
+		res = append(res, before[i])
+	}
+	res = append(res, out...)
+	level, maxLevel = hiddenLevel, hiddenLevel
+	for i := curIdx + 1; i < len(path); i++ {
+		if path[i].slotInClosedTree {
+			level++
+		}
+		if level <= maxLevel {
+			res = append(res, path[i].item)
+		}
+		if path[i].rootOfClosedTree {
+			level--
+			if level < maxLevel {
+				maxLevel = level
+			}
+		}
+	}
+	return res
+}
+
+// InShadowTree reports whether the listener currently being invoked is on
+// a node in a shadow tree (window.event must then stay undefined).
+func (e *Event) InShadowTree() bool {
+	return e.dispatching && e.curStruct >= 0 && e.curStruct < len(e.structs) && e.structs[e.curStruct].inShadowTree
+}
+
+func sameTarget(a, b EventTarget) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	defer func() { recover() }()
+	return a == b
 }
 
 // InvokeFunc calls a listener's callback; webapi implements it by calling
@@ -274,85 +370,167 @@ func IsMouseEventInterface(iface string) bool {
 	return false
 }
 
-type pathEntry struct {
-	t        EventTarget
-	isTarget bool
-}
-
 const maxEventPath = 1 << 16
 
-// DispatchTo is Dispatch for an arbitrary EventTarget (e.g. the Window).
+func nodeOfTarget(t EventTarget) *Node {
+	n, _ := t.(*Node)
+	return n
+}
+
+// retargetTarget is Retarget for EventTargets (non-nodes are returned as is).
+func retargetTarget(a EventTarget, b EventTarget) EventTarget {
+	an := nodeOfTarget(a)
+	if an == nil {
+		return a
+	}
+	r := Retarget(an, nodeOfTarget(b))
+	if r == nil {
+		return nil
+	}
+	return r
+}
+
+func inShadowTree(t EventTarget) bool {
+	n := nodeOfTarget(t)
+	return n != nil && n.Root().IsShadowRoot()
+}
+
+func (ev *Event) appendPath(item, adjusted, related EventTarget, slotInClosed bool) {
+	st := pathStruct{item: item, shadowAdjusted: adjusted, relatedTarget: related, slotInClosedTree: slotInClosed}
+	if n := nodeOfTarget(item); n != nil {
+		st.inShadowTree = n.Root().IsShadowRoot()
+		if sh := n.Shadow(); sh != nil && sh.Mode == ShadowClosed {
+			st.rootOfClosedTree = true
+		}
+	}
+	ev.structs = append(ev.structs, st)
+}
+
+// DispatchTo is Dispatch for an arbitrary EventTarget (e.g. the Window). It
+// implements the DOM Standard dispatch algorithm including shadow tree
+// retargeting of target and relatedTarget, composed paths and slots.
 func DispatchTo(target EventTarget, ev *Event, invoke InvokeFunc) bool {
 	if ev.dispatching {
 		return !ev.canceled
 	}
 	ev.dispatching = true
-	var path []pathEntry
-	path = append(path, pathEntry{target, true})
-
+	ev.structs = ev.structs[:0]
+	ev.curStruct = -1
+	ev.origRelated = ev.RelatedTarget
+	ev.Target = target
 	isActivation := ev.Type == "click" && IsMouseEventInterface(ev.Interface)
 	var activationTarget *Node
-	if tn, ok := target.(*Node); ok && isActivation && tn.hasActivationBehavior() {
-		activationTarget = tn
-	}
-	for p := target.ParentTarget(ev); p != nil && len(path) < maxEventPath; p = p.ParentTarget(ev) {
-		if pn, ok := p.(*Node); ok && isActivation && activationTarget == nil && pn.hasActivationBehavior() {
-			activationTarget = pn
-		}
-		path = append(path, pathEntry{p, false})
-	}
-	ev.path = ev.path[:0]
-	for _, pe := range path {
-		ev.path = append(ev.path, pe.t)
-	}
+	clearTargets := false
 
-	var preState *activationState
-	if activationTarget != nil {
-		preState = activationTarget.legacyPreActivation()
-	}
-
-	ev.Target = target
-	for i := len(path) - 1; i >= 0; i-- {
-		if path[i].isTarget {
-			ev.Phase = PhaseAtTarget
-		} else {
-			ev.Phase = PhaseCapturing
+	relatedTarget := retargetTarget(ev.origRelated, target)
+	if !sameTarget(target, relatedTarget) || sameTarget(target, ev.origRelated) {
+		ev.appendPath(target, target, relatedTarget, false)
+		if tn := nodeOfTarget(target); tn != nil && isActivation && tn.hasActivationBehavior() {
+			activationTarget = tn
 		}
-		invokeTarget(path[i].t, ev, true, invoke)
-	}
-	for i := 0; i < len(path); i++ {
-		if path[i].isTarget {
-			ev.Phase = PhaseAtTarget
-		} else {
-			if !ev.Bubbles {
-				continue
+		var slottable *Node
+		if tn := nodeOfTarget(target); tn != nil && tn.AssignedSlot() != nil {
+			slottable = tn
+		}
+		slotInClosed := false
+		cur := target
+		parent := target.ParentTarget(ev)
+		for parent != nil && len(ev.structs) < maxEventPath {
+			pn := nodeOfTarget(parent)
+			if slottable != nil {
+				slottable = nil
+				if pn != nil {
+					if sh := pn.Root().Shadow(); sh != nil && sh.Mode == ShadowClosed {
+						slotInClosed = true
+					}
+				}
 			}
-			ev.Phase = PhaseBubbling
+			if pn != nil && pn.AssignedSlot() != nil {
+				slottable = pn
+			}
+			relatedTarget = retargetTarget(ev.origRelated, parent)
+			tn := nodeOfTarget(cur)
+			if pn == nil || (tn != nil && tn.Root().IsShadowIncludingInclusiveAncestorOf(pn)) || tn == nil {
+				if pn != nil && isActivation && activationTarget == nil && pn.hasActivationBehavior() {
+					activationTarget = pn
+				}
+				ev.appendPath(parent, nil, relatedTarget, slotInClosed)
+			} else if sameTarget(parent, relatedTarget) {
+				parent = nil
+			} else {
+				cur = parent
+				if isActivation && activationTarget == nil && pn.hasActivationBehavior() {
+					activationTarget = pn
+				}
+				ev.appendPath(parent, cur, relatedTarget, slotInClosed)
+			}
+			if parent != nil {
+				parent = parent.ParentTarget(ev)
+			}
+			slotInClosed = false
 		}
-		invokeTarget(path[i].t, ev, false, invoke)
-	}
-
-	ev.Phase = PhaseNone
-	ev.CurrentTarget = nil
-	ev.path = nil
-	ev.dispatching = false
-	ev.stopPropagation = false
-	ev.stopImmediate = false
-
-	if activationTarget != nil {
-		if !ev.canceled {
-			activationTarget.activationBehavior(ev, invoke)
-		} else if preState != nil {
-			activationTarget.legacyCanceledActivation(preState)
+		for i := len(ev.structs) - 1; i >= 0; i-- {
+			st := &ev.structs[i]
+			if st.shadowAdjusted != nil {
+				if inShadowTree(st.shadowAdjusted) || inShadowTree(st.relatedTarget) {
+					clearTargets = true
+				}
+				break
+			}
 		}
+
+		var preState *activationState
+		if activationTarget != nil {
+			preState = activationTarget.legacyPreActivation()
+		}
+		for i := len(ev.structs) - 1; i >= 0; i-- {
+			if ev.structs[i].shadowAdjusted != nil {
+				ev.Phase = PhaseAtTarget
+			} else {
+				ev.Phase = PhaseCapturing
+			}
+			ev.invokeStruct(i, true, invoke)
+		}
+		for i := 0; i < len(ev.structs); i++ {
+			if ev.structs[i].shadowAdjusted != nil {
+				ev.Phase = PhaseAtTarget
+			} else {
+				if !ev.Bubbles {
+					continue
+				}
+				ev.Phase = PhaseBubbling
+			}
+			ev.invokeStruct(i, false, invoke)
+		}
+		ev.finishDispatch(clearTargets)
+		if activationTarget != nil {
+			if !ev.canceled {
+				activationTarget.activationBehavior(ev, invoke)
+			} else if preState != nil {
+				activationTarget.legacyCanceledActivation(preState)
+			}
+		}
+		return !ev.canceled
 	}
+	ev.finishDispatch(clearTargets)
 	return !ev.canceled
 }
 
-func invokeTarget(t EventTarget, ev *Event, capturing bool, invoke InvokeFunc) {
-	if ev.stopPropagation {
-		return
+func (ev *Event) finishDispatch(clearTargets bool) {
+	ev.Phase = PhaseNone
+	ev.CurrentTarget = nil
+	ev.structs = nil
+	ev.curStruct = -1
+	ev.dispatching = false
+	ev.stopPropagation = false
+	ev.stopImmediate = false
+	if clearTargets {
+		ev.Target = nil
+		ev.RelatedTarget = nil
 	}
+}
+
+func invokeTarget(t EventTarget, ev *Event, capturing bool, invoke InvokeFunc) {
 	ev.CurrentTarget = t
 	if n, ok := t.(*Node); ok && n.rare == nil {
 		return
@@ -383,6 +561,22 @@ func invokeTarget(t EventTarget, ev *Event, capturing bool, invoke InvokeFunc) {
 			break
 		}
 	}
+}
+
+// invokeStruct implements "invoke" for path struct i.
+func (ev *Event) invokeStruct(i int, capturing bool, invoke InvokeFunc) {
+	for j := i; j >= 0; j-- {
+		if ev.structs[j].shadowAdjusted != nil {
+			ev.Target = ev.structs[j].shadowAdjusted
+			break
+		}
+	}
+	ev.RelatedTarget = ev.structs[i].relatedTarget
+	if ev.stopPropagation {
+		return
+	}
+	ev.curStruct = i
+	invokeTarget(ev.structs[i].item, ev, capturing, invoke)
 }
 
 // ---------------------------------------------------------------------------

@@ -64,8 +64,41 @@ func (a *ElementAdapter) AttrNS(ns, local string) (string, bool) {
 }
 
 // Parent returns the parent element, or nil at the root (also when the
-// parent is a Document or DocumentFragment).
-func (a *ElementAdapter) Parent() *ElementAdapter { return a.n.ParentElement().Adapter() }
+// parent is a Document or DocumentFragment). For a child of a shadow root it
+// returns the shadow host: selector matching treats the host as the
+// (featureless) parent of the shadow tree's top-level elements.
+func (a *ElementAdapter) Parent() *ElementAdapter {
+	p := a.n.Parent
+	if p == nil {
+		return nil
+	}
+	if p.Type == ElementNode {
+		return p.Adapter()
+	}
+	if sh := p.Shadow(); sh != nil {
+		return sh.Host.Adapter()
+	}
+	return nil
+}
+
+// TreeScope returns the shadow root the element is in, or nil when it is in
+// a document (or detached/fragment) tree.
+func (a *ElementAdapter) TreeScope() *Node { return a.n.ContainingShadowRoot() }
+
+// ScopeHost returns the host of the shadow tree the element is in (nil
+// outside shadow trees).
+func (a *ElementAdapter) ScopeHost() *ElementAdapter {
+	if sr := a.n.ContainingShadowRoot(); sr != nil {
+		return sr.rare.shadow.Host.Adapter()
+	}
+	return nil
+}
+
+// AssignedSlot returns the slot the element is assigned to (nil if none).
+func (a *ElementAdapter) AssignedSlot() *ElementAdapter { return a.n.AssignedSlot().Adapter() }
+
+// HasCustomState reports whether the element's custom state set contains name.
+func (a *ElementAdapter) HasCustomState(name string) bool { return a.n.HasCustomState(name) }
 
 // PrevElementSibling returns the previous sibling element.
 func (a *ElementAdapter) PrevElementSibling() *ElementAdapter {

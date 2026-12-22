@@ -1,0 +1,11 @@
+{
+  "title": "open shadow root, scoped styles and slots",
+  "probes": [
+    {
+      "js": "(function(){var h=document.getElementById('h');var b=h.shadowRoot.getElementById('sb');return [h.shadowRoot.mode,getComputedStyle(b).color,document.getElementById('sb'),h.querySelector('b'),document.getElementById('l').assignedSlot.name]})()"
+    },
+    {
+      "js": "document.getElementById('h').getBoundingClientRect().height>0"
+    }
+  ]
+}

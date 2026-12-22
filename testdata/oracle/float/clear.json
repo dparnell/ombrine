@@ -1,0 +1,11 @@
+{
+  "title": "clear:left and clear:both",
+  "probes": [
+    {
+      "layout": "#c"
+    },
+    {
+      "layout": "#d"
+    }
+  ]
+}

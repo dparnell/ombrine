@@ -1,0 +1,10 @@
+{
+  "title": "media queries (range syntax) at 480px",
+  "width": 480,
+  "probes": [
+    {
+      "css": "#a",
+      "prop": "color"
+    }
+  ]
+}

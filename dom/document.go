@@ -97,6 +97,16 @@ type Document struct {
 	isInert bool
 
 	selection *Selection
+
+	signalSlots []*Node
+	// OnSlotChange, if set, is called when the first slot is added to the
+	// document's signal slots; webapi queues a microtask that takes them
+	// with TakeSignalSlots and fires slotchange events.
+	OnSlotChange func()
+	// CustomElements receives custom element reaction triggers (webapi).
+	CustomElements CustomElementHooks
+	ceDefsAnywhere bool // a custom element was adopted into this document
+	hasShadowRoots bool
 	// OnSelectionChange, if set, is called after every change of the
 	// document's selection (engine repaint, webapi selectionchange).
 	OnSelectionChange func()
@@ -170,6 +180,9 @@ func (d *Document) NewElementPrefix(ns, prefix, local string) *Node {
 	n.LocalName = local
 	if ns == NamespaceHTML && local == "base" {
 		d.hasBase = true
+	}
+	if ns == NamespaceHTML && IsValidCustomElementName(local) {
+		n.ceData().state = CEUndefined
 	}
 	if ns == NamespaceHTML && local == "template" {
 		owner := d.templateContentsOwner()
@@ -282,8 +295,8 @@ func (d *Document) CreateDocumentTypeChecked(name, publicID, systemID string) (*
 
 // ImportNode implements document.importNode.
 func (d *Document) ImportNode(n *Node, deep bool) (*Node, error) {
-	if n.Type == DocumentNode {
-		return nil, newErr("NotSupportedError", "cannot import a document")
+	if n.Type == DocumentNode || n.IsShadowRoot() {
+		return nil, newErr("NotSupportedError", "cannot import a document or shadow root")
 	}
 	return cloneNode(n, d, deep, nil), nil
 }
@@ -294,6 +307,9 @@ func (d *Document) AdoptNode(n *Node) (*Node, error) {
 		return nil, newErr("NotSupportedError", "cannot adopt a document")
 	}
 	if n.Type == DocumentFragmentNode && n.Host != nil {
+		if n.IsShadowRoot() {
+			return nil, newErr("HierarchyRequestError", "cannot adopt a shadow root")
+		}
 		return n, nil
 	}
 	d.adopt(n)

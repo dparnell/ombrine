@@ -2,6 +2,7 @@ package js
 
 import (
 	"strings"
+	"unsafe"
 
 	"browser/js/internal/wtf8"
 	"browser/js/regexp"
@@ -34,7 +35,7 @@ func (rt *Runtime) compileRegexp(pattern *jsString, flags string) (*regexp.Regex
 		return nil, rt.NewError(SyntaxErrorKind, "%s", err.Error())
 	}
 	re.SetStepLimit(int64(rt.regexpStepLimit))
-	re.SetInterrupt(func() bool { return rt.interruptFlag.Load() != 0 })
+	re.SetInterrupt(func() bool { return rt.interruptFlag.Load() == flagInterrupt })
 	return re, nil
 }
 
@@ -43,6 +44,7 @@ func (rt *Runtime) compileRegexp(pattern *jsString, flags string) (*regexp.Regex
 func (rt *Runtime) SetRegExpStepLimit(n int) { rt.regexpStepLimit = n }
 
 func (rt *Runtime) newRegExpObject(proto *Object, re *regexp.Regexp, source *jsString, flags string) *Object {
+	rt.alloc(allocObject)
 	o := &Object{shape: rt.emptyShape, proto: proto, class: classRegExp, internal: &regexpObj{re: re, source: source, flags: flags}}
 	o.addSlot(wkey("lastIndex"), pWritable, Int(0))
 	return o
@@ -55,7 +57,7 @@ func (rt *Runtime) regexpFromSite(site *regexpSite) (Value, error) {
 		re = site.compiled.(*regexp.Regexp)
 		re.SetStepLimit(int64(rt.regexpStepLimit))
 		if !site.armed {
-			re.SetInterrupt(func() bool { return rt.interruptFlag.Load() != 0 })
+			re.SetInterrupt(func() bool { return rt.interruptFlag.Load() == flagInterrupt })
 			site.armed = true
 		}
 	} else {
@@ -805,6 +807,11 @@ func (rt *Runtime) regexpReplace(o *Object, sv, rv Value) (Value, error) {
 				res.groups = g.Value()
 			}
 			results = append(results, res)
+			if len(results)&0xfff == 0 {
+				if err := rt.chargeMem(0x1000 * (int(unsafe.Sizeof(res)) + 64 + 32*len(res.captures))); err != nil {
+					return Undefined, err
+				}
+			}
 			if !global {
 				break
 			}
@@ -870,6 +877,11 @@ func (rt *Runtime) regexpReplace(o *Object, sv, rv Value) (Value, error) {
 				return Undefined, err
 			}
 			results = append(results, res)
+			if len(results)&0xfff == 0 {
+				if err := rt.chargeMem(0x1000 * (int(unsafe.Sizeof(res)) + 64 + 32*len(res.captures))); err != nil {
+					return Undefined, err
+				}
+			}
 			if !global {
 				break
 			}
@@ -927,6 +939,9 @@ func (rt *Runtime) regexpReplace(o *Object, sv, rv Value) (Value, error) {
 		}
 		if b.len() > MaxStringLength {
 			return Undefined, rt.rangeError("Invalid string length")
+		}
+		if err := rt.chargeBuilder(b); err != nil {
+			return Undefined, err
 		}
 	}
 	if next < s.n {

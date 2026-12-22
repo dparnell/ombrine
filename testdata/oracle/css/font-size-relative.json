@@ -1,0 +1,21 @@
+{
+  "title": "relative font sizes and em margins",
+  "probes": [
+    {
+      "css": "#b",
+      "prop": "font-size"
+    },
+    {
+      "css": "#c",
+      "prop": "font-size"
+    },
+    {
+      "css": "#c",
+      "prop": "line-height"
+    },
+    {
+      "css": "#c",
+      "prop": "margin-top"
+    }
+  ]
+}

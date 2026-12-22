@@ -1,0 +1,18 @@
+{
+  "title": "breadcrumb with generated separators",
+  "source": "top-site pattern reduction (government service pattern), rewritten as original markup",
+  "probes": [
+    {
+      "layout": "#bc"
+    },
+    {
+      "layout": "#cur"
+    },
+    {
+      "link": [
+        20,
+        18
+      ]
+    }
+  ]
+}

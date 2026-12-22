@@ -6,6 +6,7 @@ import (
 
 	"browser/dom"
 	htmlp "browser/html"
+	"browser/internal/origin"
 	"browser/webapi"
 )
 
@@ -40,9 +41,7 @@ func newWebWindow(h *host) scriptWindow {
 		}
 		w.SetFrameParent(pw, ds.frameEl)
 	}
-	if ds.originStr != "" || ds.opaque {
-		w.SetOrigin(ds.origin(), ds.originKey())
-	}
+	w.SetEffectiveOrigin(ds.org)
 	return &webWindow{Window: w, h: h}
 }
 
@@ -94,15 +93,49 @@ func (h webHost) PushState(state any, title, url string, replace bool) {
 	_ = h.host.PushState(state, title, url, replace)
 }
 
-func (h webHost) Storage(session bool) webapi.Storage { return h.host.Storage(session) }
+func (h webHost) Storage(session bool) webapi.Storage {
+	if s := h.host.Storage(session); s != nil {
+		return s
+	}
+	return nil // no typed nil in the interface: opaque origins have no storage
+}
+
+// Origin implements webapi.OriginHost: the document's effective origin.
+func (h webHost) Origin() origin.Origin { return h.ds.org }
 
 func (h webHost) SubmitForm(s webapi.FormSubmission) {
 	ds := h.ds
-	if strings.EqualFold(s.Target, "_blank") && ds.p.cfg.OnOpenTab != nil && !strings.EqualFold(s.Method, "post") {
-		ds.p.cfg.OnOpenTab(s.Action)
+	if strings.EqualFold(s.Method, "post") {
+		h.host.navigatePostTarget(s.Action, s.Body, s.ContentType, s.Target)
 		return
 	}
-	h.host.NavigatePost(s.Action, s.Body, s.ContentType)
+	ds.navigateNamed(s.Target, navRequest{url: s.Action})
+}
+
+// NavigateFrom implements webapi.CrossNavigator: a script of source's
+// window navigates this document's browsing context (cross-origin
+// location assignment). An unknown source fails closed.
+func (h webHost) NavigateFrom(source webapi.Host, rawURL string, replace bool) {
+	src, ok := source.(webHost)
+	if !ok || src.host == nil {
+		return
+	}
+	src.ds.navigateFrom(h.ds, rawURL, replace)
+}
+
+// NavigateTarget implements webapi.TargetNavigator (form GET submission
+// with a target).
+func (h webHost) NavigateTarget(rawURL, target string, replace bool) {
+	h.ds.navigateNamed(target, navRequest{url: rawURL, replace: replace})
+}
+
+// ImageOriginClean implements webapi.ImageProvenancer from the provenance
+// recorded when the element's current image was fetched.
+func (h webHost) ImageOriginClean(n *dom.Node) (clean, known bool) { return h.ds.imageOriginClean(n) }
+
+// SheetOriginClean implements webapi.SheetProvenancer.
+func (h webHost) SheetOriginClean(link *dom.Node) (clean, known bool) {
+	return h.ds.sheetOriginClean(link)
 }
 
 func (h webHost) FocusChanged(el *dom.Node) { h.ds.focusChangedByScript(el) }

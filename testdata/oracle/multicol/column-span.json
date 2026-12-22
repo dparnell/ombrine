@@ -1,0 +1,15 @@
+{
+  "title": "column-span:all splits the flow",
+  "probes": [
+    {
+      "layout": "#m"
+    },
+    {
+      "layout": "#s"
+    },
+    {
+      "layout": ".x",
+      "all": true
+    }
+  ]
+}

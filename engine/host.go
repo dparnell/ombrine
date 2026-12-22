@@ -32,34 +32,50 @@ func (h *host) UserAgent() string                { return h.ds.p.loader.UserAgen
 func (h *host) Now() time.Time                   { return time.Now() }
 func (h *host) ImageFor(n *dom.Node) image.Image { return h.ds.imageFor(n) }
 
-// Navigate implements location assignment and form-like navigations.
+// Navigate implements location assignment and form-like navigations of
+// this document's own browsing context: a frame navigates itself (not
+// the top-level page), with this document as the initiator.
 func (h *host) Navigate(rawURL string, replace bool) {
 	ds := h.ds
 	if ds.unloaded {
 		return
 	}
-	if u, err := netload.Resolve(ds.baseURL(), rawURL); err == nil && strings.Contains(rawURL, "#") && sameDocURL(ds.url, u) {
+	if u, err := netload.Resolve(ds.baseURL(), rawURL); err == nil && ds.parent == nil && ds == ds.p.cur &&
+		strings.Contains(rawURL, "#") && sameDocURL(ds.url, u) {
 		// fragment navigations are synchronous
 		ds.p.fragmentNavigate(u, replace)
 		return
 	}
 	init := ds.url
 	ds.post("navigation", func() {
-		ds.p.navigate(navRequest{url: rawURL, replace: replace, initiator: init})
+		ds.navigate(navRequest{url: rawURL, replace: replace, initiator: init, source: ds})
 	})
 }
 
-// NavigatePost submits a POST navigation (form submission from script).
+// NavigatePost submits a POST navigation (form submission from script)
+// of this document's browsing context.
 func (h *host) NavigatePost(rawURL string, body []byte, contentType string) {
-	ds := h.ds
-	init := ds.url
-	ds.post("navigation", func() {
-		ds.p.navigate(navRequest{url: rawURL, method: "POST", body: body, contentType: contentType, initiator: init})
-	})
+	h.navigatePostTarget(rawURL, body, contentType, "")
 }
 
-// Reload implements location.reload().
-func (h *host) Reload() { h.ds.post("navigation", h.ds.p.reload) }
+func (h *host) navigatePostTarget(rawURL string, body []byte, contentType, target string) {
+	ds := h.ds
+	if ds.unloaded {
+		return
+	}
+	ds.navigateNamed(target, navRequest{url: rawURL, method: "POST", body: body, contentType: contentType})
+}
+
+// Reload implements location.reload() of this document's browsing
+// context.
+func (h *host) Reload() {
+	ds := h.ds
+	if ds.parent != nil {
+		ds.post("navigation", func() { ds.navigate(navRequest{reload: true, initiator: ds.url, source: ds}) })
+		return
+	}
+	ds.post("navigation", ds.p.reload)
+}
 
 func (h *host) HistoryGo(delta int) {
 	ds := h.ds
@@ -71,7 +87,17 @@ func (h *host) HistoryLength() int { return len(h.ds.p.hist) }
 func (h *host) HistoryState() (any, bool) { return h.ds.p.historyState() }
 
 func (h *host) PushState(state any, title, rawURL string, replace bool) error {
-	return h.ds.p.pushState(state, title, rawURL, replace)
+	ds := h.ds
+	if ds.unloaded {
+		return errPushStateOrigin
+	}
+	if ds.parent != nil {
+		return ds.framePushState(rawURL) // frames change their own URL only
+	}
+	if ds != ds.p.cur {
+		return errPushStateOrigin
+	}
+	return ds.p.pushState(state, title, rawURL, replace)
 }
 
 func (h *host) PostTask(source string, fn func()) { h.ds.post(source, fn) }
@@ -117,9 +143,15 @@ func (h *host) DocumentWrite(s string) bool { return h.ds.documentWrite(s) }
 func (h *host) DocumentOpen()               { h.ds.documentOpen() }
 func (h *host) DocumentClose()              { h.ds.documentClose() }
 
+// Storage returns the Web Storage area of the document's effective
+// origin (nil for opaque origins: sandboxed and data: documents have no
+// storage, whatever their URL).
 func (h *host) Storage(session bool) *memStorage {
 	p := h.ds.p
-	origin := netload.Origin(h.ds.url)
+	if h.ds.org.IsOpaque() {
+		return nil
+	}
+	origin := h.ds.org.Key()
 	m := p.storage
 	if session {
 		m = p.session

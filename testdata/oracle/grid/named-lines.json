@@ -1,0 +1,14 @@
+{
+  "title": "named grid lines",
+  "probes": [
+    {
+      "layout": "#g"
+    },
+    {
+      "layout": "#i1"
+    },
+    {
+      "layout": "#i2"
+    }
+  ]
+}

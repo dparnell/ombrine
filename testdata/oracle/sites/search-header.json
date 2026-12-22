@@ -1,0 +1,21 @@
+{
+  "title": "search header: logo, growing search form, right nav",
+  "source": "top-site pattern reduction (search engine header pattern), rewritten as original markup",
+  "probes": [
+    {
+      "layout": "#logo"
+    },
+    {
+      "layout": "#f"
+    },
+    {
+      "layout": "#q"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#n"
+    }
+  ]
+}

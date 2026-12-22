@@ -1,0 +1,8 @@
+{
+  "title": "absolute without a positioned ancestor uses the initial containing block",
+  "probes": [
+    {
+      "layout": "#a"
+    }
+  ]
+}

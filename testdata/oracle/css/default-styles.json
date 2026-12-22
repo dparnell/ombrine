@@ -1,0 +1,29 @@
+{
+  "title": "UA stylesheet defaults",
+  "probes": [
+    {
+      "css": "#a",
+      "prop": "color"
+    },
+    {
+      "css": "#a",
+      "prop": "text-decoration-line"
+    },
+    {
+      "css": "#b",
+      "prop": "font-weight"
+    },
+    {
+      "css": "#c",
+      "prop": "font-family"
+    },
+    {
+      "css": "#s",
+      "prop": "font-size"
+    },
+    {
+      "css": "#i",
+      "prop": "display"
+    }
+  ]
+}

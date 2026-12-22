@@ -1,0 +1,8 @@
+{
+  "title": "JSON.stringify edge cases",
+  "probes": [
+    {
+      "js": "[JSON.stringify({b:[1,'2',null,undefined,function(){}],a:{toJSON:function(){return 'J'}},u:undefined,n:NaN,d:new Date(0),s:'\\u2028\\ud800\"'}),JSON.stringify([1,[2]],null,2),JSON.stringify({a:1,b:2,c:3},['c','a']),JSON.stringify('x',function(k,v){return v+'!'})]"
+    }
+  ]
+}

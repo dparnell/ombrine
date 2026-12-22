@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>timers-and-raf</title>
+<style>
+html,body{margin:0}body{font:16px/20px "DejaVu Sans",sans-serif;color:#000;background:#fff}
+</style></head>
+<body>
+<script>window.log=[];requestAnimationFrame(function(t){log.push("raf:"+(typeof t));requestAnimationFrame(function(){log.push("raf2")})});setTimeout(function(){log.push("timeout")},0);</script>
+</body></html>

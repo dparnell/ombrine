@@ -1,0 +1,8 @@
+{
+  "title": "Date setter overflow and invalid dates",
+  "probes": [
+    {
+      "js": "(function(){var d=new Date(Date.UTC(2021,0,31));d.setUTCMonth(1);var e=new Date(Date.UTC(2021,11,31,12));e.setUTCDate(e.getUTCDate()+1);return [d.toISOString(),e.toISOString(),new Date(NaN).getTime(),String(new Date(NaN))];})()"
+    }
+  ]
+}

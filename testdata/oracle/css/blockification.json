@@ -1,0 +1,21 @@
+{
+  "title": "floats, absolute boxes and flex items are blockified",
+  "probes": [
+    {
+      "css": "#a",
+      "prop": "display"
+    },
+    {
+      "css": "#b",
+      "prop": "display"
+    },
+    {
+      "css": "#c",
+      "prop": "display"
+    },
+    {
+      "css": "#d",
+      "prop": "display"
+    }
+  ]
+}

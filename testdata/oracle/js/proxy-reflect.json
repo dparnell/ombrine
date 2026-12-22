@@ -1,0 +1,8 @@
+{
+  "title": "Proxy traps",
+  "probes": [
+    {
+      "js": "(function(){var log=[];var p=new Proxy({a:1},{get:function(t,k,r){log.push('get:'+String(k));return Reflect.get(t,k,r)},has:function(t,k){log.push('has:'+k);return k in t},ownKeys:function(t){return ['a','z']},getOwnPropertyDescriptor:function(t,k){return {value:1,enumerable:true,configurable:true}}});var v=p.a;var h='q' in p;return [v,h,Object.keys(p),log];})()"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "title": "clip, globalAlpha, composite ops",
+  "probes": [
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        200,
+        150
+      ]
+    }
+  ]
+}

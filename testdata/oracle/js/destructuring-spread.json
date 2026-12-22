@@ -1,0 +1,8 @@
+{
+  "title": "destructuring defaults, rest and spread",
+  "probes": [
+    {
+      "js": "(function(){var {a=1,b:{c}={c:2},...rest}={x:3,y:4};var [p,,q=9,...r]=[1,2,undefined,4,5];function f(x,...ys){return ys.length}return [a,c,rest,p,q,r,f(1,2,3),Math.max(...[1,5,3]),{...{a:1},b:2}];})()"
+    }
+  ]
+}

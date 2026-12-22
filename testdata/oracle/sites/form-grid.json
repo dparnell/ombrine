@@ -1,0 +1,22 @@
+{
+  "title": "label/field form grid",
+  "source": "top-site pattern reduction (sign-in form pattern), rewritten as original markup",
+  "probes": [
+    {
+      "layout": "#l1"
+    },
+    {
+      "layout": "#i1"
+    },
+    {
+      "layout": "#l2"
+    },
+    {
+      "layout": "#i2"
+    },
+    {
+      "layout": "#b"
+    }
+  ],
+  "known_failure": "layout: an <input> grid item with justify-self:normal keeps its intrinsic width (174px) instead of stretching to the 1fr track (268px)"
+}

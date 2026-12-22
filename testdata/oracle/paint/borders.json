@@ -1,0 +1,14 @@
+{
+  "title": "solid, double and rounded borders",
+  "probes": [
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        420,
+        70
+      ]
+    }
+  ]
+}

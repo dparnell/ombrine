@@ -1,0 +1,27 @@
+{
+  "title": "product results grid with spans",
+  "source": "reduction idea: amazon-results-grid-spans reduction, rewritten",
+  "probes": [
+    {
+      "layout": "#g"
+    },
+    {
+      "layout": "#i1"
+    },
+    {
+      "layout": "#i2"
+    },
+    {
+      "layout": "#i3"
+    },
+    {
+      "layout": "#i4"
+    },
+    {
+      "layout": "#i5"
+    },
+    {
+      "layout": "#i6"
+    }
+  ]
+}

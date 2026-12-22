@@ -14,7 +14,7 @@ import (
 // is added by installForms/installCanvas/installNetwork on top.
 func (w *Window) installHTML() {
 	for _, hc := range htmlClasses {
-		cl := w.DefineClass(hc.name, hc.parent, nil, 0)
+		cl := w.DefineClass(hc.name, hc.parent, w.htmlElementCtor(hc.name), 0)
 		if len(hc.attrs) > 0 {
 			cl.Reflect(hc.attrs...)
 		}

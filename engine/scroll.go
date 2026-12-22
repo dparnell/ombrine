@@ -34,7 +34,11 @@ func (ds *docState) scrollTo(x, y float64) {
 	}
 	ds.scrollX, ds.scrollY = x, y
 	ds.pendingScroll(nil)
-	ds.p.dirty = true
+	if ds.parent == nil {
+		ds.p.scrolled = true // the tile cache composites; no content change
+	} else {
+		ds.p.dirty = true
+	}
 }
 
 func (ds *docState) pendingScroll(n *dom.Node) {
@@ -81,6 +85,7 @@ func (ds *docState) setElementScroll(n *dom.Node, x, y float64) {
 		return
 	}
 	ds.elemScroll[n] = [2]float64{nx, ny}
+	ds.elemScrollGen++
 	ds.pendingScroll(n)
 	ds.p.dirty = true
 }

@@ -1,0 +1,14 @@
+{
+  "title": "auto track sizes to content",
+  "probes": [
+    {
+      "layout": "#g"
+    },
+    {
+      "layout": "#i1"
+    },
+    {
+      "layout": "#i2"
+    }
+  ]
+}

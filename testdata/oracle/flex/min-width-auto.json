@@ -1,0 +1,17 @@
+{
+  "title": "min-width:auto keeps an item at its min-content size",
+  "probes": [
+    {
+      "layout": "#f"
+    },
+    {
+      "layout": "#i1"
+    },
+    {
+      "layout": "#i2"
+    },
+    {
+      "layout": "#i3"
+    }
+  ]
+}

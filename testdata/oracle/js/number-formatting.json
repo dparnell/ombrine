@@ -1,0 +1,8 @@
+{
+  "title": "number to string conversions",
+  "probes": [
+    {
+      "js": "[(255).toString(16),(0.1+0.2),(1.005).toFixed(2),(123.456).toPrecision(4),(1e21).toString(),(-0).toString(),Object.is(-0,0),(25).toString(36),Number('0x1f'),Number(''),parseInt('08'),parseFloat('3.14abc'),(1234.5678).toExponential(2),Number.MAX_SAFE_INTEGER+2,5e-7]"
+    }
+  ]
+}

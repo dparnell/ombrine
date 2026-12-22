@@ -1,0 +1,35 @@
+{
+  "title": "marker-colour cross-check: painted rects match layout rects",
+  "probes": [
+    {
+      "layout": "#a",
+      "marker": "#a01010"
+    },
+    {
+      "layout": "#b",
+      "marker": "#10a010"
+    },
+    {
+      "layout": "#d",
+      "marker": "#1010a0"
+    },
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        800,
+        140
+      ]
+    },
+    {
+      "paint": "#a01010"
+    },
+    {
+      "paint": "#10a010"
+    },
+    {
+      "paint": "#1010a0"
+    }
+  ]
+}

@@ -87,11 +87,30 @@ func (n *Node) SetState(s ElementState, on bool) {
 	}
 }
 
+// stateParent is the next node of a :hover/:active/:focus-within chain:
+// the flat tree parent, crossing shadow roots to their hosts.
+func stateParent(x *Node) *Node {
+	if p := x.FlatTreeParent(); p != nil {
+		return p
+	}
+	return x.ShadowIncludingParent()
+}
+
 func setChainState(el *Node, s ElementState, on bool) {
-	for x := el; x != nil; x = x.Parent {
+	for x, i := el, 0; x != nil && i < 1<<24; x, i = stateParent(x), i+1 {
 		if x.Type == ElementNode {
 			x.SetState(s, on)
 		}
+	}
+}
+
+// setHostsFocus sets :focus on the shadow hosts whose shadow trees contain el.
+func setHostsFocus(el *Node, on bool) {
+	r := el.Root()
+	for i := 0; r.IsShadowRoot() && i <= MaxShadowDepth; i++ {
+		h := r.rare.shadow.Host
+		h.SetState(StateFocus, on)
+		r = h.Root()
 	}
 }
 
@@ -155,11 +174,13 @@ func (d *Document) Focused() *Node { return d.focused }
 func (d *Document) SetFocus(el *Node, focusVisible bool) {
 	if d.focused != nil {
 		d.focused.SetState(StateFocus|StateFocusVisible, false)
+		setHostsFocus(d.focused, false)
 		setChainState(d.focused, StateFocusWithin, false)
 	}
 	d.focused = el
 	if el != nil {
 		el.SetState(StateFocus, true)
+		setHostsFocus(el, true)
 		if focusVisible {
 			el.SetState(StateFocusVisible, true)
 		}
@@ -171,7 +192,7 @@ func (d *Document) SetFocus(el *Node, focusVisible bool) {
 // the body element, or the document element.
 func (d *Document) ActiveElement() *Node {
 	if d.focused != nil && d.focused.IsConnected() && d.focused.OwnerDocument == d {
-		return d.focused
+		return Retarget(d.focused, &d.Node)
 	}
 	if b := d.Body(); b != nil {
 		return b
@@ -182,28 +203,36 @@ func (d *Document) ActiveElement() *Node {
 // removedSubtreeState fixes focus/hover/active/target pointers when the
 // subtree rooted at n was removed from parent.
 func (d *Document) removedSubtreeState(n, parent *Node) {
-	if d.focused != nil && n.IsInclusiveAncestorOf(d.focused) {
+	if d.focused != nil && n.IsShadowIncludingInclusiveAncestorOf(d.focused) {
 		d.focused.SetState(StateFocus|StateFocusVisible, false)
+		setHostsFocus(d.focused, false)
 		setChainState(d.focused, StateFocusWithin, false)
+		// the chain above n was not reached through n's (now cut) links
+		setChainState(parent, StateFocusWithin, false)
+		setHostsFocus(parent, false)
 		d.focused = nil
 	}
 	newPtr := parent
 	if parent.Type != ElementNode {
 		newPtr = nil
 	}
-	if d.hovered != nil && n.IsInclusiveAncestorOf(d.hovered) {
-		for x := d.hovered; x != nil; x = x.Parent {
-			x.SetState(StateHover, false)
-		}
+	if d.hovered != nil && n.IsShadowIncludingInclusiveAncestorOf(d.hovered) {
+		setChainState(d.hovered, StateHover, false)
+		setChainState(parent, StateHover, false)
 		d.hovered = newPtr
-	}
-	if d.active != nil && n.IsInclusiveAncestorOf(d.active) {
-		for x := d.active; x != nil; x = x.Parent {
-			x.SetState(StateActive, false)
+		if newPtr != nil {
+			setChainState(newPtr, StateHover, true)
 		}
-		d.active = newPtr
 	}
-	if d.target != nil && n.IsInclusiveAncestorOf(d.target) {
+	if d.active != nil && n.IsShadowIncludingInclusiveAncestorOf(d.active) {
+		setChainState(d.active, StateActive, false)
+		setChainState(parent, StateActive, false)
+		d.active = newPtr
+		if newPtr != nil {
+			setChainState(newPtr, StateActive, true)
+		}
+	}
+	if d.target != nil && n.IsShadowIncludingInclusiveAncestorOf(d.target) {
 		d.target.SetState(StateTarget, false)
 		d.target = nil
 	}
@@ -420,7 +449,7 @@ func (n *Node) computedState(s ElementState) bool {
 		}
 		return false
 	case StateDefined:
-		return true
+		return n.IsDefined()
 	case StateOpen:
 		if n.IsHTMLElement("details") || n.IsHTMLElement("dialog") {
 			return n.HasAttribute("open")

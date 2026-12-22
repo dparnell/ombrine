@@ -4,6 +4,7 @@
 //	browser [URL]                                   open a window
 //	browser -headless -w 1280 -h 800 -o out.png [-wait 2s] [-full] URL
 //	browser -headless -dump-dom URL
+//	browser -text [-cols 100] URL                   page as a text grid
 package main
 
 import (
@@ -33,8 +34,11 @@ func main() {
 	dumpDOM := flag.Bool("dump-dom", false, "print the serialized DOM after load (headless)")
 	scripting := flag.Bool("js", true, "enable JavaScript")
 	dpr := flag.Float64("dpr", 1, "device pixel ratio / zoom")
-	search := flag.String("search", "https://html.duckduckgo.com/html/?q=", "search URL prefix for address-bar searches")
+	search := flag.String("search", "internal", "address-bar search: internal (script-free about:search page built from DuckDuckGo results), ddg (plain DuckDuckGo HTML page), or a search URL prefix")
 	quiet := flag.Bool("q", false, "do not print console messages")
+	dark := flag.Bool("dark", false, "forced dark reading mode (toggle in the GUI with Ctrl+Shift+D)")
+	textMode := flag.Bool("text", false, "print the page as a text grid with numbered links (headless)")
+	textCols := flag.Int("cols", 100, "text grid width in cells (-text)")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "usage: browser [flags] [URL or file]\n")
 		flag.PrintDefaults()
@@ -42,16 +46,24 @@ func main() {
 	flag.Parse()
 	target := strings.Join(flag.Args(), " ")
 
+	if *textMode {
+		if target == "" {
+			flag.Usage()
+			os.Exit(2)
+		}
+		os.Exit(runText(target, *textCols, *timeout, *scripting, *quiet, *search))
+	}
 	if *headless || *out != "" || *dumpDOM {
 		if target == "" {
 			flag.Usage()
 			os.Exit(2)
 		}
+		forcedDark = *dark
 		os.Exit(runHeadless(target, *width, *height, *dpr, *out, *wait, *timeout, *full, *dumpDOM, *scripting, *quiet, *search))
 	}
 	cfg := ui.Config{
 		Width: *width, Height: *height, DPR: *dpr, Scripting: *scripting, SearchURL: *search,
-		Home: target, Quiet: *quiet,
+		Home: target, Quiet: *quiet, ForcedDark: *dark,
 	}
 	if err := ui.Run(cfg); err != nil {
 		fmt.Fprintln(os.Stderr, "browser:", err)
@@ -59,12 +71,15 @@ func main() {
 	}
 }
 
+// forcedDark is the -dark flag for headless mode.
+var forcedDark bool
+
 func runHeadless(target string, w, h int, dpr float64, out string, wait, timeout time.Duration, full, dumpDOM, scripting, quiet bool, search string) int {
-	u := ui.InputToURL(target, search)
+	u := ui.ResolveInput(context.Background(), target, search, nil, time.Second)
 	loader := netload.NewLoader()
 	cfg := engine.Config{
 		Width: int(float64(w) * dpr), Height: int(float64(h) * dpr), DPR: dpr,
-		Loader: loader, ScriptingEnabled: scripting,
+		Loader: loader, ScriptingEnabled: scripting, ForcedDark: forcedDark,
 		OnConsole: func(level, msg string) {
 			if !quiet {
 				fmt.Fprintf(os.Stderr, "console.%s: %s\n", level, msg)

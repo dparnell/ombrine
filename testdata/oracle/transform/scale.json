@@ -1,0 +1,11 @@
+{
+  "title": "scale around the center and around the corner",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    }
+  ]
+}

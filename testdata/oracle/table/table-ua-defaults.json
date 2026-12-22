@@ -1,0 +1,19 @@
+{
+  "title": "UA defaults: 2px border-spacing and 1px cell padding",
+  "probes": [
+    {
+      "layout": "#t"
+    },
+    {
+      "layout": "#a"
+    },
+    {
+      "css": "#t",
+      "prop": "border-spacing"
+    },
+    {
+      "css": "#a",
+      "prop": "padding-top"
+    }
+  ]
+}

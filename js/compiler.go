@@ -49,6 +49,7 @@ type control struct {
 }
 
 type compiler struct {
+	paramTDZ   map[*binding]bool // parameters not yet initialized (while compiling parameter initializers)
 	an         *analysis
 	parent     *compiler
 	fc         *FuncCode
@@ -86,6 +87,7 @@ type evalContext struct {
 	inMethod      bool
 	inDerivedCtor bool
 	inFieldInit   bool
+	paramNames    []string // direct eval in parameter expressions: the parameter scope's names
 	privateNames  map[string]bool
 }
 
@@ -112,13 +114,13 @@ func stackEffect(op int32, args []int32) int {
 		opJumpIfFalse, opJumpIfTrue, opThrow, opArrayPush, opArraySpread, opDefineFieldName, opCopyData, opSetProtoLit,
 		opGetElem, opDeleteElem, opIn, opPrivateIn, opGetSuper, opGetPrivate, opSetHome, opSetClassFields, opThrowSuperTwice,
 		opAdd, opSub, opMul, opDiv, opMod, opExp, opBitAnd, opBitOr, opBitXor, opShl, opSar, opShr,
-		opEq, opNe, opSeq, opSne, opLt, opGt, opLe, opGe, opInstanceOf, opReturn, opPutProp, opImportCall:
+		opEq, opNe, opSeq, opSne, opLt, opGt, opLe, opGe, opInstanceOf, opReturn, opPutProp, opImportCall, opPutRef:
 		return -1
 	case opDup, opPick, opUndef, opNull, opTrue, opFalse, opEmpty, opInt, opConst, opGetLocal, opGetLocalChk,
 		opGetArg, opGetEnv, opGetEnvChk, opGetGlobal, opGetGlobalTypeof, opGetName, opTypeofName, opDeleteName,
 		opNewObject, opNewArray, opRegExp, opTemplateObj, opClosure, opThis, opNewTarget, opCallee, opArguments,
 		opRestArgs, opArgc, opGetMethod, opIterStep, opIterCallNext, opDestructStep, opDestructRest, opForInNext,
-		opNewPrivateName, opGetImport, opImportMeta:
+		opNewPrivateName, opGetImport, opImportMeta, opResolveName, opGetRef:
 		return 1
 	case opDup2, opGetNameThis, opGetIterator, opGetAsyncIterator:
 		return 2
@@ -557,6 +559,12 @@ func (c *compiler) needsTDZCheck(b *binding, r resolution, pos int) bool {
 
 func (c *compiler) loadName(name string, pos int) {
 	r := c.resolve(name)
+	if r.b != nil && c.paramTDZ[r.b] {
+		// a parameter read by an earlier parameter's initializer
+		c.emit(opThrowRef, c.name("Cannot access '"+name+"' before initialization"))
+		c.emit(opUndef)
+		return
+	}
 	switch {
 	case r.dynamic:
 		c.emit(opGetName, c.name(name))
@@ -606,6 +614,25 @@ func (c *compiler) storeBinding(b *binding, init bool) {
 	default:
 		c.errorf(0, "internal error: unallocated binding "+b.name)
 	}
+}
+
+// isDynamicName reports whether name resolves dynamically (with/eval), so
+// that an assignment must resolve the reference before evaluating its
+// right-hand side.
+func (c *compiler) isDynamicName(name string) bool {
+	if c.paramTDZ != nil {
+		if r := c.resolve(name); r.b != nil && c.paramTDZ[r.b] {
+			return false
+		}
+	}
+	return c.resolve(name).dynamic
+}
+
+func (c *compiler) strictArg() int32 {
+	if c.strict {
+		return 1
+	}
+	return 0
 }
 
 // storeName pops the top value and assigns it to name (assignment semantics).
@@ -755,6 +782,7 @@ func (c *compiler) stmt(st syntax.Stmt) {
 		c.labeled(s, nil)
 	case *syntax.WithStmt:
 		c.expr(s.Object)
+		c.resetCompl()
 		c.emit(opPushWith)
 		ws := c.an.scopes[s]
 		c.allocScope(ws)
@@ -790,6 +818,16 @@ func (c *compiler) annexBAssign(f *syntax.Function) {
 			c.scope = save
 			return
 		}
+	}
+}
+
+// resetCompl sets the completion value to undefined: statements whose
+// completion is UpdateEmpty(C, undefined) (if, loops, switch, try, with)
+// never leave the value of an earlier statement.
+func (c *compiler) resetCompl() {
+	if c.complReg >= 0 {
+		c.emit(opUndef)
+		c.emit(opPutLocal, int32(c.complReg))
 	}
 }
 
@@ -840,23 +878,55 @@ func (c *compiler) block(s *syntax.BlockStmt) {
 	c.exitScope(bs)
 }
 
+// ifStmt compiles an if statement; else-if chains are compiled in a loop
+// (no Go recursion per link).
 func (c *compiler) ifStmt(s *syntax.IfStmt) {
-	elseL := c.newLabel()
 	endL := c.newLabel()
-	if c.complReg >= 0 {
-		c.emit(opUndef)
-		c.emit(opPutLocal, int32(c.complReg))
-	}
-	c.condJump(s.Test, false, elseL)
-	c.stmt(s.Then)
-	if s.Else != nil {
+	for {
+		elseL := c.newLabel()
+		if c.complReg >= 0 {
+			c.emit(opUndef)
+			c.emit(opPutLocal, int32(c.complReg))
+		}
+		c.condJump(s.Test, false, elseL)
+		c.stmt(s.Then)
+		if s.Else == nil {
+			c.bind(elseL)
+			break
+		}
 		c.jump(endL)
 		c.bind(elseL)
+		if next, ok := s.Else.(*syntax.IfStmt); ok {
+			c.an.src.Poll()
+			c.markPos(next.Pos())
+			s = next
+			continue
+		}
 		c.stmt(s.Else)
-		c.bind(endL)
-	} else {
-		c.bind(elseL)
+		break
 	}
+	c.bind(endL)
+}
+
+// logicalOperands returns the operands of the left-deep chain of logical
+// operators op rooted at x, in source order (a && b && c gives a, b, c).
+func logicalOperands(x *syntax.LogicalExpr) []syntax.Expr {
+	var rs []syntax.Expr
+	var e syntax.Expr = x
+	for {
+		l, ok := e.(*syntax.LogicalExpr)
+		if !ok || l.Op != x.Op {
+			break
+		}
+		rs = append(rs, l.R)
+		e = l.L
+	}
+	ops := make([]syntax.Expr, 0, len(rs)+1)
+	ops = append(ops, e)
+	for i := len(rs) - 1; i >= 0; i-- {
+		ops = append(ops, rs[i])
+	}
+	return ops
 }
 
 // condJump compiles a boolean test and jumps to l when the result equals jumpIf.
@@ -868,28 +938,30 @@ func (c *compiler) condJump(e syntax.Expr, jumpIf bool, l *label) {
 			return
 		}
 	case *syntax.LogicalExpr:
-		if x.Op == "&&" {
-			if !jumpIf {
-				c.condJump(x.L, false, l)
-				c.condJump(x.R, false, l)
-			} else {
-				skip := c.newLabel()
-				c.condJump(x.L, false, skip)
-				c.condJump(x.R, true, l)
-				c.bind(skip)
+		// a && b && c ... (or ||): the operands of the left-deep chain are
+		// compiled in a loop; only real nesting recurses
+		if x.Op == "&&" || x.Op == "||" {
+			c.enter()
+			defer c.leave()
+			ops := logicalOperands(x)
+			and := x.Op == "&&"
+			last := len(ops) - 1
+			if jumpIf != and {
+				// && jumping when false / || jumping when true: any operand decides
+				for _, op := range ops {
+					c.condJump(op, jumpIf, l)
+				}
+				return
 			}
-			return
-		}
-		if x.Op == "||" {
-			if jumpIf {
-				c.condJump(x.L, true, l)
-				c.condJump(x.R, true, l)
-			} else {
-				skip := c.newLabel()
-				c.condJump(x.L, true, skip)
-				c.condJump(x.R, false, l)
-				c.bind(skip)
+			skip := c.newLabel()
+			for i, op := range ops {
+				if i == last {
+					c.condJump(op, jumpIf, l)
+				} else {
+					c.condJump(op, !jumpIf, skip)
+				}
 			}
+			c.bind(skip)
 			return
 		}
 	}
@@ -912,6 +984,7 @@ func (c *compiler) popCtl() { c.ctl = c.ctl.parent }
 func (c *compiler) loopHint() {}
 
 func (c *compiler) whileStmt(s *syntax.WhileStmt, labels []string) {
+	c.resetCompl()
 	top := c.newLabel()
 	end := c.newLabel()
 	c.bind(top)
@@ -924,6 +997,7 @@ func (c *compiler) whileStmt(s *syntax.WhileStmt, labels []string) {
 }
 
 func (c *compiler) doWhileStmt(s *syntax.DoWhileStmt, labels []string) {
+	c.resetCompl()
 	top := c.newLabel()
 	cont := c.newLabel()
 	end := c.newLabel()
@@ -937,6 +1011,7 @@ func (c *compiler) doWhileStmt(s *syntax.DoWhileStmt, labels []string) {
 }
 
 func (c *compiler) forStmt(s *syntax.ForStmt, labels []string) {
+	c.resetCompl()
 	ls := c.an.scopes[s]
 	c.enterScope(ls)
 	perIter := false
@@ -992,6 +1067,7 @@ func (c *compiler) forBindLeft(left syntax.Node) {
 }
 
 func (c *compiler) forInStmt(s *syntax.ForInStmt, labels []string) {
+	c.resetCompl()
 	ls := c.an.scopes[s]
 	c.allocScope(ls)
 	// Annex B: for (var x = init in obj)
@@ -1022,6 +1098,7 @@ func (c *compiler) forInStmt(s *syntax.ForInStmt, labels []string) {
 }
 
 func (c *compiler) forOfStmt(s *syntax.ForOfStmt, labels []string) {
+	c.resetCompl()
 	ls := c.an.scopes[s]
 	c.allocScope(ls)
 	c.enterScope(ls)
@@ -1227,6 +1304,7 @@ func (c *compiler) finalReturn() {
 }
 
 func (c *compiler) tryStmt(s *syntax.TryStmt) {
+	c.resetCompl()
 	var fin *control
 	var finCatch *label
 	if s.Finalizer != nil {
@@ -1318,6 +1396,7 @@ func (c *compiler) tryStmt(s *syntax.TryStmt) {
 }
 
 func (c *compiler) switchStmt(s *syntax.SwitchStmt, labels []string) {
+	c.resetCompl()
 	c.expr(s.Disc)
 	r := c.allocReg()
 	c.emit(opPutLocal, int32(r))

@@ -3,6 +3,7 @@ package js
 import (
 	"math"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/text/cases"
@@ -194,11 +195,16 @@ const collateWindow = 1 << 16
 // its collator (a Collator is not safe for concurrent use, and a shared one
 // would let one runtime stall the others).
 func (rt *Runtime) localeCompare(a, b string) int {
-	if a == b {
-		return 0
-	}
 	if rt.collator == nil {
 		rt.collator = collate.New(language.Und)
+	}
+	return rt.compareWith(rt.collator, a, b)
+}
+
+// compareWith compares a and b with a collator, bounding the work.
+func (rt *Runtime) compareWith(col *collate.Collator, a, b string) int {
+	if a == b {
+		return 0
 	}
 	if len(a) > collateWindow || len(b) > collateWindow {
 		// Skip the common prefix (backing up to a safe distance so that
@@ -214,12 +220,12 @@ func (rt *Runtime) localeCompare(a, b string) int {
 		}
 		a, b = a[i:], b[i:]
 		wa, wb := collateCut(a), collateCut(b)
-		if c := rt.collator.CompareString(a[:wa], b[:wb]); c != 0 {
+		if c := col.CompareString(a[:wa], b[:wb]); c != 0 {
 			return c
 		}
 		return strings.Compare(a[wa:], b[wb:])
 	}
-	return rt.collator.CompareString(a, b)
+	return col.CompareString(a, b)
 }
 
 // collateCut returns a rune-aligned cut point at most collateWindow in.
@@ -289,12 +295,10 @@ func (rt *Runtime) mapCase(s *jsString, upper bool) (*jsString, error) {
 		}
 		return newFlatStringKnown(strings.ToLower(f), s.n, true), nil
 	}
-	var c cases.Caser
-	if upper {
-		c = cases.Upper(language.Und)
-	} else {
-		c = cases.Lower(language.Und)
+	if !upper {
+		return rt.lowerCase(f)
 	}
+	c := cases.Upper(language.Und)
 	if wtf8.IsWellFormed(f) {
 		r, err := rt.transformText(c, f, c.String)
 		if err != nil {
@@ -329,6 +333,83 @@ func (rt *Runtime) mapCase(s *jsString, upper bool) (*jsString, error) {
 	}
 	b.appendWTF8(t)
 	return b.String(), nil
+}
+
+// lowerCase implements the Unicode default lowercase mapping of a WTF-8
+// string: simple mappings, the unconditional special casing of U+0130 and
+// the Final_Sigma context. Lone surrogates are kept.
+func (rt *Runtime) lowerCase(f string) (*jsString, error) {
+	if err := rt.chargeMem(len(f)); err != nil {
+		return nil, err
+	}
+	out := make([]byte, 0, len(f)+8)
+	prevCased := false
+	n := 0
+	for i := 0; i < len(f); {
+		r, size := wtf8.DecodeRune(f[i:])
+		if n++; n&0xffff == 0 {
+			if err := rt.checkInterrupt(); err != nil {
+				return nil, err
+			}
+		}
+		switch {
+		case r < 0x80:
+			if 'A' <= r && r <= 'Z' {
+				r += 'a' - 'A'
+			}
+			out = append(out, byte(r))
+		case r >= 0xD800 && r <= 0xDFFF:
+			out = append(out, f[i:i+size]...)
+		case r == 0x130:
+			out = append(out, "i\u0307"...)
+		case r == 0x3A3:
+			lr := rune(0x3C3)
+			if prevCased && !casedFollows(f[i+size:]) {
+				lr = 0x3C2
+			}
+			out = utf8.AppendRune(out, lr)
+		default:
+			out = utf8.AppendRune(out, unicode.ToLower(r))
+		}
+		// (characters both cased and case-ignorable, like U+0345, are
+		// skipped as case-ignorable)
+		if !isCaseIgnorable(r) {
+			prevCased = isCased(r)
+		}
+		i += size
+	}
+	return newFlatString(string(out)), nil
+}
+
+// casedFollows reports whether s starts with zero or more case-ignorable
+// characters followed by a cased letter.
+func casedFollows(s string) bool {
+	for i := 0; i < len(s); {
+		r, size := wtf8.DecodeRune(s[i:])
+		if !isCaseIgnorable(r) {
+			return isCased(r)
+		}
+		i += size
+	}
+	return false
+}
+
+func isCased(r rune) bool {
+	if r < 0x80 {
+		return 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z'
+	}
+	return unicode.In(r, unicode.Lu, unicode.Ll, unicode.Lt, unicode.Other_Lowercase, unicode.Other_Uppercase)
+}
+
+func isCaseIgnorable(r rune) bool {
+	switch r {
+	case '\'', '.', ':', '^', '`', 0xA8, 0xAD, 0xAF, 0xB4, 0xB7, 0xB8, 0x2018, 0x2019, 0x2024, 0x2027, 0xFE13, 0xFE52, 0xFE55, 0xFF07, 0xFF0E, 0xFF1A:
+		return true
+	}
+	if r < 0x80 {
+		return false
+	}
+	return unicode.In(r, unicode.Mn, unicode.Me, unicode.Cf, unicode.Lm, unicode.Sk)
 }
 
 func isTrimSpace(c uint16) bool {
@@ -763,10 +844,21 @@ func (rt *Runtime) initString() {
 		if err != nil {
 			return Undefined, err
 		}
-		if err := rt.checkLocales(arg(args, 1)); err != nil {
+		if arg(args, 1).kind == KindUndefined && arg(args, 2).kind == KindUndefined {
+			if rt.defaultCollator == nil {
+				c, err := rt.newCollator(Undefined, Undefined)
+				if err != nil {
+					return Undefined, err
+				}
+				rt.defaultCollator = c
+			}
+			return Int(rt.collatorCompare(rt.defaultCollator, s.GoString(), t.GoString())), nil
+		}
+		c, err := rt.newCollator(arg(args, 1), arg(args, 2))
+		if err != nil {
 			return Undefined, err
 		}
-		return Int(rt.localeCompare(s.GoString(), t.GoString())), nil
+		return Int(rt.collatorCompare(c, s.GoString(), t.GoString())), nil
 	})
 	m("normalize", 0, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
 		s, err := rt.thisStr(this, "normalize")
@@ -876,7 +968,8 @@ func (rt *Runtime) initString() {
 				return Undefined, rt.typeError("String.prototype.%s called on null or undefined", name)
 			}
 			sv, rv := arg(args, 0), arg(args, 1)
-			if !sv.IsNullish() {
+			// only objects are asked for a custom replacer (ES2025)
+			if sv.kind == KindObject {
 				if all {
 					re, err := isRegExp(rt, sv)
 					if err != nil {
@@ -979,7 +1072,7 @@ func (rt *Runtime) initString() {
 				return Undefined, rt.typeError("String.prototype.%s called on null or undefined", name)
 			}
 			rv := arg(args, 0)
-			if !rv.IsNullish() {
+			if rv.kind == KindObject {
 				if name == "matchAll" {
 					re, err := isRegExp(rt, rv)
 					if err != nil {
@@ -1052,7 +1145,7 @@ func (rt *Runtime) initString() {
 			return Undefined, rt.typeError("String.prototype.split called on null or undefined")
 		}
 		sepv, limv := arg(args, 0), arg(args, 1)
-		if !sepv.IsNullish() {
+		if sepv.kind == KindObject {
 			sp, err := rt.getMethod(sepv, SymKey(SymSplit))
 			if err != nil {
 				return Undefined, err
@@ -1137,8 +1230,18 @@ func (rt *Runtime) initString() {
 				return Undefined, err
 			}
 			if strings.HasPrefix(name, "toLocale") {
-				if err := rt.checkLocales(arg(args, 0)); err != nil {
+				l, err := rt.canonicalizeLocaleList(arg(args, 0))
+				if err != nil {
 					return Undefined, err
+				}
+				loc := rt.defLocale()
+				if len(l) > 0 {
+					loc = l[0]
+				}
+				if lang, _, _ := strings.Cut(loc, "-"); lang == "tr" || lang == "az" {
+					if s, err = rt.turkicPreMap(s, upper); err != nil {
+						return Undefined, err
+					}
 				}
 			}
 			r, err := rt.mapCase(s, upper)
@@ -1223,54 +1326,47 @@ func (rt *Runtime) initString() {
 	html("sup", "sup", "")
 }
 
-// checkLocales validates a locales argument like CanonicalizeLocaleList
-// (the engine has no Intl data; the locale itself is otherwise ignored).
-func (rt *Runtime) checkLocales(v Value) error {
-	if v.kind == KindUndefined {
-		return nil
+// turkicPreMap applies the Turkish / Azeri dotted and dotless i mappings
+// before the default case mapping. Long strings are processed in chunks
+// with interrupt checks and memory charges.
+func (rt *Runtime) turkicPreMap(s *jsString, upper bool) (*jsString, error) {
+	g := s.flat()
+	if upper && !strings.Contains(g, "i") || !upper && !strings.ContainsAny(g, "I\u0130") {
+		return s, nil
 	}
-	check := func(s string) error {
-		if s == "" || strings.ContainsAny(s, "_ ") {
-			return rt.NewError(RangeError, "Incorrect locale information provided")
+	var b strings.Builder
+	const chunk = 64 << 10
+	next := chunk
+	for i := 0; i < len(g); {
+		if i >= next {
+			next += chunk
+			if err := rt.checkInterrupt(); err != nil {
+				return nil, err
+			}
+			if err := rt.chargeMem(2 * chunk); err != nil {
+				return nil, err
+			}
 		}
-		if _, err := language.Parse(s); err != nil {
-			return rt.NewError(RangeError, "Incorrect locale information provided")
-		}
-		return nil
-	}
-	if v.kind == KindString {
-		return check(v.str().GoString())
-	}
-	o, err := rt.ToObject(v)
-	if err != nil {
-		return err
-	}
-	n, err := rt.lengthOf(o)
-	if err != nil {
-		return err
-	}
-	for i := int64(0); i < n && i < 1000; i++ {
-		has, err := o.hasProperty(rt, idxKey64(i))
-		if err != nil {
-			return err
-		}
-		if !has {
-			continue
-		}
-		e, err := o.get(rt, idxKey64(i), o.Value())
-		if err != nil {
-			return err
-		}
-		if e.kind != KindString && e.kind != KindObject {
-			return rt.NewError(TypeError, "Language ID should be string or object.")
-		}
-		str, err := rt.toString(e)
-		if err != nil {
-			return err
-		}
-		if err := check(str.GoString()); err != nil {
-			return err
+		c := g[i]
+		switch {
+		case upper && c == 'i':
+			b.WriteString("\u0130")
+			i++
+		case !upper && c == 'I':
+			if strings.HasPrefix(g[i+1:], "\u0307") {
+				b.WriteByte('i')
+				i += 1 + len("\u0307")
+			} else {
+				b.WriteString("\u0131")
+				i++
+			}
+		case !upper && strings.HasPrefix(g[i:], "\u0130"):
+			b.WriteByte('i')
+			i += len("\u0130")
+		default:
+			b.WriteByte(c)
+			i++
 		}
 	}
-	return nil
+	return newFlatString(b.String()), nil
 }

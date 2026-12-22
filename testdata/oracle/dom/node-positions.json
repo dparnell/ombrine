@@ -1,0 +1,8 @@
+{
+  "title": "contains and compareDocumentPosition",
+  "probes": [
+    {
+      "js": "(function(){var a=document.getElementById('a'),b=document.getElementById('b'),c=document.getElementById('c');return [a.contains(b),b.contains(a),a.compareDocumentPosition(b),b.compareDocumentPosition(c),c.compareDocumentPosition(a)];})()"
+    }
+  ]
+}

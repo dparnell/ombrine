@@ -1,0 +1,11 @@
+{
+  "title": "a vertical inline-block shrinks to content",
+  "probes": [
+    {
+      "layout": "#w"
+    },
+    {
+      "layout": "#a"
+    }
+  ]
+}

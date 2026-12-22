@@ -1,0 +1,8 @@
+{
+  "title": "a float shrinks to its widest child",
+  "probes": [
+    {
+      "layout": "#f"
+    }
+  ]
+}

@@ -55,6 +55,25 @@ func (rt *Runtime) setLength(o *Object, n int64) error {
 	return rt.setProp(o, wkey("length"), Number(float64(n)))
 }
 
+// plainSpecies reports whether ArraySpeciesCreate(o, n) is known to
+// create a plain Array without running script: o has no own
+// "constructor", inherits from the intrinsic Array.prototype whose
+// constructor is Array, and Array[@@species] is the original getter.
+func (rt *Runtime) plainSpecies(o *Object) bool {
+	if o.proto != rt.arrayProto || o.shape.lookup(wkey("constructor")) >= 0 {
+		return false
+	}
+	if c, ok := rt.arrayProto.getOwnDataNoSide(wkey("constructor")); !ok || c.kind != KindObject || c.obj() != rt.arrayCtor {
+		return false
+	}
+	s := rt.arrayCtor.shape.lookup(SymKey(SymSpecies))
+	if s < 0 || rt.arraySpeciesGetter == nil {
+		return false
+	}
+	acc, ok := rt.arrayCtor.slots[s].ref.(*accessor)
+	return ok && acc.get == rt.arraySpeciesGetter
+}
+
 // fastArray reports whether o is a plain extensible array whose elements
 // can be manipulated directly.
 func fastArray(o *Object) bool {
@@ -177,7 +196,7 @@ func (rt *Runtime) isConcatSpreadable(v Value) (bool, error) {
 }
 
 // arrayJoin joins with cycle detection (cycles produce "").
-func (rt *Runtime) arrayJoin(o *Object, n int64, sep *jsString, locale bool) (Value, error) {
+func (rt *Runtime) arrayJoin(o *Object, n int64, sep *jsString, locale bool, localeArgs ...Value) (Value, error) {
 	if rt.joinStack == nil {
 		rt.joinStack = map[*Object]bool{}
 	}
@@ -201,7 +220,7 @@ func (rt *Runtime) arrayJoin(o *Object, n int64, sep *jsString, locale bool) (Va
 		if !v.IsNullish() {
 			var s *jsString
 			if locale {
-				r, err := rt.invoke(v, wkey("toLocaleString"))
+				r, err := rt.invoke(v, wkey("toLocaleString"), localeArgs...)
 				if err != nil {
 					return Undefined, err
 				}
@@ -428,6 +447,11 @@ func (rt *Runtime) initArray() {
 	rt.defineGetterSym(ctor, SymSpecies, "[Symbol.species]", func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
 		return this, nil
 	})
+	if s := ctor.shape.lookup(SymKey(SymSpecies)); s >= 0 {
+		if acc, ok := ctor.slots[s].ref.(*accessor); ok {
+			rt.arraySpeciesGetter = acc.get
+		}
+	}
 	rt.defineMethod(ctor, "isArray", 1, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
 		r, err := rt.isArrayValue(arg(args, 0))
 		return Bool(r), err
@@ -1130,7 +1154,7 @@ func (rt *Runtime) initArray() {
 		if err != nil {
 			return Undefined, err
 		}
-		return rt.arrayJoin(o, n, newFlatString(","), true)
+		return rt.arrayJoin(o, n, newFlatString(","), true, args[:min(len(args), 2)]...)
 	})
 	m("toString", 0, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
 		o, err := rt.ToObject(this)
@@ -1175,7 +1199,7 @@ func (rt *Runtime) initArray() {
 		if err != nil {
 			return Undefined, err
 		}
-		if fastArray(o) && n+int64(len(args)) < maxDenseElems {
+		if fastArray(o) && n+int64(len(args)) < maxDenseElems && !rt.vm.protoHasIndexed(o) {
 			if cap(o.elems)-len(o.elems) < len(args) {
 				if err := rt.chargeMem((len(o.elems) + len(args)) * 16); err != nil {
 					return Undefined, err
@@ -1378,7 +1402,7 @@ func (rt *Runtime) initArray() {
 		}
 		c := int64(len(args))
 		if c > 0 {
-			if fastArray(o) && noHoles(o) && n+c < maxDenseElems {
+			if fastArray(o) && noHoles(o) && n+c < maxDenseElems && !rt.vm.protoHasIndexed(o) {
 				if err := rt.chargeMem(int(n+c) * 16); err != nil {
 					return Undefined, err
 				}
@@ -1436,8 +1460,8 @@ func (rt *Runtime) initArray() {
 		count := max(final-k, 0)
 		// (converting the arguments may have run script that resized the
 		// array, so the fast path re-checks the length it captured)
-		if fastArray(o) && int64(len(o.elems)) == n && o.proto == rt.arrayProto && noHoles(o) {
-			if c, ok := o.getOwnDataNoSide(wkey("constructor")); !ok || c.kind == KindUndefined {
+		if fastArray(o) && int64(len(o.elems)) == n && noHoles(o) {
+			if rt.plainSpecies(o) {
 				if err := rt.chargeMem(int(count) * 32); err != nil {
 					return Undefined, err
 				}
@@ -1514,6 +1538,9 @@ func (rt *Runtime) initArray() {
 		o, n, err := rt.thisObjLen(this)
 		if err != nil {
 			return Undefined, err
+		}
+		if n < 2 {
+			return o.Value(), nil // nothing to sort: elements are not accessed
 		}
 		vals, undefs, err := sortCollect(rt, o, n, true)
 		if err != nil {
@@ -1658,8 +1685,8 @@ func (rt *Runtime) initArray() {
 		}
 		// (converting the arguments may have run script that resized the
 		// array, so the fast path re-checks the length it captured)
-		if fastArray(o) && int64(len(o.elems)) == n && noHoles(o) && o.proto == rt.arrayProto && n+ic < maxDenseElems {
-			if _, ok := o.getOwnDataNoSide(wkey("constructor")); !ok {
+		if fastArray(o) && int64(len(o.elems)) == n && noHoles(o) && n+ic < maxDenseElems && !rt.vm.protoHasIndexed(o) {
+			if rt.plainSpecies(o) {
 				if err := rt.chargeMem(int(n+ic) * 16); err != nil {
 					return Undefined, err
 				}

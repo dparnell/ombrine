@@ -1,0 +1,8 @@
+{
+  "title": "for-in walks the prototype chain",
+  "probes": [
+    {
+      "js": "(function(){function P(){}P.prototype.x=1;var o=new P();o.y=2;var keys=[];for(var k in o)keys.push(k);return [keys,o.hasOwnProperty('x'),Object.hasOwn(o,'y'),'x' in o,Object.getOwnPropertyNames(P.prototype)];})()"
+    }
+  ]
+}

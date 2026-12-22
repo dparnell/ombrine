@@ -1,0 +1,11 @@
+{
+  "title": "negative margin lets a float overlap a full-width float",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    }
+  ]
+}

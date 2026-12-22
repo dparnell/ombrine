@@ -1,0 +1,17 @@
+{
+  "title": "a column flexbox inside a row flexbox",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#x"
+    },
+    {
+      "layout": "#y"
+    }
+  ]
+}

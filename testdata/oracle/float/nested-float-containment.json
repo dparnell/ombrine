@@ -1,0 +1,14 @@
+{
+  "title": "floats escape non-BFC parents but not BFC ancestors",
+  "probes": [
+    {
+      "layout": "#o"
+    },
+    {
+      "layout": "#i"
+    },
+    {
+      "layout": "#n"
+    }
+  ]
+}

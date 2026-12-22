@@ -1,0 +1,14 @@
+{
+  "title": "viewBox scales user units",
+  "probes": [
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        200,
+        200
+      ]
+    }
+  ]
+}

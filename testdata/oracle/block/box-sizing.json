@@ -1,0 +1,11 @@
+{
+  "title": "content-box vs border-box sizing",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    }
+  ]
+}

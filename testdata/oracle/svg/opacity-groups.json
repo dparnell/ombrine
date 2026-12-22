@@ -1,0 +1,14 @@
+{
+  "title": "group opacity vs fill/stroke opacity",
+  "probes": [
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        200,
+        150
+      ]
+    }
+  ]
+}

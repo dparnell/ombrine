@@ -520,6 +520,10 @@ func (n *Node) FormElements() []*Node {
 				if x.FormOwner() == n {
 					out = append(out, x)
 				}
+			default:
+				if x.IsFormAssociatedCustom() && x.FormOwner() == n {
+					out = append(out, x)
+				}
 			}
 		}
 		return true
@@ -767,6 +771,11 @@ func (n *Node) IsDisabled() bool {
 			return false
 		}
 		return n.inDisabledFieldset()
+	default:
+		if n.IsFormAssociatedCustom() {
+			return n.HasAttribute("disabled") || n.inDisabledFieldset()
+		}
+		return false
 	case "optgroup":
 		return n.HasAttribute("disabled")
 	case "option":
@@ -776,7 +785,6 @@ func (n *Node) IsDisabled() bool {
 		p := n.Parent
 		return p.IsHTMLElement("optgroup") && p.HasAttribute("disabled")
 	}
-	return false
 }
 
 func (n *Node) inDisabledFieldset() bool {

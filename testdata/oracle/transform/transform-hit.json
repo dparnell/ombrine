@@ -1,0 +1,29 @@
+{
+  "title": "hit testing follows transforms",
+  "probes": [
+    {
+      "hit": [
+        250,
+        50
+      ]
+    },
+    {
+      "hit": [
+        50,
+        50
+      ]
+    },
+    {
+      "hit": [
+        50,
+        155
+      ]
+    },
+    {
+      "hit": [
+        3,
+        153
+      ]
+    }
+  ]
+}

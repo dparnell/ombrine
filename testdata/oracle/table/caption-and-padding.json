@@ -1,0 +1,14 @@
+{
+  "title": "caption above the table, cell padding",
+  "probes": [
+    {
+      "layout": "#t"
+    },
+    {
+      "layout": "#cap"
+    },
+    {
+      "layout": "#a"
+    }
+  ]
+}

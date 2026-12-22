@@ -1,0 +1,233 @@
+package ui
+
+import (
+	"context"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"browser/engine"
+)
+
+// Address-bar input classification.
+//
+//   - URLs with a known scheme and local paths are used as is.
+//   - Input with whitespace is a search.
+//   - IP addresses, localhost, host:port and dotted names with a known
+//     top-level domain are hosts.
+//   - Anything else is ambiguous: a single word ("router", "golang") or a
+//     dotted name with an unknown suffix ("foo.bar", "node.js"). The UI
+//     resolves the host name with a short DNS lookup on a goroutine and
+//     navigates to the host if it resolves, else searches.
+
+// InputKind classifies address-bar input.
+type InputKind int
+
+const (
+	InputEmpty     InputKind = iota
+	InputURL                 // navigate to URL
+	InputSearch              // search for the text
+	InputAmbiguous           // host if Host resolves, else search
+)
+
+// Classified is the result of ClassifyInput.
+type Classified struct {
+	Kind InputKind
+	URL  string // InputURL: the URL; InputAmbiguous: the URL if the host resolves
+	Host string // InputAmbiguous: the host name to resolve
+	Text string // trimmed input (search terms)
+}
+
+// Search modes for Config.SearchURL.
+const (
+	SearchInternal = "internal" // about:search (results rebuilt without scripts)
+	SearchDDG      = "ddg"      // navigate to DuckDuckGo's HTML page
+	ddgPrefix      = "https://html.duckduckgo.com/html/?q="
+)
+
+// HostResolver is the DNS lookup used for ambiguous input
+// (*net.Resolver implements it).
+type HostResolver interface {
+	LookupHost(ctx context.Context, host string) ([]string, error)
+}
+
+// ambiguousLookupTimeout bounds the DNS check for ambiguous input.
+const ambiguousLookupTimeout = 400 * time.Millisecond
+
+var knownSchemes = map[string]bool{
+	"http": true, "https": true, "file": true, "data": true, "about": true,
+	"javascript": true, "view-source": true, "blob": true,
+}
+
+// common generic TLDs; two-letter country codes are in ccTLDs.
+var gTLDs = setOf("com net org edu gov mil int info biz name pro aero coop museum mobi asia tel travel jobs cat " +
+	"io dev app ai xyz online site tech store blog cloud page wiki shop top club live news one link me tv co " +
+	"art design email space website digital agency media network systems solutions world today zone guru " +
+	"academy center company group global studio works social codes software services support tools law " +
+	"health finance bank money games game video music film photo photos pics pictures review reviews " +
+	"science university school education family life love fun cool ninja rocks moe win men lol " +
+	"amazon google microsoft apple android youtube gle goog arpa onion local localhost test example invalid internal lan home")
+
+var ccTLDs = setOf("ac ad ae af ag ai al am ao aq ar as at au aw ax az ba bb bd be bf bg bh bi bj bm bn bo br bs bt bw by bz " +
+	"ca cc cd cf cg ch ci ck cl cm cn co cr cu cv cw cx cy cz de dj dk dm do dz ec ee eg er es et eu fi fj fk fm fo fr " +
+	"ga gd ge gf gg gh gi gl gm gn gp gq gr gs gt gu gw gy hk hm hn hr ht hu id ie il im in io iq ir is it je jm jo jp " +
+	"ke kg kh ki km kn kp kr kw ky kz la lb lc li lk lr ls lt lu lv ly ma mc md me mg mh mk ml mm mn mo mp mq mr ms mt mu mv mw mx my mz " +
+	"na nc ne nf ng ni nl no np nr nu nz om pa pe pf pg ph pk pl pm pn pr ps pt pw py qa re ro rs ru rw " +
+	"sa sb sc sd se sg sh si sk sl sm sn so sr ss st su sv sx sy sz tc td tf tg th tj tk tl tm tn to tr tt tv tw tz " +
+	"ua ug uk us uy uz va vc ve vg vi vn vu wf ws ye yt za zm zw")
+
+func setOf(s string) map[string]bool {
+	m := map[string]bool{}
+	for _, f := range strings.Fields(s) {
+		m[f] = true
+	}
+	return m
+}
+
+// ClassifyInput classifies address-bar input without network access (it
+// may stat local files).
+func ClassifyInput(s string) Classified {
+	s = strings.TrimSpace(strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\n' || r == '\r' {
+			return ' '
+		}
+		return r
+	}, s))
+	c := Classified{Text: s}
+	if s == "" {
+		c.Kind, c.URL = InputEmpty, "about:blank"
+		return c
+	}
+	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") || strings.HasPrefix(s, "~/") {
+		if u := engine.FixupURL(s); u != "" {
+			c.Kind, c.URL = InputURL, u
+			return c
+		}
+	}
+	if i := strings.Index(s, ":"); i > 0 && knownSchemes[strings.ToLower(s[:i])] {
+		c.Kind, c.URL = InputURL, s
+		return c
+	}
+	if strings.ContainsAny(s, " ") {
+		c.Kind = InputSearch
+		return c
+	}
+	if st, err := os.Stat(s); err == nil && !st.IsDir() && strings.ContainsAny(s, "./") {
+		if abs, err := filepath.Abs(s); err == nil {
+			c.Kind, c.URL = InputURL, (&url.URL{Scheme: "file", Path: abs}).String()
+			return c
+		}
+	}
+	// bare IPv6 address
+	if ip := net.ParseIP(strings.Trim(s, "[]")); ip != nil && strings.Contains(s, ":") {
+		c.Kind, c.URL = InputURL, "http://["+strings.Trim(s, "[]")+"]/"
+		return c
+	}
+	u, err := url.Parse("http://" + s)
+	if err != nil || u.Host == "" || u.User != nil {
+		c.Kind = InputSearch
+		return c
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" || strings.HasPrefix(host, ".") || strings.Contains(host, "..") || !validHost(host) {
+		c.Kind = InputSearch
+		return c
+	}
+	host = strings.TrimSuffix(host, ".")
+	hasPort := u.Port() != ""
+	if net.ParseIP(host) != nil || host == "localhost" || strings.HasSuffix(host, ".localhost") || hasPort {
+		c.Kind, c.URL = InputURL, "http://"+s
+		return c
+	}
+	if i := strings.LastIndexByte(host, '.'); i > 0 {
+		tld := host[i+1:]
+		if gTLDs[tld] || ccTLDs[tld] || strings.HasPrefix(tld, "xn--") {
+			c.Kind, c.URL = InputURL, "https://"+s
+			return c
+		}
+	} else if strings.HasSuffix(s, "/") || u.Path != "" && u.Path != "/" {
+		// "intranet/" or "server/path": clearly an address
+		c.Kind, c.URL = InputURL, "http://"+s
+		return c
+	}
+	c.Kind, c.Host = InputAmbiguous, host
+	if strings.Contains(host, ".") {
+		c.URL = "https://" + s
+	} else {
+		c.URL = "http://" + s
+	}
+	return c
+}
+
+// validHost reports whether h consists of host-name characters only.
+func validHost(h string) bool {
+	if len(h) > 253 {
+		return false
+	}
+	for _, r := range h {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-', r == '.', r == '_':
+		case r >= 0x80: // IDN
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// SearchFor returns the URL searching for terms with search mode or URL
+// prefix search ("" = internal).
+func SearchFor(terms, search string) string {
+	switch search {
+	case "", SearchInternal:
+		return engine.SearchURL(terms)
+	case SearchDDG:
+		return ddgPrefix + url.QueryEscape(terms)
+	}
+	return search + url.QueryEscape(terms)
+}
+
+// HostResolves reports whether host resolves within timeout.
+func HostResolves(ctx context.Context, r HostResolver, host string, timeout time.Duration) bool {
+	if r == nil {
+		r = net.DefaultResolver
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	addrs, err := r.LookupHost(ctx, host)
+	return err == nil && len(addrs) > 0
+}
+
+// ResolveInput turns input into a URL, resolving ambiguous host names
+// with r (blocking for at most timeout; never call it on the UI thread).
+func ResolveInput(ctx context.Context, s, search string, r HostResolver, timeout time.Duration) string {
+	c := ClassifyInput(s)
+	switch c.Kind {
+	case InputEmpty, InputURL:
+		return c.URL
+	case InputAmbiguous:
+		if HostResolves(ctx, r, c.Host, timeout) {
+			return c.URL
+		}
+	}
+	return SearchFor(c.Text, search)
+}
+
+// InputToURL converts address-bar input to a URL without network access:
+// URLs and local paths are used as is, single words become searches,
+// dotted names with an unknown suffix are treated as hosts.
+func InputToURL(s, search string) string {
+	c := ClassifyInput(s)
+	switch c.Kind {
+	case InputEmpty, InputURL:
+		return c.URL
+	case InputAmbiguous:
+		if strings.Contains(c.Host, ".") {
+			return c.URL
+		}
+	}
+	return SearchFor(c.Text, search)
+}

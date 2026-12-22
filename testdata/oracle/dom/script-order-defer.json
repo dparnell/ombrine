@@ -1,0 +1,8 @@
+{
+  "title": "inline, deferred and DOMContentLoaded order",
+  "probes": [
+    {
+      "js": "order"
+    }
+  ]
+}

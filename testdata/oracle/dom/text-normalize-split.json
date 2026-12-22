@@ -1,0 +1,8 @@
+{
+  "title": "splitText and normalize",
+  "probes": [
+    {
+      "js": "(function(p){var t=p.firstChild;var r=t.splitText(2);p.appendChild(document.createTextNode(''));p.appendChild(document.createTextNode('gh'));var n1=p.childNodes.length;p.normalize();return [r.data,n1,p.childNodes.length,p.firstChild.data];})(document.getElementById('p'))"
+    }
+  ]
+}

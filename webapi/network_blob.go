@@ -415,7 +415,8 @@ func decodeWithBOM(data []byte, label string) string {
 
 type blobURLEntry struct {
 	blob   *blobData
-	origin string
+	origin string // serialized creator origin ("null" for opaque origins)
+	key    string // creator origin key (origin.Origin.Key; unique for opaque origins)
 }
 
 var blobStore = struct {
@@ -449,14 +450,15 @@ func newUUID() string {
 
 // registerBlobURL implements URL.createObjectURL.
 func (w *Window) registerBlobURL(b *blobData) (string, error) {
-	origin := w.origin()
+	org := w.effOrigin()
+	origin := org.Serialize()
 	u := "blob:" + origin + "/" + newUUID()
 	blobStore.Lock()
 	defer blobStore.Unlock()
 	if len(blobStore.m) >= maxBlobURLs || blobStore.bytes+int64(len(b.data)) > maxBlobURLBytes {
 		return "", DOMErr("QuotaExceededError", "Too many blob URLs.")
 	}
-	blobStore.m[u] = &blobURLEntry{blob: b, origin: origin}
+	blobStore.m[u] = &blobURLEntry{blob: b, origin: origin, key: org.Key()}
 	blobStore.bytes += int64(len(b.data))
 	return u, nil
 }
@@ -471,7 +473,7 @@ func (w *Window) revokeBlobURL(s string) {
 	blobStore.Lock()
 	defer blobStore.Unlock()
 	e := blobStore.m[key]
-	if e == nil || e.origin != w.origin() {
+	if e == nil || e.key != w.originKey() {
 		return
 	}
 	blobStore.bytes -= int64(len(e.blob.data))
@@ -509,7 +511,10 @@ func blobSchemeHandler(ctx context.Context, req *netload.Request) (*netload.Resp
 		return nil, errBlobNotFound
 	}
 	if req.Initiator != nil && req.Dest != netload.DestDocument && req.Dest != netload.DestIframe {
-		if o := netload.Origin(req.Initiator); o != e.origin {
+		// subresource loads through the loader only carry the initiator's
+		// URL: blob URLs of opaque origins are never served this way
+		// (fetch()/XHR serve them directly with an origin comparison)
+		if o := netload.Origin(req.Initiator); o != e.origin || strings.HasPrefix(e.key, "opaque:") {
 			return nil, errBlobNotFound
 		}
 	}

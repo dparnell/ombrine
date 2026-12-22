@@ -1,0 +1,17 @@
+{
+  "title": "left floats line up and the parent collapses to zero height",
+  "probes": [
+    {
+      "layout": "#p"
+    },
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#c"
+    }
+  ]
+}

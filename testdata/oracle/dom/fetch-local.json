@@ -1,0 +1,9 @@
+{
+  "title": "fetch() of a same-origin resource and Response.json()",
+  "wait": "window.res!==null",
+  "probes": [
+    {
+      "js": "window.res"
+    }
+  ]
+}

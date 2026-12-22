@@ -189,11 +189,31 @@ func (w *Window) DispatchEvent(target *dom.Node, ev *dom.Event) (notCanceled boo
 	if ev.Interface == "" {
 		ev.Interface = "Event"
 	}
+	ev.Composed = ev.Composed || uiEventComposed(ev)
 	defer w.forgetEvent(ev)
 	if target == nil {
 		return dom.DispatchTo(w, ev, w.invoke)
 	}
 	return dom.Dispatch(target, ev, w.invoke)
+}
+
+// uiEventComposed reports whether a trusted UI event crosses shadow
+// boundaries (UI Events: all but the enter/leave events are composed).
+func uiEventComposed(ev *dom.Event) bool {
+	switch ev.Interface {
+	case "MouseEvent", "PointerEvent", "WheelEvent", "DragEvent", "KeyboardEvent", "FocusEvent",
+		"InputEvent", "CompositionEvent", "TouchEvent", "UIEvent":
+		switch ev.Type {
+		case "mouseenter", "mouseleave", "pointerenter", "pointerleave":
+			return false
+		}
+		return true
+	}
+	switch ev.Type {
+	case "input", "beforeinput", "click", "dblclick", "auxclick", "contextmenu":
+		return true
+	}
+	return false
 }
 
 // DispatchTo dispatches a trusted event at any target (window, node or

@@ -105,7 +105,26 @@ func SetInnerHTML(n *dom.Node, markup string) error {
 		// document.documentElement replacement is not supported via innerHTML
 		return &dom.DOMException{Name: "NoModificationAllowedError", Message: "cannot set innerHTML on a document"}
 	}
-	nodes := ParseFragmentString(markup, ctx, ParseOptions{})
+	return setInner(n, ctx, markup, ParseOptions{})
+}
+
+// SetHTMLUnsafe implements Element/ShadowRoot.setHTMLUnsafe: like the
+// innerHTML setter, but declarative shadow roots are allowed.
+func SetHTMLUnsafe(n *dom.Node, markup string) error {
+	if n.Type == dom.DocumentNode {
+		return &dom.DOMException{Name: "NoModificationAllowedError", Message: "cannot set HTML on a document"}
+	}
+	return setInner(n, n, markup, ParseOptions{AllowDeclarativeShadowRoots: true})
+}
+
+// ParseHTMLUnsafe implements Document.parseHTMLUnsafe: a new HTML document
+// (declarative shadow roots enabled, scripting disabled).
+func ParseHTMLUnsafe(markup string, url string) *dom.Document {
+	return ParseString(markup, ParseOptions{URL: url})
+}
+
+func setInner(n, ctx *dom.Node, markup string, opts ParseOptions) error {
+	nodes := ParseFragmentString(markup, ctx, opts)
 	target := n
 	if isHTML(n, "template") && n.TemplateContent != nil {
 		target = n.TemplateContent

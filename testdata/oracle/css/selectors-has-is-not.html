@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>selectors-has-is-not</title>
+<style>
+html,body{margin:0}body{font:16px/20px "DejaVu Sans",sans-serif;color:#000;background:#fff}div:has(> .k){color:rgb(1,2,3)}div:not(:has(.k)){color:rgb(4,5,6)}:is(span,em).m{color:rgb(7,8,9)}
+</style></head>
+<body>
+<div id=a><p class=k>x</p></div><div id=b><p>y</p></div><span id=c class="m">z</span>
+</body></html>

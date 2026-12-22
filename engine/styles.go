@@ -8,6 +8,7 @@ import (
 	"browser/gfx/text"
 	"browser/netload"
 	"browser/style"
+	"browser/webapi"
 )
 
 const maxImportDepth = 5
@@ -20,6 +21,8 @@ type sheetLoad struct {
 	fut     *future
 	applied bool
 	depth   int
+	cors    webapi.CORSSetting // crossorigin state when the fetch started
+	prov    *fetchProv         // provenance of a CORS-mode fetch (nil: no-cors)
 }
 
 // linkChanged (re)starts loading a <link> element's stylesheet.
@@ -52,8 +55,9 @@ func (ds *docState) linkChanged(n *dom.Node) {
 		ds.post("networking", func() { ds.fireSimple(n, "error") })
 		return
 	}
+	cors := webapi.CrossOriginSetting(n)
 	if old := ds.sheets[n]; old != nil {
-		if old.href == u.String() {
+		if old.href == u.String() && old.cors == cors {
 			if old.applied && n.HasAttribute("media") {
 				ds.post("networking", func() { ds.reapplyMedia(old) })
 			}
@@ -64,8 +68,15 @@ func (ds *docState) linkChanged(n *dom.Node) {
 			ds.removeBlocker()
 		}
 	}
-	sl := &sheetLoad{link: n, href: u.String()}
-	sl.fut = ds.fetchSub(u, netload.DestStyle)
+	sl := &sheetLoad{link: n, href: u.String(), cors: cors}
+	if cors != webapi.CORSNone {
+		// <link crossorigin>: CORS request; a failed CORS check fails
+		// the load (provenance decides CSSOM cssRules access)
+		sl.prov = &fetchProv{}
+		sl.fut = ds.fetchCORS(u, netload.DestStyle, cors, sl.prov)
+	} else {
+		sl.fut = ds.fetchSub(u, netload.DestStyle)
+	}
 	ds.sheets[n] = sl
 	ds.addBlocker()
 	ds.onDone(sl.fut, "networking", func() { ds.applySheet(sl) })
@@ -243,6 +254,7 @@ func (ds *docState) loadFontSource(ff *css.FontFaceRule, i int) {
 				return
 			}
 			ds.resGen++
+			ds.loadGen++
 			ds.tree = nil
 			ds.p.dirty = true
 			ds.removeBlocker()

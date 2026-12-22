@@ -1,0 +1,14 @@
+{
+  "title": "auto margins center and right-align blocks",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#c"
+    }
+  ]
+}

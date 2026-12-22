@@ -1,0 +1,8 @@
+{
+  "title": "getBoundingClientRect, offset* and client* agree",
+  "probes": [
+    {
+      "js": "(function(a,b){var r=a.getBoundingClientRect();return [r.x,r.y,r.width,r.height,a.offsetLeft,a.offsetTop,a.offsetWidth,a.clientWidth,a.clientTop,b.offsetLeft,b.offsetParent.id];})(document.getElementById('a'),document.getElementById('b'))"
+    }
+  ]
+}

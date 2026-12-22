@@ -1,0 +1,15 @@
+{
+  "title": "rtl flex row with an inline-start auto margin",
+  "source": "reduction idea: amazon-rtl-flex reductions, rewritten",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#c"
+    }
+  ]
+}

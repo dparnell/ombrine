@@ -1,0 +1,8 @@
+{
+  "title": "URL resolution, normalization and searchParams",
+  "probes": [
+    {
+      "js": "(function(){var u=new URL('../b/c?x=1&y=%20z#frag','http://user:pw@Example.COM:8080/a/d/e');u.searchParams.append('k','v w');return [u.href,u.origin,u.host,u.pathname,u.search,u.hash,u.username,u.searchParams.get('y'),new URL('HTTP://x.test:80/').href,new URL('file:///a/../b').href];})()"
+    }
+  ]
+}

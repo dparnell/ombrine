@@ -1,0 +1,13 @@
+{
+  "title": "writing-mode inherits",
+  "probes": [
+    {
+      "css": "#s",
+      "prop": "writing-mode"
+    },
+    {
+      "css": "#w",
+      "prop": "direction"
+    }
+  ]
+}

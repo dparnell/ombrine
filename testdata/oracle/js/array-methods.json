@@ -1,0 +1,8 @@
+{
+  "title": "Array methods incl. stable sort",
+  "probes": [
+    {
+      "js": "(function(){var a=[5,1,4,2,3];var s=[{k:1,v:'a'},{k:0,v:'b'},{k:1,v:'c'},{k:0,v:'d'}].sort(function(x,y){return x.k-y.k}).map(function(o){return o.v}).join('');return [[1,[2,[3,[4]]]].flat(2),[1,2].flatMap(function(x){return [x,x*2]}),a.toSorted(),a,s,[1,2,3].findLast(function(x){return x<3}),Array.from({length:3},function(_,i){return i*i}),[,1].includes(undefined),[3,2,1].indexOf(2),[1,2,3].reduceRight(function(a,b){return a+b}),Array.prototype.concat.call(1,2).length,[1,2,3,4].copyWithin(0,2)];})()"
+    }
+  ]
+}

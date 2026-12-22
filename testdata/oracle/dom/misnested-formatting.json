@@ -1,0 +1,8 @@
+{
+  "title": "adoption agency for misnested b/i",
+  "probes": [
+    {
+      "js": "[document.getElementById('a').innerHTML, document.getElementById('b').innerHTML]"
+    }
+  ]
+}

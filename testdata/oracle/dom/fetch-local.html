@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>fetch-local</title>
+<style>
+html,body{margin:0}body{font:16px/20px "DejaVu Sans",sans-serif;color:#000;background:#fff}
+</style></head>
+<body>
+<script>window.res=null;fetch("res-data.txt").then(function(r){return Promise.all([r.status,r.ok,r.headers.get("content-type"),r.json()])}).then(function(v){window.res=v});</script>
+</body></html>

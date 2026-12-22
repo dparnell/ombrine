@@ -1,0 +1,9 @@
+{
+  "title": "CSS nesting",
+  "probes": [
+    {
+      "css": "#a",
+      "prop": "color"
+    }
+  ]
+}

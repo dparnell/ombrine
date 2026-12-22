@@ -1,0 +1,9 @@
+{
+  "title": "setInterval runs until cleared",
+  "wait": "window.doneI===true",
+  "probes": [
+    {
+      "js": "window.n"
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "title": "padding/border/flow-root stop margin collapsing",
+  "probes": [
+    {
+      "layout": "#p"
+    },
+    {
+      "layout": "#c"
+    },
+    {
+      "layout": "#p2"
+    },
+    {
+      "layout": "#c2"
+    }
+  ]
+}

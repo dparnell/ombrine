@@ -1,0 +1,8 @@
+{
+  "title": "transforms do not move following boxes",
+  "probes": [
+    {
+      "layout": "#b"
+    }
+  ]
+}

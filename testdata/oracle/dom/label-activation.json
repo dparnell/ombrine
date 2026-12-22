@@ -1,0 +1,8 @@
+{
+  "title": "label click toggles its checkbox and fires input/change; radio groups",
+  "probes": [
+    {
+      "js": "(function(){var log=[];var c=document.getElementById('c');c.addEventListener('change',function(){log.push('change')});c.addEventListener('input',function(){log.push('input')});document.getElementById('l').click();document.getElementById('r2').click();return [c.checked,log,document.getElementById('r1').checked];})()"
+    }
+  ]
+}

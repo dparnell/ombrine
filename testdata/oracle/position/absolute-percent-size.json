@@ -1,0 +1,8 @@
+{
+  "title": "percentages of an absolute box resolve against the padding box",
+  "probes": [
+    {
+      "layout": "#a"
+    }
+  ]
+}

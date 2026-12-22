@@ -1,0 +1,13 @@
+{
+  "title": "incoming/outgoing chat bubbles",
+  "source": "top-site pattern reduction (messaging web app pattern), rewritten as original markup",
+  "probes": [
+    {
+      "layout": "#chat"
+    },
+    {
+      "layout": ".m",
+      "all": true
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "title": "tag names and namespaces in foreign content",
+  "probes": [
+    {
+      "js": "(function(){var s=document.getElementById('s');return [s.tagName,s.namespaceURI,document.getElementById('g').tagName,document.getElementById('p').namespaceURI,document.getElementById('m').namespaceURI,document.createElement('DIV').tagName,document.createElementNS('http://www.w3.org/2000/svg','Rect').tagName];})()"
+    }
+  ]
+}

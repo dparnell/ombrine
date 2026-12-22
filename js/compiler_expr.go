@@ -98,21 +98,8 @@ func (c *compiler) expr(e syntax.Expr) {
 		c.unaryExpr(x)
 	case *syntax.UpdateExpr:
 		c.updateExpr(x)
-	case *syntax.BinaryExpr:
-		c.binaryExpr(x)
-	case *syntax.LogicalExpr:
-		end := c.newLabel()
-		c.expr(x.L)
-		switch x.Op {
-		case "&&":
-			c.emitJumpOp(opJumpIfFalseKeep, end)
-		case "||":
-			c.emitJumpOp(opJumpIfTrueKeep, end)
-		default:
-			c.emitJumpOp(opJumpIfNotNullishKeep, end)
-		}
-		c.expr(x.R)
-		c.bind(end)
+	case *syntax.BinaryExpr, *syntax.LogicalExpr:
+		c.operatorChain(x)
 	case *syntax.PrivateInExpr:
 		c.loadPrivateName(x.Name)
 		c.expr(x.Right)
@@ -531,11 +518,49 @@ func binaryOp(op string) int32 {
 	return opNop
 }
 
-func (c *compiler) binaryExpr(x *syntax.BinaryExpr) {
-	c.expr(x.L)
-	c.expr(x.R)
-	c.markPos(x.Start)
-	c.emit(binaryOp(x.Op))
+// operatorChain compiles a binary or logical expression. The left spine of
+// operator chains (a + b + c ..., a || b || c ...), which minified code can
+// make hundreds of thousands of terms long, is compiled in a loop: only the
+// right operands recurse.
+func (c *compiler) operatorChain(e syntax.Expr) {
+	var spine []syntax.Expr
+	for {
+		switch x := e.(type) {
+		case *syntax.BinaryExpr:
+			spine = append(spine, x)
+			e = x.L
+			continue
+		case *syntax.LogicalExpr:
+			spine = append(spine, x)
+			e = x.L
+			continue
+		}
+		break
+	}
+	c.expr(e)
+	for i := len(spine) - 1; i >= 0; i-- {
+		if i&0x3ff == 0 {
+			c.an.src.Poll()
+		}
+		switch x := spine[i].(type) {
+		case *syntax.BinaryExpr:
+			c.expr(x.R)
+			c.markPos(x.Start)
+			c.emit(binaryOp(x.Op))
+		case *syntax.LogicalExpr:
+			end := c.newLabel()
+			switch x.Op {
+			case "&&":
+				c.emitJumpOp(opJumpIfFalseKeep, end)
+			case "||":
+				c.emitJumpOp(opJumpIfTrueKeep, end)
+			default:
+				c.emitJumpOp(opJumpIfNotNullishKeep, end)
+			}
+			c.expr(x.R)
+			c.bind(end)
+		}
+	}
 }
 
 // ---- assignment ----
@@ -544,6 +569,16 @@ func (c *compiler) assignExpr(x *syntax.AssignExpr, keep bool) {
 	if x.Op == "=" {
 		switch t := x.Target.(type) {
 		case *syntax.Identifier:
+			if c.isDynamicName(t.Name) {
+				c.emit(opResolveName, c.name(t.Name))
+				c.exprNamed(x.Value, t.Name)
+				c.markPos(x.Start)
+				c.emit(opPutRef, c.name(t.Name), c.strictArg())
+				if !keep {
+					c.emit(opPop)
+				}
+				return
+			}
 			c.exprNamed(x.Value, t.Name)
 			if keep {
 				c.emit(opDup)
@@ -607,6 +642,29 @@ func (c *compiler) assignExpr(x *syntax.AssignExpr, keep bool) {
 	}
 	switch t := x.Target.(type) {
 	case *syntax.Identifier:
+		if c.isDynamicName(t.Name) {
+			c.emit(opResolveName, c.name(t.Name))
+			c.emit(opGetRef, c.name(t.Name))
+			if logical {
+				end := c.newLabel()
+				done := c.newLabel()
+				c.emitJumpOp(jumpOp(), end)
+				c.exprNamed(x.Value, t.Name)
+				c.markPos(x.Start)
+				c.emit(opPutRef, c.name(t.Name), c.strictArg())
+				c.jump(done)
+				c.bind(end)
+				c.emit(opSwap)
+				c.emit(opPop)
+				c.bind(done)
+			} else {
+				c.expr(x.Value)
+				c.markPos(x.Start)
+				c.emit(binop)
+				c.emit(opPutRef, c.name(t.Name), c.strictArg())
+			}
+			break
+		}
 		c.loadName(t.Name, x.Start)
 		if logical {
 			end := c.newLabel()
@@ -631,7 +689,7 @@ func (c *compiler) assignExpr(x *syntax.AssignExpr, keep bool) {
 			c.emit(opGetPrivate)
 		} else if t.Computed {
 			c.expr(t.Property)
-			c.emit(opToPropertyKey)
+			c.emit(opToPropertyKeyObj)
 			c.emit(opDup2)
 			c.emit(opGetElem)
 		} else {
@@ -708,6 +766,24 @@ func (c *compiler) updateExpr(x *syntax.UpdateExpr) {
 	}
 	switch t := x.X.(type) {
 	case *syntax.Identifier:
+		if c.isDynamicName(t.Name) {
+			c.emit(opResolveName, c.name(t.Name))
+			c.emit(opGetRef, c.name(t.Name))
+			if x.Prefix {
+				c.emit(op)
+			} else {
+				c.emit(opToNumeric)
+				c.emit(opDup)
+				c.emit(opRot3)
+				c.emit(op)
+			}
+			c.markPos(x.Start)
+			c.emit(opPutRef, c.name(t.Name), c.strictArg())
+			if !x.Prefix {
+				c.emit(opPop)
+			}
+			return
+		}
 		c.loadName(t.Name, x.Start)
 		if x.Prefix {
 			c.emit(op)
@@ -727,7 +803,7 @@ func (c *compiler) updateExpr(x *syntax.UpdateExpr) {
 			c.emit(opGetPrivate)
 		} else if t.Computed {
 			c.expr(t.Property)
-			c.emit(opToPropertyKey)
+			c.emit(opToPropertyKeyObj)
 			c.emit(opDup2)
 			c.emit(opGetElem)
 		} else {

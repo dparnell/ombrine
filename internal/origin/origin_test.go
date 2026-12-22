@@ -1,0 +1,65 @@
+package origin
+
+import (
+	"net/url"
+	"testing"
+)
+
+func mustParse(t *testing.T, s string) *url.URL {
+	u, err := url.Parse(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
+}
+
+func TestTupleOrigins(t *testing.T) {
+	a := FromURL(mustParse(t, "https://Example.com:443/a?b"))
+	b := FromURL(mustParse(t, "https://example.com/c"))
+	if !a.SameOrigin(b) || a.Serialize() != "https://example.com" || a.Key() != b.Key() {
+		t.Errorf("default port / case: %q %q", a.Serialize(), b.Serialize())
+	}
+	for _, other := range []string{"http://example.com/", "https://example.com:8443/", "https://sub.example.com/"} {
+		if a.SameOrigin(FromURL(mustParse(t, other))) {
+			t.Errorf("%s same-origin with https://example.com", other)
+		}
+	}
+	if s := FromURL(mustParse(t, "http://[::1]:8080/")).Serialize(); s != "http://[::1]:8080" {
+		t.Errorf("IPv6 serialization %q", s)
+	}
+	blob := FromURL(mustParse(t, "blob:https://example.com/uuid"))
+	if !blob.SameOrigin(a) {
+		t.Errorf("blob: URL does not have its creator's origin")
+	}
+}
+
+func TestOpaqueOrigins(t *testing.T) {
+	d := mustParse(t, "data:text/html,x")
+	o1, o2 := FromURL(d), FromURL(d)
+	if !o1.IsOpaque() || o1.SameOrigin(o2) || o1.Key() == o2.Key() {
+		t.Errorf("two data: documents share an origin")
+	}
+	if !o1.SameOrigin(o1) || o1.Serialize() != "null" || o2.Serialize() != "null" {
+		t.Errorf("opaque origin identity/serialization")
+	}
+	inherited := o1 // about:blank inheriting o1
+	if !inherited.SameOriginDomain(o1) {
+		t.Errorf("inherited opaque origin differs")
+	}
+	var zero Origin
+	if zero.SameOrigin(zero) || !zero.IsOpaque() || zero.SameOrigin(o1) {
+		t.Errorf("zero origin must match nothing")
+	}
+	if SameOriginURL(o1, d) {
+		t.Errorf("opaque origin same-origin with a data: URL")
+	}
+	for _, s := range []string{"about:blank", "javascript:1", "blob:null/uuid", "foo:bar"} {
+		if !FromURL(mustParse(t, s)).IsOpaque() {
+			t.Errorf("%s has a tuple origin", s)
+		}
+	}
+	f1, f2 := FromURL(mustParse(t, "file:///a.html")), FromURL(mustParse(t, "file:///b/c.html"))
+	if !f1.SameOrigin(f2) || f1.IsOpaque() || f1.Serialize() != "null" || f1.SameOrigin(o1) {
+		t.Errorf("file: origin")
+	}
+}

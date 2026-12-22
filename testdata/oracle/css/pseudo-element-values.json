@@ -1,0 +1,25 @@
+{
+  "title": "getComputedStyle with a pseudo-element",
+  "probes": [
+    {
+      "css": "#a",
+      "pseudo": "::before",
+      "prop": "content"
+    },
+    {
+      "css": "#a",
+      "pseudo": "::before",
+      "prop": "color"
+    },
+    {
+      "css": "#a",
+      "pseudo": "::before",
+      "prop": "display"
+    },
+    {
+      "css": "#a",
+      "pseudo": "::after",
+      "prop": "content"
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "title": "optional chaining and logical assignment",
+  "probes": [
+    {
+      "js": "(function(){var o={a:{b:null,f:function(){return 7}}};var n=null;var z=0;z||=5;var w=null;w??=6;var e=1;e&&=2;return [o?.a?.b?.c,o.a.f?.(),n?.x.y.z,o.a.b??'d',0??1,''||'e',z,w,e];})()"
+    }
+  ]
+}

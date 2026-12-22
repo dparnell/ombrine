@@ -1,0 +1,29 @@
+{
+  "title": "structural pseudo-classes incl. of S",
+  "probes": [
+    {
+      "css": "#a",
+      "prop": "color"
+    },
+    {
+      "css": "#b",
+      "prop": "color"
+    },
+    {
+      "css": "#c",
+      "prop": "color"
+    },
+    {
+      "css": "#d",
+      "prop": "color"
+    },
+    {
+      "css": "#a",
+      "prop": "background-color"
+    },
+    {
+      "css": "#d",
+      "prop": "outline-color"
+    }
+  ]
+}

@@ -10,6 +10,7 @@ import (
 	"browser/dom"
 	"browser/gfx"
 	"browser/internal/geom"
+	"browser/internal/origin"
 	"browser/netload"
 	"browser/platform"
 )
@@ -54,6 +55,22 @@ func parseSandbox(el *dom.Node) sandboxFlags {
 		}
 	}
 	return f
+}
+
+// inheritSandbox combines the active sandboxing flags of a parent
+// document with a nested frame's own sandbox attribute: the nested
+// document is at least as restricted as its parent.
+func inheritSandbox(parent, own sandboxFlags) sandboxFlags {
+	if !own.on {
+		return parent
+	}
+	return sandboxFlags{
+		on:         true,
+		scripts:    parent.scripts && own.scripts,
+		sameOrigin: parent.sameOrigin && own.sameOrigin,
+		forms:      parent.forms && own.forms,
+		top:        parent.top && own.top,
+	}
 }
 
 // frameNav is a pending navigation of a frame element.
@@ -113,29 +130,20 @@ func (ds *docState) childFrames() []*docState {
 
 func (p *Page) frameCount() int { return len(p.allDocs()) - 1 }
 
-// origin returns the serialized origin of the document.
-func (ds *docState) origin() string {
-	if ds.originStr != "" {
-		return ds.originStr
-	}
-	return netload.Origin(ds.url)
-}
+// origin returns the serialized effective origin of the document.
+func (ds *docState) origin() string { return ds.org.Serialize() }
 
-// originKey identifies the origin for same-origin checks (opaque origins
-// are unique per document).
-func (ds *docState) originKey() string {
-	if ds.opaque {
-		return "opaque:" + itoa(int(ds.gen))
-	}
-	return ds.origin()
-}
+// originKey identifies the effective origin for same-origin checks
+// (opaque origins have unique keys; inherited origins share the key).
+func (ds *docState) originKey() string { return ds.org.Key() }
 
-// sameOrigin reports whether two documents may access each other.
+// sameOriginDocs reports whether two documents may access each other
+// (same origin-domain; document.domain is not supported).
 func sameOriginDocs(a, b *docState) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return a.originKey() == b.originKey()
+	return a.org.SameOriginDomain(b.org)
 }
 
 // ---------------------------------------------------------------------------
@@ -195,7 +203,7 @@ func (ds *docState) frameNavigateFromAttrs(el *dom.Node, initial bool) {
 	}
 	if el.IsHTMLElement("iframe") {
 		if s, ok := el.GetAttribute("srcdoc"); ok {
-			ds.navigateFrame(el, navRequest{url: "about:srcdoc", srcdoc: &s})
+			ds.navigateFrame(el, navRequest{url: "about:srcdoc", srcdoc: &s, initiator: ds.url, source: ds})
 			return
 		}
 	}
@@ -212,7 +220,7 @@ func (ds *docState) frameNavigateFromAttrs(el *dom.Node, initial bool) {
 	if err != nil {
 		return
 	}
-	ds.navigateFrame(el, navRequest{url: u.String(), initiator: ds.url})
+	ds.navigateFrame(el, navRequest{url: u.String(), initiator: ds.url, source: ds})
 }
 
 // navigate starts a navigation of ds's browsing context: the page's for a
@@ -249,10 +257,21 @@ func (ds *docState) navigateFrame(el *dom.Node, req navRequest) {
 		if err != nil {
 			return
 		}
+		if err := navigationAllowed(req.initiator, u, false); err != nil {
+			ds.p.console("error", err.Error()+": "+redactURL(u))
+			return
+		}
 	}
 	switch u.Scheme {
 	case "javascript":
+		// only an initiator that is same origin-domain with the frame's
+		// active document may run script in it (iframe src=javascript:
+		// from the parent of an initial about:blank frame qualifies)
 		if child.scripting {
+			if !jsURLAllowed(req, child) {
+				ds.p.console("error", "Unsafe attempt to run a javascript: URL in a frame of another origin was blocked")
+				return
+			}
 			src, _ := url.PathUnescape(strings.TrimPrefix(u.String(), "javascript:"))
 			child.runScript(nil, src, "javascript:", false)
 		}
@@ -335,7 +354,13 @@ func (ds *docState) commitFrame(el *dom.Node, nav *frameNav, sb sandboxFlags, re
 		old.blockingParent = false
 		ds.removeBlocker()
 	}
-	child := ds.p.newChildDoc(u, ds, el, sb)
+	// about:srcdoc inherits the parent's origin, about:blank the
+	// initiator's; failed loads get an opaque origin
+	creator := ds
+	if req.srcdoc == nil && req.source != nil {
+		creator = req.source
+	}
+	child := ds.p.newDocIn(u, ds, el, sb, creator, err != nil)
 	child.blockingParent = nav.blocking
 	ds.frames[el] = child
 	if focused {
@@ -366,9 +391,8 @@ func frameAllowed(resp *netload.Response, parent *docState, u *url.URL) bool {
 		return true
 	}
 	sameAsAll := func() bool {
-		o := netload.Origin(u)
 		for a := parent; a != nil; a = a.parent {
-			if a.origin() != o {
+			if !origin.SameOriginURL(a.org, u) {
 				return false
 			}
 		}

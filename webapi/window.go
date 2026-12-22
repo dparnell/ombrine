@@ -512,6 +512,11 @@ func (w *Window) reportException(err error) {
 	ev.IsTrusted = true
 	ev.TimeStamp = w.nowMS()
 	ev.Detail = &EventData{Message: msg, Filename: file, Lineno: line, Colno: col, Values: map[string]js.Value{"error": val}}
+	if w.mutedScript(file) {
+		// muted errors: a cross-origin classic script fetched without CORS
+		// must not leak its contents through window.onerror
+		ev.Detail = &EventData{Message: "Script error.", Values: map[string]js.Value{"error": js.Null}}
+	}
 	notCanceled := dom.DispatchTo(w, ev, w.invoke)
 	w.reportingError = false
 	if notCanceled {
@@ -583,13 +588,9 @@ func (w *Window) resolveURL(ref string) (*url.URL, error) {
 	return netload.Resolve(w.baseURL(), ref)
 }
 
-// origin is the serialized origin of the document.
-func (w *Window) origin() string {
-	if w.fr != nil && w.fr.origin != "" {
-		return w.fr.origin
-	}
-	return netload.Origin(w.docURL())
-}
+// origin is the serialized effective origin of the document ("null" for
+// opaque origins). Use effOrigin for security decisions.
+func (w *Window) origin() string { return w.effOrigin().Serialize() }
 
 // ---------------------------------------------------------------------------
 // Modules
@@ -616,23 +617,7 @@ func (m *moduleLoader) ResolveModule(spec, referrer string) (string, error) {
 	return norm, nil
 }
 
-func (m *moduleLoader) LoadModule(u string) (string, error) {
-	pu, err := netload.ParseURL(u)
-	if err != nil {
-		return "", err
-	}
-	ld := m.w.host.Loader()
-	if ld == nil {
-		return "", fmt.Errorf("no loader")
-	}
-	ctx, cancel := context.WithTimeout(m.w.ctx, 30*time.Second)
-	defer cancel()
-	resp, err := ld.Fetch(ctx, netload.Request{URL: pu, Dest: netload.DestScript, Initiator: m.w.docURL()})
-	if err != nil {
-		return "", err
-	}
-	if !resp.OK() {
-		return "", fmt.Errorf("module %s: HTTP %d", u, resp.Status)
-	}
-	return resp.Text()
-}
+// LoadModule fetches a module of the graph (static import, dynamic
+// import(), import-map target) in CORS mode with the strict MIME type
+// check (security.go).
+func (m *moduleLoader) LoadModule(u string) (string, error) { return m.w.loadModuleSource(u) }

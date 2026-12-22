@@ -6,7 +6,9 @@ import (
 	"time"
 
 	"browser/dom"
+	"browser/internal/secfetch"
 	"browser/netload"
+	"browser/webapi"
 )
 
 const (
@@ -22,6 +24,7 @@ type pendingScript struct {
 	url    string
 	module bool
 	done   bool
+	prov   *fetchProv // CORS-mode fetch (modules, crossorigin); nil: no-cors
 }
 
 // fetchSub fetches a subresource of the document, counting it against the
@@ -35,6 +38,12 @@ func (ds *docState) fetchSub(u *url.URL, dest netload.Destination) *future {
 	if ds.resCount >= maxResourcesPerDoc || ds.resBytes >= maxBytesPerDoc {
 		f := newFuture(key)
 		f.resolve(nil, errResourceLimit)
+		return f
+	}
+	if err := subresourceAllowed(ds.policyURL(), u); err != nil {
+		f := newFuture(key)
+		f.resolve(nil, err)
+		ds.p.console("error", err.Error()+": "+redactURL(u))
 		return f
 	}
 	ds.resCount++
@@ -87,8 +96,11 @@ func (ds *docState) preloadScan(src string) {
 				continue
 			}
 			t := attrIn(otag, tag, "type")
-			if t != "" && !isJSType(t) && !strings.EqualFold(t, "module") {
-				continue
+			if t != "" && !isJSType(t) {
+				continue // modules are fetched in CORS mode, not preloaded
+			}
+			if strings.Contains(tag, "crossorigin") {
+				continue // CORS-mode fetch: a no-cors preload must not be reused
 			}
 			if strings.Contains(tag, "nomodule") {
 				continue
@@ -101,6 +113,9 @@ func (ds *docState) preloadScan(src string) {
 			}
 			href = attrIn(otag, tag, "href")
 			dest = netload.DestStyle
+			if strings.Contains(tag, "crossorigin") {
+				continue
+			}
 		case strings.HasPrefix(tag, "!--"):
 			if c := strings.Index(lower[pos:], "-->"); c >= 0 {
 				pos += c
@@ -114,6 +129,9 @@ func (ds *docState) preloadScan(src string) {
 		}
 		u, err := netload.Resolve(base, htmlUnescapeAttr(href))
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "file" && u.Scheme != "data") {
+			continue
+		}
+		if subresourceAllowed(ds.policyURL(), u) != nil {
 			continue
 		}
 		key := u.String()
@@ -313,8 +331,18 @@ func (ds *docState) prepareScript(el *dom.Node, parserInserted bool) {
 		ds.post("dom-manipulation", func() { ds.fireSimple(el, "error") })
 		return
 	}
-	fut := ds.fetchSub(u, netload.DestScript)
-	ps := &pendingScript{el: el, fut: fut, url: u.String(), module: module}
+	// module scripts and <script crossorigin> are fetched in CORS mode
+	// (modules default to anonymous); classic scripts use no-cors and are
+	// muted when cross-origin
+	var fut *future
+	var prov *fetchProv
+	if cors := webapi.CrossOriginSetting(el); module || cors != webapi.CORSNone {
+		prov = &fetchProv{}
+		fut = ds.fetchCORS(u, netload.DestScript, cors, prov)
+	} else {
+		fut = ds.fetchSub(u, netload.DestScript)
+	}
+	ps := &pendingScript{el: el, fut: fut, url: u.String(), module: module, prov: prov}
 	switch {
 	case parserInserted && !async && (deferAttr || module):
 		ds.deferred = append(ds.deferred, ps)
@@ -351,17 +379,44 @@ func (ds *docState) execFetched(ps *pendingScript) {
 		return
 	}
 	ds.accountBytes(resp)
+	if ps.module && !secfetch.ScriptMIMEOK(resp) {
+		// strict MIME type checking for module scripts
+		ds.p.console("error", "Failed to load module script "+redactURL(resp.URL)+": the server responded with a non-JavaScript MIME type of \""+resp.Header.Get("Content-Type")+"\"")
+		ds.fireSimple(ps.el, "error")
+		return
+	}
 	src, derr := netload.DecodeText(resp.Body, resp.Charset)
 	if derr != nil {
 		src = netload.DecodeUTF8(resp.Body)
 	}
-	ds.runScript(ps.el, src, resp.URL.String(), ps.module)
+	muted := false
+	if !ps.module {
+		if ps.prov != nil {
+			muted = ps.prov.tainting == secfetch.Opaque
+		} else {
+			muted = !ds.noCORSClean(resp)
+		}
+	}
+	ds.runScriptMuted(ps.el, src, resp.URL.String(), ps.module, muted)
 	ds.fireSimple(ps.el, "load")
 }
 
 // runScript executes JS. Nested executions (a script inserting an inline
 // script) skip the microtask checkpoint, as the spec requires.
 func (ds *docState) runScript(el *dom.Node, src, url string, module bool) {
+	ds.runScriptMuted(el, src, url, module, false)
+}
+
+// mutedRunner is implemented by script windows that support muted errors
+// (webapi.Window.ExecuteClassicScript).
+type mutedRunner interface {
+	ExecuteClassicScript(el *dom.Node, src, url string, muted bool)
+}
+
+// runScriptMuted is runScript for a classic script whose errors are muted
+// (a cross-origin script fetched without CORS: window.onerror sees only
+// "Script error.").
+func (ds *docState) runScriptMuted(el *dom.Node, src, url string, module, muted bool) {
 	if ds.unloaded || !ds.scripting {
 		return
 	}
@@ -372,7 +427,9 @@ func (ds *docState) runScript(el *dom.Node, src, url string, module bool) {
 	ds.parsing = false
 	ds.scriptDepth++
 	ds.p.safely("script", func() {
-		if module {
+		if mr, ok := ds.win.(mutedRunner); ok && muted && !module {
+			mr.ExecuteClassicScript(el, src, url, true)
+		} else if module {
 			ds.win.ExecuteModule(el, src, url)
 		} else {
 			ds.win.ExecuteScript(el, src, url)

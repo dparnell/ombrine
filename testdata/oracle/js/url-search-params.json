@@ -1,0 +1,8 @@
+{
+  "title": "URLSearchParams",
+  "probes": [
+    {
+      "js": "(function(){var p=new URLSearchParams('a=1&b=2&a=3&c=%26');p.sort();p.delete('b');return [p.toString(),p.getAll('a'),p.get('c'),p.has('b'),Array.from(new URLSearchParams({x:'1 2',y:'é'})).join('|'),new URLSearchParams({x:'1 2',y:'é'}).toString()];})()"
+    }
+  ]
+}

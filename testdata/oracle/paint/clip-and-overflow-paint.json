@@ -1,0 +1,14 @@
+{
+  "title": "overflow clipping with border-radius and clip-path",
+  "probes": [
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        220,
+        150
+      ]
+    }
+  ]
+}

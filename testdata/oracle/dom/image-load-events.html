@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>image-load-events</title>
+<style>
+html,body{margin:0}body{font:16px/20px "DejaVu Sans",sans-serif;color:#000;background:#fff}
+</style></head>
+<body>
+<script>window.ev=[];</script><img id=a src="../paint/res-quad.png" onload="ev.push('load:'+this.naturalWidth)"><img id=b src="missing.png" onerror="ev.push('error')">
+</body></html>

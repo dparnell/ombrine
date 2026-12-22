@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>history-location</title>
+<style>
+html,body{margin:0}body{font:16px/20px "DejaVu Sans",sans-serif;color:#000;background:#fff}
+</style></head>
+<body>
+<script>history.pushState({p:1},"","?q=2#h");window.st=[location.search,location.hash,history.state.p,history.length>=2];history.replaceState(null,"","/case/dom/other");window.st.push(location.pathname,history.state);</script>
+</body></html>

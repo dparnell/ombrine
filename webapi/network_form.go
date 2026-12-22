@@ -101,6 +101,9 @@ func (w *Window) FormEntryList(form, submitter *dom.Node) []FormEntry {
 		switch f.LocalName {
 		case "input", "button", "select", "textarea":
 		default:
+			if f.IsFormAssociatedCustom() && !f.IsDisabled() {
+				out = append(out, w.faceEntries(f)...)
+			}
 			continue // not submittable (fieldset, output, object, ...)
 		}
 		if hasDatalistAncestor(f) || f.IsDisabled() {

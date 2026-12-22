@@ -1,0 +1,13 @@
+{
+  "title": "custom property computed values are token streams",
+  "probes": [
+    {
+      "css": "#a",
+      "prop": "--x"
+    },
+    {
+      "css": "#a",
+      "prop": "--y"
+    }
+  ]
+}

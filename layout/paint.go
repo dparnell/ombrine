@@ -47,6 +47,12 @@ func (t *Tree) Paint(c *gfx.Canvas, dirty geom.Rect) {
 	if t == nil || c == nil || t.dl == nil {
 		return
 	}
+	t.paintRange(c, dirty, 0, len(t.dl.items))
+}
+
+// paintRange paints display items [lo, hi). The range must not split an
+// effect group (see layerSplit).
+func (t *Tree) paintRange(c *gfx.Canvas, dirty geom.Rect, lo, hi int) {
 	defer func() {
 		if r := recover(); r != nil {
 			// never let a painting bug take down the browser
@@ -63,7 +69,7 @@ func (t *Tree) Paint(c *gfx.Canvas, dirty geom.Rect) {
 	}
 	c.Save()
 	depth := c.SaveDepth()
-	items := t.dl.items
+	items := t.dl.items[lo:hi]
 	for i := range items {
 		it := &items[i]
 		switch it.kind {

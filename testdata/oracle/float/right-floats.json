@@ -1,0 +1,11 @@
+{
+  "title": "right floats stack from the right edge",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    }
+  ]
+}

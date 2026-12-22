@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>lifecycle-order</title>
+<style>
+html,body{margin:0}body{font:16px/20px "DejaVu Sans",sans-serif;color:#000;background:#fff}
+</style></head>
+<body>
+<script>window.log=[];document.addEventListener("readystatechange",function(){log.push("rs:"+document.readyState)});document.addEventListener("DOMContentLoaded",function(){log.push("dcl")});window.addEventListener("load",function(){log.push("load")});log.push("inline:"+document.readyState);</script>
+</body></html>

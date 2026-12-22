@@ -1,0 +1,8 @@
+{
+  "title": "live HTMLCollections/NodeLists vs static querySelectorAll",
+  "probes": [
+    {
+      "js": "(function(){var p=document.getElementById('p');var h=p.getElementsByTagName('i'),c=p.children,n=p.childNodes,s=p.querySelectorAll('i');p.appendChild(document.createElement('i'));p.appendChild(document.createTextNode('t'));return [h.length,c.length,n.length,s.length];})()"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "title": "horizontal padding/border/margin of inline boxes shift following content",
+  "tolerance": 1,
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    }
+  ]
+}

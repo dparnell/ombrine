@@ -150,6 +150,16 @@ type rareData struct {
 
 	// custom data for other packages, keyed by a string.
 	userData map[string]any
+
+	// shadow DOM (shadow.go)
+	shadowRoot   *Node       // element: attached shadow root
+	shadow       *ShadowRoot // shadow root node: its data
+	slot         *slotData   // slot element: assignment state
+	assignedSlot *Node       // slottable: assigned slot
+	manualSlot   *Node       // slottable: manual slot assignment
+
+	// custom elements
+	ce *ceData
 }
 
 func (n *Node) rareData() *rareData {
@@ -386,10 +396,16 @@ func (n *Node) Root() *Node {
 	return r
 }
 
-// IsConnected reports whether the node's root is a document.
+// IsConnected reports whether the node's shadow-including root is a document.
 func (n *Node) IsConnected() bool {
 	r := n.Root()
-	return r.Type == DocumentNode
+	if r.Type == DocumentNode {
+		return true
+	}
+	if r.rare != nil && r.rare.shadow != nil {
+		return n.ShadowIncludingRoot().Type == DocumentNode
+	}
+	return false
 }
 
 // FirstElementChild returns the first child element.
@@ -533,7 +549,7 @@ func (n *Node) Contains(other *Node) bool {
 // isHostIncludingInclusiveAncestorOf: like inclusive ancestor, but crossing
 // from a template contents fragment to its host template.
 func (n *Node) isHostIncludingInclusiveAncestorOf(other *Node) bool {
-	if n.FirstChild == nil && n.TemplateContent == nil {
+	if n.FirstChild == nil && n.TemplateContent == nil && (n.rare == nil || n.rare.shadowRoot == nil) {
 		return n == other // a leaf is nobody's ancestor (fast path)
 	}
 	for x := other; x != nil; {

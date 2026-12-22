@@ -54,6 +54,11 @@ type Tree struct {
 	// Selection, when set, is highlighted by Paint (::selection colors).
 	Selection *Selection
 
+	// tiled paint cache support (bands.go)
+	split       splitInfo
+	styleHashes map[*css.ComputedStyle]uint64
+	nonce       uint64
+
 	textMaps map[*Box]*textMap // text offset maps (selection queries)
 	order    map[*dom.Node]int // DOM preorder index (selection queries)
 	orderVer uint64

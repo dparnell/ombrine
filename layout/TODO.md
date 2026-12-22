@@ -252,6 +252,19 @@ Measured with `go test ./engine -run '^$' -bench 'Pipeline$' -benchtime 5x`
    (10%). `lctx.font` map lookups (fontKey struct hashing) show up at 1-2%.
    GC is ~25% of Layout CPU (292k allocations per layout).
 
+5. **Effect groups allocate a layer the size of the whole clip box**
+   (paint.go `push` → `gfx.Canvas.PushLayerWith`): every opacity < 1,
+   mix-blend-mode, isolation or clip-path group gets an offscreen layer
+   covering the current clip (the whole viewport), which `PopLayer` then
+   composites pixel by pixel, however small the element is. On the
+   engine's tile benchmark page (`BenchmarkScrollFrame/effects`: two
+   rotated translucent boxes, one multiply-blended box) a direct 1280x800
+   paint takes **73 ms, 15 MB** per frame, ~87% in
+   `compositeImage`/`blendBounded`. Clip the layer to the group's ink
+   bounds (device-aligned, grown for filters) before pushing it. The
+   engine's tile cache hides most of this while scrolling (5.7 ms per
+   frame), but every band repaint still pays it.
+
 ## Requests from svg
 
 **foreignObject rendering.** svg cannot import layout, so it calls hooks
@@ -366,3 +379,71 @@ these changes let layout use the new parts.
    itself. Do not replace a glyph's paint with the text color for emoji.
    Text-shadow and `color` only affect outline glyphs (and COLR
    foreground-color layers), as in browsers.
+
+## Oracle findings
+
+Differences from headless Chromium found by the differential harness
+(`go run ./cmd/oracle -filter <case>`; cases in `testdata/oracle/<case>.html`
++ `.json`, marked `known_failure` so a fix shows up as XPASS — then delete
+the `known_failure` line). Viewport 800x800, DPR 1, `layout.ScrollbarSize = 0`.
+Rects are border boxes `[x, y, w, h]` in document px, rounded.
+
+- **block/aspect-ratio** — `#c{float:left;height:50px;aspect-ratio:3}` (no
+  content): expected `[0,190,150,50]`, actual `[0,190,0,50]`. The
+  shrink-to-fit width of a float ignores aspect-ratio with a definite height.
+- **sites/video-grid** — grid items `.card{aspect-ratio:16/9}` in
+  `repeat(auto-fill,minmax(220px,1fr))` tracks: expected first card
+  `[24,24,243,136]` (stretched to the track, height from the ratio),
+  actual `[24,24,0,0]`; the grid is 64px tall instead of 337px.
+- **block/margin-collapse-empty-block** — `#a{height:10px}` then an empty
+  `#e{margin-top:20px;margin-bottom:35px}`: expected `#e` at y=30 (top
+  border edge = previous bottom + its own top margin, CSS2 §8.3.1), actual
+  y=45. Following content is placed correctly.
+- **hit/empty-and-margin-areas** — `<body><a href="/empty"></a><div
+  style="margin:20px;height:40px">`: an empty inline with no
+  padding/border should only produce a phantom line box, so the div's top
+  margin collapses through body. Expected body `[0,20,800,40]` and
+  elementFromPoint(5,5) = html; actual body `[0,0,800,80]`, hit = body.
+- **block/quirks-body-height** — quirks mode (no doctype),
+  `html,body{margin:0}#a{height:50%}`: expected `[0,0,800,400]` (body
+  fills the viewport in quirks mode), actual height 0.
+- **flex/absolute-child** — `display:flex;position:relative;width:300px;
+  height:50px;justify-content:center;align-items:center` with an
+  auto-offset `position:absolute` 10x10 child: expected static position
+  `[145,20]`, actual `[0,0]`.
+- **position/absolute-rtl** — `<div dir=rtl style="position:relative;
+  width:300px">` with an auto-offset absolute 40x10 child: expected
+  `[260,0,40,10]`, actual `[-40,0,40,10]` (static position must be at the
+  inline-start = right edge).
+- **sites/form-grid** — `grid-template-columns:120px 1fr;width:400px;
+  gap:8px 12px`, `<input>` items (no width): expected `[132,0,268,28]`
+  (justify-self:normal stretches non-replaced inputs), actual width 174
+  (the input's intrinsic width).
+- **hit/block-links** — `<a href="/two"><div style="width:100px;
+  height:30px"></div></a>` at y=60: `HitTest(10,70)` returns body instead
+  of the div and `LinkAt(10,70)`/`(150,70)` return nil instead of the `<a>`
+  (block-in-inline boxes are not hit-testable; Chromium also hits the
+  anonymous continuation area: `(150,70)` → `a#b`).
+- **Font metric rounding** (inline/strut-line-box, inline/image-baseline-gap,
+  inline/inline-block-shrink-to-fit, flex/inline-flex) — Blink rounds the
+  primary font's ascent and descent to whole pixels and floors the
+  half-leading; we keep them fractional. DejaVu Sans 16px with
+  line-height 20px: our baseline is at 15.54px (half-leading 0.6875 +
+  ascent 14.85), Chromium's at 15 (0 + 15). A 10x10 inline-block on that
+  line: expected `[0,5,10,10]`, actual `[0,6,10,10]`. DejaVu Sans Mono 20px
+  inline content area: 23.28px vs Chromium 24px (19+5). A 50px
+  inline-block line box: 54px vs 55px. Every text line is affected by up to 1px.
+- **overflow/overflow-clip-margin** — `overflow:clip;width:100px` with a
+  200px child: expected scrollWidth 200, actual 100 (ScrollInfo).
+- **overflow/text-overflow-ellipsis-size** — `width:100px;white-space:
+  nowrap;overflow:hidden;text-overflow:ellipsis` with 25 monospace chars at
+  20px: expected scrollWidth ≈301 (the same as without ellipsis, which we
+  get right), actual 100: the ellipsis truncation shrinks the scrollable
+  overflow.
+- **paint/hr-inset** — UA `<hr>` (1px inset border, computed colours equal
+  in both engines): painted top/bottom border rows are rgb(77,77,77) /
+  rgb(192,192,192), Chromium rgb(154,154,154) / rgb(238,238,238). Inset /
+  outset shading differs from Blink.
+- **paint/list-markers-hr** — `ul{font:16px/20px "DejaVu Sans"}`,
+  `li{height:20px}`: Chromium paints a 5x5 disc whose left edge is at
+  x=23 and a 5x5 square; ours paints the disc at x≈28 and an 8x9 square.

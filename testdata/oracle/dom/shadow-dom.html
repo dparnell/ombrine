@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>shadow-dom</title>
+<style>
+html,body{margin:0}body{font:16px/20px "DejaVu Sans",sans-serif;color:#000;background:#fff}
+</style></head>
+<body>
+<div id=h><span slot=s id=l>light</span></div><script>var r=document.getElementById("h").attachShadow({mode:"open"});r.innerHTML="<style>b{color:rgb(1,2,3)}</style><b id=sb>[<slot name=s></slot>]</b>";</script>
+</body></html>

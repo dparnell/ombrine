@@ -850,6 +850,8 @@ func (w *Window) formsResetControl(x *dom.Node) {
 		d := formsOutputDefault(x)
 		x.SetTextContent(d)
 		x.SetUserData(fkOutputDef, nil)
+	default:
+		w.faceReset(x)
 	}
 }
 
@@ -868,6 +870,12 @@ func (w *Window) formsEntryList(form, submitter *dom.Node) ([]FormEntry, bool) {
 	defer form.SetUserData(fkConstructing, nil)
 	var out []FormEntry
 	for _, x := range form.FormElements() {
+		if x.IsFormAssociatedCustom() {
+			if !formsHasDatalistAncestor(x) && !x.IsDisabled() {
+				out = append(out, w.faceEntries(x)...)
+			}
+			continue
+		}
 		if !formsIsSubmittable(x) || formsHasDatalistAncestor(x) || x.IsDisabled() {
 			continue
 		}
@@ -1055,7 +1063,7 @@ func (w *Window) formsSubmit(form, submitter *dom.Node, fromMethod bool) {
 		nu := *u
 		nu.RawQuery = q
 		nu.ForceQuery = q == ""
-		w.formsPlan(form, func() { w.navigate(&nu, false) })
+		w.formsPlan(form, func() { w.navigateTarget(&nu, target) })
 		return
 	}
 	var body []byte

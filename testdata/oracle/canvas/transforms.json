@@ -1,0 +1,14 @@
+{
+  "title": "translate/rotate/scale/setTransform",
+  "probes": [
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        200,
+        150
+      ]
+    }
+  ]
+}

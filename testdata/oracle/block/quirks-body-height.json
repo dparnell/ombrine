@@ -1,0 +1,12 @@
+{
+  "title": "quirks mode: percentage height of a body child resolves against the viewport",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "js": "document.compatMode"
+    }
+  ],
+  "known_failure": "layout: quirks mode percentage height of a body child resolves to 0 instead of 50% of the viewport (body/html fill-viewport quirk)"
+}

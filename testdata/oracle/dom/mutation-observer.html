@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>mutation-observer</title>
+<style>
+html,body{margin:0}body{font:16px/20px "DejaVu Sans",sans-serif;color:#000;background:#fff}
+</style></head>
+<body>
+<div id=a></div><script>window.mo=null;(function(){var a=document.getElementById("a"),log=[];new MutationObserver(function(rs){log.push(rs.map(function(r){return r.type+":"+(r.attributeName||r.addedNodes.length)}).join(","));window.mo=log.concat(["after:"+sync])}).observe(a,{attributes:true,childList:true});a.setAttribute("x","1");a.appendChild(document.createElement("i"));var sync=log.length;})();</script>
+</body></html>

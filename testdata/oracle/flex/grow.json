@@ -1,0 +1,17 @@
+{
+  "title": "flex-grow distributes free space",
+  "probes": [
+    {
+      "layout": "#f"
+    },
+    {
+      "layout": "#i1"
+    },
+    {
+      "layout": "#i2"
+    },
+    {
+      "layout": "#i3"
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "title": "BigInt and typed arrays",
+  "probes": [
+    {
+      "js": "(function(){var u=new Uint8Array([250,5]);u[0]+=10;var f=new Float32Array([0.1]);var dv=new DataView(new ArrayBuffer(4));dv.setUint16(0,258);return [String(2n**64n),typeof 1n,String(-7n/2n),u[0],f[0]===0.1,Array.from(new Uint8Array(dv.buffer)),new Int16Array([40000])[0],Array.from(new Uint8ClampedArray([300,-5,1.5]))];})()"
+    }
+  ]
+}

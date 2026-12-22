@@ -1,0 +1,15 @@
+{
+  "title": "synchronous and asynchronous XMLHttpRequest",
+  "wait": "window.asyncDone!==undefined",
+  "probes": [
+    {
+      "js": "window.sync"
+    },
+    {
+      "js": "window.asyncDone"
+    },
+    {
+      "js": "window.states.filter(function(s,i,a){return a.indexOf(s)===i})"
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "title": "Range boundaries, cloneContents and Selection",
+  "probes": [
+    {
+      "js": "(function(){var r=document.createRange();var p=document.getElementById('p');r.setStart(p.firstChild,2);r.setEnd(p.lastChild,3);var s=r.toString();var f=r.cloneContents();var sel=getSelection();sel.removeAllRanges();sel.addRange(r);return [s,f.childNodes.length,r.commonAncestorContainer.id,sel.toString(),sel.rangeCount];})()"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "title": "a BFC root sits beside a float; a normal block goes under it",
+  "probes": [
+    {
+      "layout": "#f"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#n"
+    }
+  ]
+}

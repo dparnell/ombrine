@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>draw-canvas-and-pattern</title>
+<style>
+html,body{margin:0}body{font:16px/20px "DejaVu Sans",sans-serif;color:#000;background:#fff}canvas{display:block}
+</style></head>
+<body>
+<canvas id=c width="200" height="150"></canvas><script>var c=document.getElementById("c"),x=c.getContext("2d");var o=document.createElement("canvas");o.width=20;o.height=20;var ox=o.getContext("2d");ox.fillStyle="#f00";ox.fillRect(0,0,10,10);ox.fillStyle="#00f";ox.fillRect(10,10,10,10);x.drawImage(o,10,10);x.drawImage(o,40,10,40,40);x.fillStyle=x.createPattern(o,"repeat");x.fillRect(100,10,90,60);x.imageSmoothingEnabled=false;x.drawImage(o,0,0,10,10,10,80,60,60);</script>
+</body></html>

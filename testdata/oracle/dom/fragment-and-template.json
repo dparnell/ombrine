@@ -1,0 +1,8 @@
+{
+  "title": "template content is inert; fragments empty on insertion",
+  "probes": [
+    {
+      "js": "(function(){var t=document.getElementById('t');var f=t.content.cloneNode(true);var n=f.childNodes.length;document.getElementById('d').appendChild(f);return [t.childNodes.length,t.content.querySelectorAll('p').length,n,f.childNodes.length,document.querySelectorAll('.x').length];})()"
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "title": "elementsFromPoint stacks topmost first",
+  "probes": [
+    {
+      "js": "document.elementsFromPoint(50,50).map(function(e){return e.id||e.tagName})"
+    }
+  ]
+}

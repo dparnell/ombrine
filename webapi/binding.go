@@ -84,10 +84,19 @@ func DOMErr(name, msg string) error { return &dom.DOMException{Name: name, Messa
 // wrapFn converts a Fn into a js.NativeFunc with panic recovery.
 func (w *Window) wrapFn(name string, fn Fn) js.NativeFunc {
 	return func(rt *js.Runtime, this js.Value, args []js.Value) (ret js.Value, err error) {
+		// [CEReactions]: every binding call gets its own element queue,
+		// whose reactions run when the call returns (customelements.go).
+		ce := w.ceActive()
+		if ce != nil {
+			ce.push()
+		}
 		defer func() {
 			if r := recover(); r != nil {
 				ret = js.Undefined
 				err = w.recovered(r, name)
+			}
+			if ce != nil {
+				ce.popInvoke()
 			}
 		}()
 		c := Call{W: w, RT: rt, This: this, Args: args, Name: name}

@@ -1,0 +1,18 @@
+{
+  "title": "auto-fit collapses empty tracks",
+  "source": "top-site reduction: facebook auto-fit reduction, rewritten",
+  "probes": [
+    {
+      "layout": "#g"
+    },
+    {
+      "layout": "#i1"
+    },
+    {
+      "layout": "#i2"
+    },
+    {
+      "layout": "#i3"
+    }
+  ]
+}

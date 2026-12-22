@@ -1,0 +1,8 @@
+{
+  "title": "JSON.parse with reviver and errors",
+  "probes": [
+    {
+      "js": "[JSON.parse('{\"a\":[1,2,{\"b\":null}],\"__proto__\":5}',function(k,v){return typeof v==='number'?v*10:v}),(function(){try{JSON.parse('{a:1}')}catch(e){return e.name}})(),JSON.parse(' \"\\\\u00e9\" '),JSON.parse('1e3')]"
+    }
+  ]
+}

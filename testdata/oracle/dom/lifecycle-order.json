@@ -1,0 +1,8 @@
+{
+  "title": "readystatechange, DOMContentLoaded and load order",
+  "probes": [
+    {
+      "js": "log"
+    }
+  ]
+}

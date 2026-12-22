@@ -113,6 +113,13 @@ type ParseOptions struct {
 	IframeSrcdoc bool
 	// Document, if non-nil, is the (empty) document to parse into.
 	Document *dom.Document
+	// NoDeclarativeShadowRoots disables declarative shadow roots
+	// (<template shadowrootmode>) when parsing a document; they are
+	// enabled by default, as for documents created by the HTML parser.
+	NoDeclarativeShadowRoots bool
+	// AllowDeclarativeShadowRoots enables declarative shadow roots in
+	// fragment parsing (setHTMLUnsafe); innerHTML leaves them disabled.
+	AllowDeclarativeShadowRoots bool
 }
 
 type insertionMode int
@@ -743,11 +750,17 @@ func (p *Parser) createElement(t *token, ns string, intendedParent *dom.Node) *d
 	if intendedParent != nil && intendedParent.OwnerDocument != nil {
 		doc = intendedParent.OwnerDocument
 	}
-	el := doc.NewElement(ns, t.name)
-	if len(t.attrs) > 0 {
-		attrs := make([]dom.Attr, len(t.attrs))
-		copy(attrs, t.attrs)
-		el.InitAttrs(attrs)
+	var el *dom.Node
+	if h, ok := doc.CustomElements.(dom.ParserCustomElementHooks); ok && !p.fragment && ns == dom.NamespaceHTML {
+		el = h.CreateElementForToken(doc, ns, t.name, t.attrs)
+	}
+	if el == nil {
+		el = doc.NewElement(ns, t.name)
+		if len(t.attrs) > 0 {
+			attrs := make([]dom.Attr, len(t.attrs))
+			copy(attrs, t.attrs)
+			el.InitAttrs(attrs)
+		}
 	}
 	if ns == dom.NamespaceHTML {
 		switch t.name {
@@ -771,6 +784,14 @@ func insertAt(parent, before, node *dom.Node) {
 	}
 	if before != nil && before.Parent != parent {
 		before = nil
+	}
+	if node.Type == dom.ElementNode && node.OwnerDocument != nil {
+		if h, ok := node.OwnerDocument.CustomElements.(dom.ParserCustomElementHooks); ok {
+			pushed := h.BeforeParserInsert()
+			parent.InsertBefore(node, before)
+			h.AfterParserInsert(pushed)
+			return
+		}
 	}
 	parent.InsertBefore(node, before)
 }

@@ -319,6 +319,9 @@ func (n *Node) InitAttrs(attrs []Attr) {
 	for _, a := range attrs {
 		if a.Namespace == "" {
 			n.attributeChanged(a.Name, "", a.Value, false)
+			if a.Name == "is" && n.Namespace == NamespaceHTML && n.CEState() == CEUncustomized {
+				n.SetIsValue(a.Value)
+			}
 		}
 	}
 }
@@ -339,6 +342,7 @@ func (n *Node) changeAttr(i int, value string) {
 	a.Value = value
 	n.OwnerDocument.bump()
 	n.attributeChanged(name, ns, value, false)
+	n.ceAttributeChanged(name, ns, old, true, value, true)
 	n.OwnerDocument.queueAttr(n, name, ns, old, true)
 }
 
@@ -346,6 +350,7 @@ func (n *Node) appendAttr(a Attr) {
 	n.Attrs = append(n.Attrs, a)
 	n.OwnerDocument.bump()
 	n.attributeChanged(a.Name, a.Namespace, a.Value, false)
+	n.ceAttributeChanged(a.Name, a.Namespace, "", false, a.Value, true)
 	n.OwnerDocument.queueAttr(n, a.Name, a.Namespace, "", false)
 }
 
@@ -354,7 +359,19 @@ func (n *Node) removeAttrAt(i int) {
 	n.Attrs = append(n.Attrs[:i:i], n.Attrs[i+1:]...)
 	n.OwnerDocument.bump()
 	n.attributeChanged(a.Name, a.Namespace, "", true)
+	n.ceAttributeChanged(a.Name, a.Namespace, a.Value, true, "", false)
 	n.OwnerDocument.queueAttr(n, a.Name, a.Namespace, a.Value, true)
+}
+
+// ceAttributeChanged tells the custom element hooks about an attribute
+// change of a custom element.
+func (n *Node) ceAttributeChanged(local, ns, old string, hadOld bool, value string, hasNew bool) {
+	if n.rare == nil || n.rare.ce == nil || n.rare.ce.state != CECustom {
+		return
+	}
+	if h := ceHooks(n, n.OwnerDocument); h != nil {
+		h.AttributeChanged(n, local, ns, old, hadOld, value, hasNew)
+	}
 }
 
 // attributeChanged runs the "attribute change steps".
@@ -366,6 +383,12 @@ func (n *Node) attributeChanged(local, ns, value string, removed bool) {
 	case "class":
 		if n.rare != nil {
 			n.rare.classValid = false
+		}
+	case "slot":
+		n.slotAttributeChanged(local)
+	case "name":
+		if n.LocalName == "slot" && n.Namespace == NamespaceHTML {
+			n.slotAttributeChanged(local)
 		}
 	}
 	if n.Namespace != NamespaceHTML {

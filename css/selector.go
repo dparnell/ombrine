@@ -72,6 +72,27 @@ type Element interface {
 	Lang() string
 }
 
+// ShadowElement is implemented by Elements that take part in shadow trees
+// (style's dom adapter). The Engine uses it to scope author rules to tree
+// scopes and to apply :host, ::slotted() and ::part() rules.
+type ShadowElement interface {
+	Element
+	// TreeScope returns an opaque comparable key of the shadow tree the
+	// element is in, or nil (untyped) for the document tree.
+	TreeScope() any
+	// ScopeHost returns the host of the element's shadow tree (nil in the
+	// document tree).
+	ScopeHost() Element
+	// ShadowScope returns the key of the element's own shadow root, or nil
+	// if the element is not a shadow host.
+	ShadowScope() any
+	// AssignedSlot returns the slot the element is assigned to, or nil.
+	AssignedSlot() Element
+}
+
+// CustomStateElement may be implemented to support :state().
+type CustomStateElement interface{ HasCustomState(name string) bool }
+
 // DirElement may be implemented by an Element to answer :dir() (returns
 // "ltr" or "rtl"). Otherwise the dir attribute of ancestors is consulted.
 type DirElement interface{ Dir() string }
@@ -224,8 +245,11 @@ const (
 	pcLang
 	pcDir
 	pcScope
-	pcHost // never matches (no shadow DOM)
+	pcHost        // :host
 	pcBlank
+	pcHostFn      // :host(<compound>)
+	pcHostContext // :host-context(<compound>)
+	pcCustomState // :state(<ident>)
 )
 
 var simpleStatePseudo = map[string]ElementState{
@@ -283,7 +307,20 @@ type Selector struct {
 	PseudoElement PseudoElement
 	relative      bool // :has() argument: leftmost compound is the anchor
 	hasNesting    bool
+
+	// Slotted is the argument of a ::slotted() pseudo-element (one
+	// compound selector per entry); the compounds then describe the slot.
+	Slotted SelectorList
+	// Parts holds the names of a ::part() pseudo-element; the compounds
+	// then describe the shadow host.
+	Parts []string
+	// PartSimples are pseudo-classes written after ::part(); they apply
+	// to the part element.
+	PartSimples []simple
 }
+
+// IsShadowPseudo reports whether the selector uses ::slotted() or ::part().
+func (s *Selector) IsShadowPseudo() bool { return s.Slotted != nil || s.Parts != nil }
 
 // SelectorList is a comma-separated list of complex selectors.
 type SelectorList []*Selector
@@ -428,7 +465,7 @@ func (sp *selParser) complex(relative bool) (*Selector, error) {
 			}
 			return nil, ErrInvalidSelector
 		}
-		if sel.PseudoElement != PseudoNone {
+		if sel.PseudoElement != PseudoNone || sel.IsShadowPseudo() {
 			return nil, ErrInvalidSelector // nothing may follow a pseudo-element
 		}
 		combs = append(combs, comb)
@@ -497,14 +534,14 @@ func (sp *selParser) compound(sel *Selector) (compound, PseudoElement, error) {
 			if !cv.HashID {
 				return c, pe, ErrInvalidSelector
 			}
-			if pe != PseudoNone {
+			if pe != PseudoNone || sel.IsShadowPseudo() {
 				return c, pe, ErrInvalidSelector
 			}
 			sp.pos++
 			c.simples = append(c.simples, simple{kind: skID, name: cv.Value})
 			continue
 		case cv.Delim('.'):
-			if pe != PseudoNone {
+			if pe != PseudoNone || sel.IsShadowPseudo() {
 				return c, pe, ErrInvalidSelector
 			}
 			sp.pos++
@@ -516,7 +553,7 @@ func (sp *selParser) compound(sel *Selector) (compound, PseudoElement, error) {
 			c.simples = append(c.simples, simple{kind: skClass, name: n.Value})
 			continue
 		case cv.Type == LeftBracketToken:
-			if pe != PseudoNone {
+			if pe != PseudoNone || sel.IsShadowPseudo() {
 				return c, pe, ErrInvalidSelector
 			}
 			sp.pos++
@@ -549,6 +586,39 @@ func (sp *selParser) compound(sel *Selector) (compound, PseudoElement, error) {
 					return c, pe, ErrInvalidSelector
 				}
 				sp.pos++
+				if n.Type == FunctionToken && !sel.IsShadowPseudo() {
+					switch asciiLower(n.Value) {
+					case "slotted":
+						sub := sp.subParser()
+						list, err := sub.list(trimWS(n.Children), false, false)
+						if err != nil || len(list) != 1 {
+							return c, pe, ErrInvalidSelector
+						}
+						for _, x := range list {
+							if len(x.compounds) != 1 || x.PseudoElement != PseudoNone || x.IsShadowPseudo() {
+								return c, pe, ErrInvalidSelector
+							}
+						}
+						sel.Slotted = list
+						continue
+					case "part":
+						var names []string
+						for _, a := range n.Children {
+							switch a.Type {
+							case WhitespaceToken:
+							case IdentToken:
+								names = append(names, a.Value)
+							default:
+								return c, pe, ErrInvalidSelector
+							}
+						}
+						if len(names) == 0 {
+							return c, pe, ErrInvalidSelector
+						}
+						sel.Parts = names
+						continue
+					}
+				}
 				if n.Type == IdentToken {
 					name := asciiLower(n.Value)
 					if p, ok := pseudoElementNames[name]; ok {
@@ -563,7 +633,7 @@ func (sp *selParser) compound(sel *Selector) (compound, PseudoElement, error) {
 				if n.Type == FunctionToken {
 					name := asciiLower(n.Value)
 					switch name {
-					case "part", "slotted", "highlight", "cue", "view-transition-group", "view-transition-image-pair", "view-transition-old", "view-transition-new":
+					case "highlight", "cue", "view-transition-group", "view-transition-image-pair", "view-transition-old", "view-transition-new":
 						pe = PseudoUnsupported
 						continue
 					}
@@ -582,32 +652,49 @@ func (sp *selParser) compound(sel *Selector) (compound, PseudoElement, error) {
 					pe = pseudoElementNames[name]
 					continue
 				}
-				if pe != PseudoNone {
+				if pe != PseudoNone || sel.IsShadowPseudo() {
 					// only user-action pseudo-classes may follow a pseudo-element
 					switch name {
 					case "hover", "active", "focus", "focus-visible", "focus-within":
 					default:
-						return c, pe, ErrInvalidSelector
+						if pe != PseudoNone || sel.Slotted != nil {
+							return c, pe, ErrInvalidSelector
+						}
 					}
 				}
 				if st, ok := simpleStatePseudo[name]; ok {
-					c.simples = append(c.simples, simple{kind: skPseudoClass, pc: pcState, state: st, name: name})
+					x := simple{kind: skPseudoClass, pc: pcState, state: st, name: name}
+					if sel.Parts != nil && pe == PseudoNone {
+						sel.PartSimples = append(sel.PartSimples, x)
+						continue
+					}
+					c.simples = append(c.simples, x)
 					continue
 				}
 				if pc, ok := simplePseudo[name]; ok {
+					if sel.Parts != nil {
+						return c, pe, ErrInvalidSelector
+					}
 					c.simples = append(c.simples, simple{kind: skPseudoClass, pc: pc, name: name})
 					continue
 				}
 				return c, pe, ErrInvalidSelector
 			}
 			if n.Type == FunctionToken {
-				if pe != PseudoNone {
+				if pe != PseudoNone || sel.Slotted != nil {
 					return c, pe, ErrInvalidSelector
 				}
 				sp.pos++
 				s, err := sp.functionalPseudo(n)
 				if err != nil {
 					return c, pe, err
+				}
+				if sel.Parts != nil {
+					if s.pc != pcCustomState && s.pc != pcNot && s.pc != pcIs && s.pc != pcWhere {
+						return c, pe, ErrInvalidSelector
+					}
+					sel.PartSimples = append(sel.PartSimples, s)
+					continue
 				}
 				c.simples = append(c.simples, s)
 				continue
@@ -908,8 +995,25 @@ func (sp *selParser) functionalPseudo(fn *ComponentValue) (simple, error) {
 		}
 		s.args = []string{d}
 		return s, nil
-	case "host", "host-context", "state":
-		s.pc = pcHost
+	case "host", "host-context":
+		sub := sp.subParser()
+		list, err := sub.list(args, false, false)
+		if err != nil || len(list) != 1 || len(list[0].compounds) != 1 || list[0].PseudoElement != PseudoNone || list[0].IsShadowPseudo() {
+			return s, ErrInvalidSelector
+		}
+		s.sub = list
+		if name == "host" {
+			s.pc = pcHostFn
+		} else {
+			s.pc = pcHostContext
+		}
+		return s, nil
+	case "state":
+		if len(args) != 1 || args[0].Type != IdentToken {
+			return s, ErrInvalidSelector
+		}
+		s.pc = pcCustomState
+		s.args = []string{args[0].Value}
 		return s, nil
 	}
 	return s, ErrInvalidSelector
@@ -1057,6 +1161,15 @@ func computeSpecificity(sel *Selector) Specificity {
 	if sel.PseudoElement != PseudoNone {
 		sp = sp.add(MakeSpecificity(0, 0, 1))
 	}
+	if sel.Slotted != nil {
+		sp = sp.add(MakeSpecificity(0, 0, 1)).add(maxSpecificity(sel.Slotted))
+	}
+	if sel.Parts != nil {
+		sp = sp.add(MakeSpecificity(0, 0, 1))
+		for i := range sel.PartSimples {
+			sp = sp.add(simpleSpecificity(&sel.PartSimples[i]))
+		}
+	}
 	return sp
 }
 
@@ -1086,7 +1199,7 @@ func simpleSpecificity(s *simple) Specificity {
 			return 0
 		case pcIs, pcNot, pcHas:
 			return maxSpecificity(s.sub)
-		case pcNthChild, pcNthLastChild:
+		case pcNthChild, pcNthLastChild, pcHostFn, pcHostContext:
 			return MakeSpecificity(0, 1, 0).add(maxSpecificity(s.sub))
 		}
 		return MakeSpecificity(0, 1, 0)
@@ -1114,6 +1227,12 @@ func (s *Selector) String() string {
 				b.WriteString(" ~ ")
 			}
 		}
+	}
+	if s.Slotted != nil {
+		b.WriteString("::slotted(" + s.Slotted.String() + ")")
+	}
+	if s.Parts != nil {
+		b.WriteString("::part(" + strings.Join(s.Parts, " ") + ")")
 	}
 	if s.PseudoElement != PseudoNone {
 		b.WriteString(s.PseudoElement.String())
@@ -1157,7 +1276,7 @@ func (s simple) String() string {
 		return ""
 	case skPseudoClass:
 		switch s.pc {
-		case pcNot, pcIs, pcWhere, pcHas:
+		case pcNot, pcIs, pcWhere, pcHas, pcHostFn, pcHostContext:
 			return ":" + s.name + "(" + s.sub.String() + ")"
 		case pcNthChild, pcNthLastChild, pcNthOfType, pcNthLastOfType:
 			r := ":" + s.name + "(" + strconv.Itoa(s.a) + "n"
@@ -1169,7 +1288,7 @@ func (s simple) String() string {
 				r += " of " + s.sub.String()
 			}
 			return r + ")"
-		case pcLang, pcDir:
+		case pcLang, pcDir, pcCustomState:
 			return ":" + s.name + "(" + strings.Join(s.args, ", ") + ")"
 		}
 		return ":" + s.name

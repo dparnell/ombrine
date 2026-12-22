@@ -1,0 +1,12 @@
+{
+  "title": "column wrap starts a new column",
+  "probes": [
+    {
+      "layout": "#f"
+    },
+    {
+      "layout": "#f div",
+      "all": true
+    }
+  ]
+}

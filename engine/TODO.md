@@ -22,7 +22,19 @@
   work (see webapi/TODO.md).
 - Animated images are fully decoded up front within a pixel budget
   (40M px per image, 100M px per document); larger animations show their
-  first frame only. CSS background animations repaint the whole viewport.
+  first frame only. CSS background animations repaint the whole viewport
+  (and drop the tile cache).
+- Tile cache (tiles.go) falls back to painting whole frames when the
+  display list cannot be split into scrolling and viewport layers: a
+  `position:fixed`/viewport-sticky element painted below later scrolling
+  content (e.g. a fixed header with `z-index:auto` followed by positioned
+  content), `background-attachment: fixed`, blur/drop-shadow filters in
+  the scrolling layer, or a scroll offset that is not a whole number of
+  device pixels (JS `scrollTo(0, 10.3)`, fractional DPR steps). Horizontal
+  scrolling drops the cache. Bands span the viewport width only. The
+  frame is recomposited from bands on every frame (a memcpy) and compared
+  with the previous frame to compute the dirty rectangle (~0.5 ms at
+  1280x800).
 - Selection: no keyboard selection in page content (Shift+arrows), no
   drag-and-drop of selected text, and triple-click selects the nearest
   block-level ancestor by tag name, not by computed display.

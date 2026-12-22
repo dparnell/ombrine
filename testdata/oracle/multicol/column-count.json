@@ -1,0 +1,12 @@
+{
+  "title": "column-count balances content",
+  "probes": [
+    {
+      "layout": "#m"
+    },
+    {
+      "layout": ".x",
+      "all": true
+    }
+  ]
+}

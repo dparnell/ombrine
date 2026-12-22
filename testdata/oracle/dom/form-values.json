@@ -1,0 +1,8 @@
+{
+  "title": "form control values",
+  "probes": [
+    {
+      "js": "(function(){function g(i){return document.getElementById(i)}g('i').value='typed';return [g('i').value,g('i').getAttribute('value'),g('c').checked,g('s').value,g('s').selectedIndex,g('t').value,g('n').value,g('f').elements.length,g('i').type,g('n').type];})()"
+    }
+  ]
+}

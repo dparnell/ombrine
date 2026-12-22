@@ -1,0 +1,14 @@
+{
+  "title": "line, cubic, smooth, quadratic and arc path commands",
+  "probes": [
+    {
+      "pixels": true,
+      "clip": [
+        0,
+        0,
+        200,
+        150
+      ]
+    }
+  ]
+}

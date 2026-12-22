@@ -38,6 +38,7 @@ func arg(args []Value, i int) Value {
 
 // newNativeFunc creates a builtin function object.
 func (rt *Runtime) newNativeFunc(name string, length int, fn nativeFn) *Object {
+	rt.alloc(allocObject)
 	o := &Object{shape: rt.emptyShape, proto: rt.functionProto, class: classFunction, flags: ofCallable}
 	o.fn = &funcData{kind: fkNative, native: fn}
 	o.addSlot(wkey("length"), pConfigurable, Int(length))
@@ -95,6 +96,7 @@ func (rt *Runtime) defineAccessorPair(o *Object, name string, get, set nativeFn)
 
 // makeClosure instantiates a compiled function.
 func (rt *Runtime) makeClosure(code *FuncCode, env *Env, creator *Object) *Object {
+	rt.alloc(allocClosure)
 	proto := rt.functionProto
 	switch {
 	case code.isGen && code.isAsync:
@@ -174,8 +176,10 @@ func (rt *Runtime) enterCall() error {
 		return rt.rangeError("Maximum call stack size exceeded")
 	}
 	if rt.interruptFlag.Load() != 0 {
-		rt.callDepth--
-		return rt.checkInterrupt()
+		if err := rt.checkInterrupt(); err != nil {
+			rt.callDepth--
+			return err
+		}
 	}
 	return nil
 }
@@ -208,7 +212,10 @@ func (rt *Runtime) call(fn *Object, this Value, args []Value) (Value, error) {
 		if err := rt.enterCall(); err != nil {
 			return Undefined, err
 		}
+		inNative, inflight := rt.mem.inNative, rt.mem.inflight
+		rt.mem.inNative = true
 		v, err := fd.native(rt, this, args, nil)
+		rt.mem.inNative, rt.mem.inflight = inNative, inflight
 		rt.callDepth--
 		return v, err
 	case fkClosure:
@@ -260,7 +267,10 @@ func (rt *Runtime) construct(fn *Object, args []Value, newTarget *Object) (Value
 		if err := rt.enterCall(); err != nil {
 			return Undefined, err
 		}
+		inNative, inflight := rt.mem.inNative, rt.mem.inflight
+		rt.mem.inNative = true
 		v, err := fd.native(rt, Undefined, args, newTarget)
+		rt.mem.inNative, rt.mem.inflight = inNative, inflight
 		rt.callDepth--
 		return v, err
 	case fkClosure:
@@ -302,6 +312,7 @@ func (rt *Runtime) boundFunction(target *Object, this Value, args []Value) (*Obj
 	if err != nil {
 		return nil, err
 	}
+	rt.alloc(allocObject)
 	o := &Object{shape: rt.emptyShape, proto: proto, class: classFunction, flags: ofCallable}
 	if target.isConstructor() {
 		o.flags |= ofConstructor

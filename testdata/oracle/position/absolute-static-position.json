@@ -1,0 +1,11 @@
+{
+  "title": "absolute boxes with auto offsets stay at their static position",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    }
+  ]
+}

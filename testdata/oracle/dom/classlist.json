@@ -1,0 +1,8 @@
+{
+  "title": "classList operations",
+  "probes": [
+    {
+      "js": "(function(p){p.classList.remove('a');p.classList.add('c','d');p.classList.toggle('b');var t=p.classList.toggle('e',false);p.classList.replace('c','z');return [p.className,p.classList.length,p.classList.contains('z'),t,p.classList.item(0)];})(document.getElementById('a'))"
+    }
+  ]
+}

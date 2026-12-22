@@ -1,0 +1,8 @@
+{
+  "title": "classes, private fields and statics",
+  "probes": [
+    {
+      "js": "(function(){class A{#x=1;static s=2;get x(){return this.#x}inc(){return ++this.#x}static #p(){return 'p'}static q(){return A.#p()}}class B extends A{constructor(){super();this.y=this.inc()}}var b=new B();return [b.x,b.y,A.s,A.q(),Object.keys(b),b instanceof A,Object.getPrototypeOf(B)===A,typeof A];})()"
+    }
+  ]
+}

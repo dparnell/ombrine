@@ -1,0 +1,8 @@
+{
+  "title": "listeners removed during dispatch are skipped, added ones wait",
+  "probes": [
+    {
+      "js": "(function(){var a=document.getElementById('a'),log=[];function l2(){log.push(2)}a.addEventListener('x',function(){log.push(1);a.removeEventListener('x',l2);a.addEventListener('x',function(){log.push(3)})});a.addEventListener('x',l2);a.dispatchEvent(new Event('x'));a.dispatchEvent(new Event('x'));return log;})()"
+    }
+  ]
+}

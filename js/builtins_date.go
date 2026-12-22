@@ -312,22 +312,6 @@ func dateIsoString(tv float64) string {
 	return y + "-" + datePad(f.month+1, 2) + "-" + datePad(f.day, 2) + "T" + dateTimeString(f) + "." + datePad(f.ms, 3) + "Z"
 }
 
-func dateLocaleDate(f dateDateFields) string {
-	return strconv.FormatInt(f.month+1, 10) + "/" + strconv.FormatInt(f.day, 10) + "/" + strconv.FormatInt(f.year, 10)
-}
-
-func dateLocaleTime(f dateDateFields) string {
-	h := f.hour % 12
-	if h == 0 {
-		h = 12
-	}
-	ap := "AM"
-	if f.hour >= 12 {
-		ap = "PM"
-	}
-	return strconv.FormatInt(h, 10) + ":" + datePad(f.min, 2) + ":" + datePad(f.sec, 2) + " " + ap
-}
-
 // ---- parsing ----
 
 // parseDate implements Date.parse; returns NaN for unrecognized input.
@@ -805,6 +789,7 @@ func (rt *Runtime) thisTime(this Value, method string) (*Object, float64, error)
 }
 
 func (rt *Runtime) newDateObject(proto *Object, tv float64) *Object {
+	rt.alloc(allocObject)
 	return &Object{shape: rt.emptyShape, proto: proto, class: classDate, primitive: Number(tv)}
 }
 
@@ -1071,16 +1056,25 @@ func (rt *Runtime) initDate() {
 	utcFn := strMethod("toUTCString", func(rt *Runtime, tv float64) (string, error) { return dateUtcString(tv), nil })
 	proto.setOwn(wkey("toGMTString"), utcFn.Value(), pWritable|pConfigurable)
 	strMethod("toISOString", func(rt *Runtime, tv float64) (string, error) { return dateIsoString(tv), nil })
-	strMethod("toLocaleString", func(rt *Runtime, tv float64) (string, error) {
-		f := dateSplitTime(rt.localTime(tv))
-		return dateLocaleDate(f) + ", " + dateLocaleTime(f), nil
-	})
-	strMethod("toLocaleDateString", func(rt *Runtime, tv float64) (string, error) {
-		return dateLocaleDate(dateSplitTime(rt.localTime(tv))), nil
-	})
-	strMethod("toLocaleTimeString", func(rt *Runtime, tv float64) (string, error) {
-		return dateLocaleTime(dateSplitTime(rt.localTime(tv))), nil
-	})
+	localeMethod := func(name, required, defaults string) {
+		rt.defineMethod(proto, name, 0, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
+			_, tv, err := rt.thisTime(this, name)
+			if err != nil {
+				return Undefined, err
+			}
+			if math.IsNaN(tv) {
+				return String("Invalid Date"), nil
+			}
+			f, err := rt.dateTimeFormatFor(arg(args, 0), arg(args, 1), required, defaults)
+			if err != nil {
+				return Undefined, err
+			}
+			return String(f.format(tv)), nil
+		})
+	}
+	localeMethod("toLocaleString", "any", "all")
+	localeMethod("toLocaleDateString", "date", "date")
+	localeMethod("toLocaleTimeString", "time", "time")
 	rt.defineMethod(proto, "toJSON", 1, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
 		o, err := rt.ToObject(this)
 		if err != nil {

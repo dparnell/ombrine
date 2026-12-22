@@ -1,0 +1,30 @@
+{
+  "title": "full-card link overlay with a positioned badge on top",
+  "source": "reduction idea: absolute-link-full-card reductions, rewritten",
+  "probes": [
+    {
+      "hit": [
+        150,
+        80
+      ]
+    },
+    {
+      "hit": [
+        20,
+        15
+      ]
+    },
+    {
+      "link": [
+        150,
+        80
+      ]
+    },
+    {
+      "link": [
+        20,
+        15
+      ]
+    }
+  ]
+}

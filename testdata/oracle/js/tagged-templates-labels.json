@@ -1,0 +1,8 @@
+{
+  "title": "tagged templates and labelled loops",
+  "probes": [
+    {
+      "js": "(function(){function tag(s,...v){return s.raw.join('|')+v.join(',')}var out=[];outer:for(var i=0;i<3;i++){for(var k=0;k<3;k++){if(k===1)continue outer;if(i===2)break outer;out.push(i+''+k)}}return [tag`a${1}\\n${2}`,out,`x${1+1}y`];})()"
+    }
+  ]
+}

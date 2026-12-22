@@ -1,0 +1,9 @@
+{
+  "title": "hoisting, TDZ and per-iteration let bindings",
+  "source": "reduction idea: js-sites declaration-hoisting reductions, rewritten",
+  "probes": [
+    {
+      "js": "(function(){var r=[];r.push(typeof h);function h(){}r.push(typeof v);var v=1;try{l}catch(e){r.push(e.name)}let l=2;var fs=[];for(let i=0;i<3;i++)fs.push(function(){return i});r.push(fs.map(function(f){return f()}).join());{function blockFn(){return 'b'}}r.push(typeof blockFn);return r;})()"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "title": "a span broken across lines has one client rect per line",
+  "probes": [
+    {
+      "layout": "#p"
+    },
+    {
+      "js": "Array.from(document.getElementById('s').getClientRects()).map(function(r){return [Math.round(r.left),Math.round(r.top),Math.round(r.width)]})"
+    }
+  ]
+}

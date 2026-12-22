@@ -1,0 +1,14 @@
+{
+  "title": "thin/medium/thick border widths",
+  "probes": [
+    {
+      "layout": "#a"
+    },
+    {
+      "layout": "#b"
+    },
+    {
+      "layout": "#c"
+    }
+  ]
+}

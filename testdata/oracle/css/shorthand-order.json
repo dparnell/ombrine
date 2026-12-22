@@ -1,0 +1,29 @@
+{
+  "title": "shorthands and later longhands",
+  "probes": [
+    {
+      "css": "#a",
+      "prop": "margin-left"
+    },
+    {
+      "css": "#a",
+      "prop": "margin-right"
+    },
+    {
+      "css": "#a",
+      "prop": "border-top-style"
+    },
+    {
+      "css": "#a",
+      "prop": "border-left-color"
+    },
+    {
+      "css": "#a",
+      "prop": "background-color"
+    },
+    {
+      "css": "#a",
+      "prop": "background-image"
+    }
+  ]
+}

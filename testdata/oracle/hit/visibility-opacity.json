@@ -1,0 +1,23 @@
+{
+  "title": "hidden boxes are not hit, visible children are; opacity:0 is hit",
+  "probes": [
+    {
+      "hit": [
+        50,
+        30
+      ]
+    },
+    {
+      "hit": [
+        10,
+        10
+      ]
+    },
+    {
+      "hit": [
+        50,
+        75
+      ]
+    }
+  ]
+}
