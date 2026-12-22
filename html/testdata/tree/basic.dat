@@ -1,0 +1,548 @@
+#data
+<!DOCTYPE html><title>T &amp; t</title><p>a<p>b<div>c</div>
+#errors
+#document
+| <!DOCTYPE html>
+| <html>
+|   <head>
+|     <title>
+|       "T & t"
+|   <body>
+|     <p>
+|       "a"
+|     <p>
+|       "b"
+|     <div>
+|       "c"
+
+#data
+<html><head></head><body><ul><li>one<li>two</ul><dl><dt>t<dd>d<dt>t2</dl>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <ul>
+|       <li>
+|         "one"
+|       <li>
+|         "two"
+|     <dl>
+|       <dt>
+|         "t"
+|       <dd>
+|         "d"
+|       <dt>
+|         "t2"
+
+#data
+<b>1<p>2</b>3</p>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <b>
+|       "1"
+|     <p>
+|       <b>
+|         "2"
+|       "3"
+
+#data
+<a href=x>1<div>2<a href=y>3</a>4</div>5
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <a>
+|       href="x"
+|       "1"
+|     <div>
+|       <a>
+|         href="x"
+|         "2"
+|       <a>
+|         href="y"
+|         "3"
+|       "4"
+|     "5"
+
+#data
+<b><b><b><b>x</b></b></b></b><p>y
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <b>
+|       <b>
+|         <b>
+|           <b>
+|             "x"
+|     <p>
+|       "y"
+
+#data
+<p><b class=x><b class=x><b class=x><b class=x>X<p>Y
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <p>
+|       <b>
+|         class="x"
+|         <b>
+|           class="x"
+|           <b>
+|             class="x"
+|             <b>
+|               class="x"
+|               "X"
+|     <p>
+|       <b>
+|         class="x"
+|         <b>
+|           class="x"
+|           <b>
+|             class="x"
+|             "Y"
+
+#data
+<table><tr><td>cell</td></tr>stray<tr><td>2</table>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     "stray"
+|     <table>
+|       <tbody>
+|         <tr>
+|           <td>
+|             "cell"
+|         <tr>
+|           <td>
+|             "2"
+
+#data
+<table><b>bold<tr><td>x</td></tr></b></table>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <b>
+|       "bold"
+|     <table>
+|       <tbody>
+|         <tr>
+|           <td>
+|             "x"
+
+#data
+<table><caption>c<td>d</table>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <table>
+|       <caption>
+|         "c"
+|       <tbody>
+|         <tr>
+|           <td>
+|             "d"
+
+#data
+<table><colgroup><col span=2><tbody><tr><th>h</table>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <table>
+|       <colgroup>
+|         <col>
+|           span="2"
+|       <tbody>
+|         <tr>
+|           <th>
+|             "h"
+
+#data
+<select><option>1<option selected>2<optgroup label=g><option>3</select>after
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <select>
+|       <option>
+|         "1"
+|       <option>
+|         selected=""
+|         "2"
+|       <optgroup>
+|         label="g"
+|         <option>
+|           "3"
+|     "after"
+
+#data
+<template><tr><td>in template</td></tr></template><div>after</div>
+#errors
+#document
+| <html>
+|   <head>
+|     <template>
+|       content
+|         <tr>
+|           <td>
+|             "in template"
+|   <body>
+|     <div>
+|       "after"
+
+#data
+<svg viewBox="0 0 10 10"><foreignObject><p>html in svg</p></foreignObject><circle r=1 /></svg>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <svg svg>
+|       viewBox="0 0 10 10"
+|       <svg foreignObject>
+|         <p>
+|           "html in svg"
+|       <svg circle>
+|         r="1"
+
+#data
+<math><mi>x</mi><annotation-xml encoding="text/html"><div>d</div></annotation-xml></math>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <math math>
+|       <math mi>
+|         "x"
+|       <math annotation-xml>
+|         encoding="text/html"
+|         <div>
+|           "d"
+
+#data
+<svg><p>breakout</svg>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <svg svg>
+|     <p>
+|       "breakout"
+
+#data
+<svg xlink:href=a xml:lang=en clippathunits=x><lineargradient/></svg>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <svg svg>
+|       clipPathUnits="x"
+|       xlink href="a"
+|       xml lang="en"
+|       <svg linearGradient>
+
+#data
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN"><table><p>quirks</table>
+#errors
+#document
+| <!DOCTYPE html "-//W3C//DTD HTML 4.01 Transitional//EN" "">
+| <html>
+|   <head>
+|   <body>
+|     <p>
+|       "quirks"
+|     <table>
+
+#data
+<noscript><p>shown when scripting off</p></noscript>
+#errors
+#script-off
+#document
+| <html>
+|   <head>
+|     <noscript>
+|   <body>
+|     <p>
+|       "shown when scripting off"
+
+#data
+<noscript><p>raw when scripting on</p></noscript>
+#errors
+#script-on
+#document
+| <html>
+|   <head>
+|     <noscript>
+|       "<p>raw when scripting on</p>"
+|   <body>
+
+#data
+<head><noscript><link rel=x><p>body</noscript>
+#errors
+#script-off
+#document
+| <html>
+|   <head>
+|     <noscript>
+|       <link>
+|         rel="x"
+|   <body>
+|     <p>
+|       "body"
+
+#data
+<script>if (a < b && c) document.write("</p>")</script><style>p > a { }</style>
+#errors
+#document
+| <html>
+|   <head>
+|     <script>
+|       "if (a < b && c) document.write("</p>")"
+|     <style>
+|       "p > a { }"
+|   <body>
+
+#data
+<textarea>
+first newline dropped &amp; <b>text</b></textarea><pre>
+x</pre>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <textarea>
+|       "first newline dropped & <b>text</b>"
+|     <pre>
+|       "x"
+
+#data
+<plaintext>everything </plaintext> is text <b>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <plaintext>
+|       "everything </plaintext> is text <b>"
+
+#data
+<frameset><frame src=a><noframes>n</noframes></frameset>
+#errors
+#document
+| <html>
+|   <head>
+|   <frameset>
+|     <frame>
+|       src="a"
+|     <noframes>
+|       "n"
+
+#data
+Fish &amp chips &notin; &noti &copy &#x41;&#65;&#x80;&#xD800; &unknown;
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     "Fish & chips ∉ ¬i © AA€� &unknown;"
+
+#data
+<a title="&ampx &amp;x &notin">x</a>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <a>
+|       title="&ampx &x &notin"
+|       "x"
+
+#data
+<div id=a id=b class="x y">dup attrs</div>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <div>
+|       class="x y"
+|       id="a"
+|       "dup attrs"
+
+#data
+<!-- comment --><!DOCTYPE html><!--x-->text<?pi data?>
+#errors
+#document
+| <!--  comment  -->
+| <!DOCTYPE html>
+| <!-- x -->
+| <html>
+|   <head>
+|   <body>
+|     "text"
+|     <?pi data?>
+
+#data
+<p>a</p></br><br/></p>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <p>
+|       "a"
+|     <br>
+|     <br>
+|     <p>
+
+#data
+<image src=x><isindex><nobr>1<nobr>2
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <img>
+|       src="x"
+|     <isindex>
+|       <nobr>
+|         "1"
+|       <nobr>
+|         "2"
+
+#data
+<button><button>x</button>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <button>
+|     <button>
+|       "x"
+
+#data
+<form><form><input name=x></form></form>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <form>
+|       <input>
+|         name="x"
+
+#data
+<ruby>a<rb>b<rt>c<rp>d</ruby>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <ruby>
+|       "a"
+|       <rb>
+|         "b"
+|       <rt>
+|         "c"
+|       <rp>
+|         "d"
+
+#data
+<h1>a<h2>b</h1>c
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <h1>
+|       "a"
+|     <h2>
+|       "b"
+|     "c"
+
+#data
+<td>cell context</td><tr>row</tr>
+#errors
+#document-fragment
+tr
+#document
+| <td>
+|   "cell context"
+| "row"
+
+#data
+<td>x
+#errors
+#document-fragment
+table
+#document
+| <tbody>
+|   <tr>
+|     <td>
+|       "x"
+
+#data
+<b>&lt;</b></textarea>
+#errors
+#document-fragment
+textarea
+#document
+| "<b><</b></textarea>"
+
+#data
+<path/><p>x
+#errors
+#document-fragment
+svg svg
+#document
+| <svg path>
+| <p>
+|   "x"
+
+#data
+<option>a<option>b
+#errors
+#document-fragment
+select
+#document
+| <option>
+|   "a"
+| <option>
+|   "b"
+
+#data
+<search><p>x</search><hgroup><h1>y</hgroup>
+#errors
+#document
+| <html>
+|   <head>
+|   <body>
+|     <search>
+|       <p>
+|         "x"
+|     <hgroup>
+|       <h1>
+|         "y"
+

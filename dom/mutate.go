@@ -1,0 +1,676 @@
+package dom
+
+// This file implements the DOM Standard tree mutation algorithms.
+
+func isParentType(n *Node) bool {
+	return n.Type == DocumentNode || n.Type == DocumentFragmentNode || n.Type == ElementNode
+}
+
+func isInsertableType(n *Node) bool {
+	switch n.Type {
+	case DocumentFragmentNode, DocumentTypeNode, ElementNode,
+		TextNode, CDATASectionNode, CommentNode, ProcessingInstructionNode:
+		return true
+	}
+	return false
+}
+
+func hierarchyErr(msg string) error { return newErr("HierarchyRequestError", msg) }
+
+func (n *Node) hasElementChild() bool { return n.FirstElementChild() != nil }
+
+func (n *Node) hasDoctypeChild() bool {
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type == DocumentTypeNode {
+			return true
+		}
+	}
+	return false
+}
+
+func doctypeFollowing(child *Node) bool {
+	for c := child.NextSibling; c != nil; c = c.NextSibling {
+		if c.Type == DocumentTypeNode {
+			return true
+		}
+	}
+	return false
+}
+
+func elementPreceding(child *Node) bool {
+	for c := child.PrevSibling; c != nil; c = c.PrevSibling {
+		if c.Type == ElementNode {
+			return true
+		}
+	}
+	return false
+}
+
+// EnsurePreInsertValidity implements "ensure pre-insert validity" of node
+// into parent before child.
+func EnsurePreInsertValidity(node, parent, child *Node) error {
+	if node == nil {
+		return newErr("TypeError", "node is null")
+	}
+	if !isParentType(parent) {
+		return hierarchyErr("parent cannot have children")
+	}
+	if node.isHostIncludingInclusiveAncestorOf(parent) {
+		return hierarchyErr("the new child is an ancestor of the parent")
+	}
+	if child != nil && child.Parent != parent {
+		return newErr("NotFoundError", "the reference child is not a child of this node")
+	}
+	if !isInsertableType(node) {
+		return hierarchyErr("node cannot be inserted")
+	}
+	if (node.IsText() && parent.Type == DocumentNode) ||
+		(node.Type == DocumentTypeNode && parent.Type != DocumentNode) {
+		return hierarchyErr("node cannot be a child of this parent")
+	}
+	if parent.Type == DocumentNode {
+		switch node.Type {
+		case DocumentFragmentNode:
+			elems := 0
+			for c := node.FirstChild; c != nil; c = c.NextSibling {
+				if c.Type == ElementNode {
+					elems++
+				} else if c.IsText() {
+					return hierarchyErr("document cannot have text children")
+				}
+			}
+			if elems > 1 {
+				return hierarchyErr("document can have only one element child")
+			}
+			if elems == 1 && (parent.hasElementChild() ||
+				(child != nil && (child.Type == DocumentTypeNode || doctypeFollowing(child)))) {
+				return hierarchyErr("document can have only one element child")
+			}
+		case ElementNode:
+			if parent.hasElementChild() ||
+				(child != nil && (child.Type == DocumentTypeNode || doctypeFollowing(child))) {
+				return hierarchyErr("document can have only one element child")
+			}
+		case DocumentTypeNode:
+			if parent.hasDoctypeChild() ||
+				(child != nil && elementPreceding(child)) ||
+				(child == nil && parent.hasElementChild()) {
+				return hierarchyErr("misplaced doctype")
+			}
+		}
+	}
+	return nil
+}
+
+// preInsert implements "pre-insert".
+func (n *Node) preInsert(node, child *Node) error {
+	if err := EnsurePreInsertValidity(node, n, child); err != nil {
+		return err
+	}
+	ref := child
+	if ref == node {
+		ref = node.NextSibling
+	}
+	n.insert(node, ref, false)
+	return nil
+}
+
+// InsertBefore implements Node.insertBefore.
+func (n *Node) InsertBefore(node, child *Node) error { return n.preInsert(node, child) }
+
+// AppendChild implements Node.appendChild.
+func (n *Node) AppendChild(node *Node) error { return n.preInsert(node, nil) }
+
+// RemoveChild implements Node.removeChild.
+func (n *Node) RemoveChild(child *Node) error {
+	if child == nil || child.Parent != n {
+		return newErr("NotFoundError", "the node to be removed is not a child of this node")
+	}
+	child.remove(false)
+	return nil
+}
+
+// Remove implements ChildNode.remove.
+func (n *Node) Remove() {
+	if n.Parent != nil {
+		n.remove(false)
+	}
+}
+
+// ReplaceChild implements Node.replaceChild(node, child).
+func (n *Node) ReplaceChild(node, child *Node) error {
+	if node == nil || child == nil {
+		return newErr("TypeError", "null argument")
+	}
+	if !isParentType(n) {
+		return hierarchyErr("parent cannot have children")
+	}
+	if node.isHostIncludingInclusiveAncestorOf(n) {
+		return hierarchyErr("the new child is an ancestor of the parent")
+	}
+	if child.Parent != n {
+		return newErr("NotFoundError", "the node to be replaced is not a child of this node")
+	}
+	if !isInsertableType(node) {
+		return hierarchyErr("node cannot be inserted")
+	}
+	if (node.IsText() && n.Type == DocumentNode) ||
+		(node.Type == DocumentTypeNode && n.Type != DocumentNode) {
+		return hierarchyErr("node cannot be a child of this parent")
+	}
+	if n.Type == DocumentNode {
+		otherElement := func() bool {
+			for c := n.FirstChild; c != nil; c = c.NextSibling {
+				if c.Type == ElementNode && c != child {
+					return true
+				}
+			}
+			return false
+		}
+		switch node.Type {
+		case DocumentFragmentNode:
+			elems := 0
+			for c := node.FirstChild; c != nil; c = c.NextSibling {
+				if c.Type == ElementNode {
+					elems++
+				} else if c.IsText() {
+					return hierarchyErr("document cannot have text children")
+				}
+			}
+			if elems > 1 {
+				return hierarchyErr("document can have only one element child")
+			}
+			if elems == 1 && (otherElement() || doctypeFollowing(child)) {
+				return hierarchyErr("document can have only one element child")
+			}
+		case ElementNode:
+			if otherElement() || doctypeFollowing(child) {
+				return hierarchyErr("document can have only one element child")
+			}
+		case DocumentTypeNode:
+			for c := n.FirstChild; c != nil; c = c.NextSibling {
+				if c.Type == DocumentTypeNode && c != child {
+					return hierarchyErr("document can have only one doctype")
+				}
+			}
+			if elementPreceding(child) {
+				return hierarchyErr("misplaced doctype")
+			}
+		}
+	}
+	ref := child.NextSibling
+	if ref == node {
+		ref = node.NextSibling
+	}
+	prev := child.PrevSibling
+	if prev == node {
+		prev = node.PrevSibling
+	}
+	var removed []*Node
+	if child.Parent != nil {
+		removed = []*Node{child}
+		child.remove(true)
+	}
+	var added []*Node
+	if node.Type == DocumentFragmentNode {
+		added = node.ChildNodes()
+	} else {
+		added = []*Node{node}
+	}
+	n.insert(node, ref, true)
+	n.OwnerDocument.queueChildList(n, added, removed, prev, ref)
+	return nil
+}
+
+// replaceAll implements "replace all" with node (may be nil).
+func (n *Node) replaceAll(node *Node) {
+	removed := n.ChildNodes()
+	var added []*Node
+	if node != nil {
+		if node.Type == DocumentFragmentNode {
+			added = node.ChildNodes()
+		} else {
+			added = []*Node{node}
+		}
+	}
+	for _, c := range removed {
+		c.remove(true)
+	}
+	if node != nil {
+		n.insert(node, nil, true)
+	}
+	if len(added) > 0 || len(removed) > 0 {
+		n.OwnerDocument.queueChildList(n, added, removed, nil, nil)
+	}
+}
+
+// insert implements the DOM "insert" algorithm (no validity checks).
+func (n *Node) insert(node, child *Node, suppress bool) {
+	doc := n.OwnerDocument
+	var nodes []*Node
+	if node.Type == DocumentFragmentNode {
+		nodes = node.ChildNodes()
+		if len(nodes) == 0 {
+			return
+		}
+		for _, c := range nodes {
+			c.remove(true)
+		}
+		node.OwnerDocument.queueChildList(node, nil, nodes, nil, nil)
+	} else {
+		nodes = []*Node{node}
+	}
+	if child != nil && len(doc.ranges) > 0 {
+		doc.rangesInsert(n, child.Index(), len(nodes))
+	}
+	prev := n.LastChild
+	if child != nil {
+		prev = child.PrevSibling
+	}
+	for _, c := range nodes {
+		doc.adopt(c)
+		n.link(c, child)
+	}
+	doc.bump()
+	if !suppress {
+		doc.queueChildList(n, nodes, nil, prev, child)
+	}
+}
+
+// link inserts c (which has no parent) into n before child (nil = append).
+func (n *Node) link(c, child *Node) {
+	c.Parent = n
+	if child == nil {
+		c.PrevSibling = n.LastChild
+		c.NextSibling = nil
+		if n.LastChild != nil {
+			n.LastChild.NextSibling = c
+		} else {
+			n.FirstChild = c
+		}
+		n.LastChild = c
+		return
+	}
+	c.NextSibling = child
+	c.PrevSibling = child.PrevSibling
+	if child.PrevSibling != nil {
+		child.PrevSibling.NextSibling = c
+	} else {
+		n.FirstChild = c
+	}
+	child.PrevSibling = c
+}
+
+func (n *Node) unlink() {
+	p := n.Parent
+	if n.PrevSibling != nil {
+		n.PrevSibling.NextSibling = n.NextSibling
+	} else {
+		p.FirstChild = n.NextSibling
+	}
+	if n.NextSibling != nil {
+		n.NextSibling.PrevSibling = n.PrevSibling
+	} else {
+		p.LastChild = n.PrevSibling
+	}
+	n.Parent, n.PrevSibling, n.NextSibling = nil, nil, nil
+}
+
+// appendChildFast appends c (which must have no parent and the same node
+// document) without checks, records or adoption. Used when building fresh
+// subtrees (clones, createHTMLDocument).
+func (n *Node) appendChildFast(c *Node) {
+	n.link(c, nil)
+	n.OwnerDocument.bump()
+}
+
+// remove implements the DOM "remove" algorithm.
+func (n *Node) remove(suppress bool) {
+	parent := n.Parent
+	if parent == nil {
+		return
+	}
+	doc := parent.OwnerDocument
+	if len(doc.ranges) > 0 {
+		doc.rangesRemove(n, parent, n.Index())
+	}
+	if len(doc.iterators) > 0 {
+		doc.iteratorsPreRemove(n)
+	}
+	prev, next := n.PrevSibling, n.NextSibling
+	n.unlink()
+	doc.removedSubtreeState(n, parent)
+	doc.bump()
+	if !suppress {
+		doc.queueChildList(parent, nil, []*Node{n}, prev, next)
+	}
+}
+
+// adopt implements "adopt node into document".
+func (d *Document) adopt(node *Node) {
+	if node.Parent != nil {
+		node.remove(false)
+	}
+	old := node.OwnerDocument
+	if old == d {
+		return
+	}
+	node.Walk(func(x *Node) bool {
+		x.OwnerDocument = d
+		if x.TemplateContent != nil {
+			owner := d.templateContentsOwner()
+			x.TemplateContent.Walk(func(y *Node) bool {
+				y.OwnerDocument = owner
+				return true
+			})
+		}
+		return true
+	})
+	if old != nil {
+		old.bump()
+	}
+	d.bump()
+}
+
+// ---------------------------------------------------------------------------
+// ParentNode / ChildNode mixins.
+//
+// Items are *Node or string values (strings become Text nodes), as in the
+// JS variadic (Node or DOMString) arguments.
+
+func (n *Node) convertNodes(items []any) (*Node, error) {
+	doc := n.OwnerDocument
+	nodes := make([]*Node, 0, len(items))
+	for _, it := range items {
+		switch v := it.(type) {
+		case *Node:
+			if v == nil {
+				return nil, newErr("TypeError", "null node")
+			}
+			nodes = append(nodes, v)
+		case string:
+			nodes = append(nodes, doc.CreateTextNode(v))
+		default:
+			return nil, newErr("TypeError", "argument is not a Node or string")
+		}
+	}
+	if len(nodes) == 1 {
+		return nodes[0], nil
+	}
+	frag := doc.CreateDocumentFragment()
+	for _, c := range nodes {
+		if err := frag.AppendChild(c); err != nil {
+			return nil, err
+		}
+	}
+	return frag, nil
+}
+
+func containsNode(items []any, x *Node) bool {
+	for _, it := range items {
+		if v, ok := it.(*Node); ok && v == x {
+			return true
+		}
+	}
+	return false
+}
+
+// Prepend implements ParentNode.prepend.
+func (n *Node) Prepend(items ...any) error {
+	node, err := n.convertNodes(items)
+	if err != nil {
+		return err
+	}
+	return n.preInsert(node, n.FirstChild)
+}
+
+// Append implements ParentNode.append.
+func (n *Node) Append(items ...any) error {
+	node, err := n.convertNodes(items)
+	if err != nil {
+		return err
+	}
+	return n.preInsert(node, nil)
+}
+
+// ReplaceChildren implements ParentNode.replaceChildren.
+func (n *Node) ReplaceChildren(items ...any) error {
+	node, err := n.convertNodes(items)
+	if err != nil {
+		return err
+	}
+	if err := EnsurePreInsertValidity(node, n, nil); err != nil {
+		return err
+	}
+	n.replaceAll(node)
+	return nil
+}
+
+// Before implements ChildNode.before.
+func (n *Node) Before(items ...any) error {
+	parent := n.Parent
+	if parent == nil {
+		return nil
+	}
+	viablePrev := n.PrevSibling
+	for viablePrev != nil && containsNode(items, viablePrev) {
+		viablePrev = viablePrev.PrevSibling
+	}
+	node, err := n.convertNodes(items)
+	if err != nil {
+		return err
+	}
+	var ref *Node
+	if viablePrev == nil {
+		ref = parent.FirstChild
+	} else {
+		ref = viablePrev.NextSibling
+	}
+	return parent.preInsert(node, ref)
+}
+
+// After implements ChildNode.after.
+func (n *Node) After(items ...any) error {
+	parent := n.Parent
+	if parent == nil {
+		return nil
+	}
+	viableNext := n.NextSibling
+	for viableNext != nil && containsNode(items, viableNext) {
+		viableNext = viableNext.NextSibling
+	}
+	node, err := n.convertNodes(items)
+	if err != nil {
+		return err
+	}
+	return parent.preInsert(node, viableNext)
+}
+
+// ReplaceWith implements ChildNode.replaceWith.
+func (n *Node) ReplaceWith(items ...any) error {
+	parent := n.Parent
+	if parent == nil {
+		return nil
+	}
+	viableNext := n.NextSibling
+	for viableNext != nil && containsNode(items, viableNext) {
+		viableNext = viableNext.NextSibling
+	}
+	node, err := n.convertNodes(items)
+	if err != nil {
+		return err
+	}
+	if n.Parent == parent {
+		return parent.ReplaceChild(node, n)
+	}
+	return parent.preInsert(node, viableNext)
+}
+
+// InsertAdjacent implements insertAdjacentElement/insertAdjacentText's
+// "insert adjacent" with where = beforebegin/afterbegin/beforeend/afterend
+// (ASCII case-insensitive). It returns false if nothing was inserted
+// (beforebegin/afterend without a parent).
+func (n *Node) InsertAdjacent(where string, node *Node) (bool, error) {
+	switch asciiLower(where) {
+	case "beforebegin":
+		if n.Parent == nil {
+			return false, nil
+		}
+		return true, n.Parent.preInsert(node, n)
+	case "afterbegin":
+		return true, n.preInsert(node, n.FirstChild)
+	case "beforeend":
+		return true, n.preInsert(node, nil)
+	case "afterend":
+		if n.Parent == nil {
+			return false, nil
+		}
+		return true, n.Parent.preInsert(node, n.NextSibling)
+	}
+	return false, newErr("SyntaxError", "invalid position "+where)
+}
+
+// ---------------------------------------------------------------------------
+// Normalize
+
+// Normalize implements Node.normalize.
+func (n *Node) Normalize() {
+	doc := n.OwnerDocument
+	var texts []*Node
+	n.Descendants(func(x *Node) bool {
+		if x.Type == TextNode {
+			texts = append(texts, x)
+		}
+		return true
+	})
+	for _, node := range texts {
+		if node.Parent == nil && node != n {
+			// already merged into a previous node and removed
+			continue
+		}
+		length := node.Length()
+		if length == 0 {
+			node.remove(false)
+			continue
+		}
+		data := ""
+		for c := node.NextSibling; c != nil && c.Type == TextNode; c = c.NextSibling {
+			data += c.Data
+		}
+		if data == "" {
+			// may still have empty contiguous text nodes to remove
+			if node.NextSibling == nil || node.NextSibling.Type != TextNode {
+				continue
+			}
+		}
+		node.ReplaceData(length, 0, data)
+		cur := node.NextSibling
+		for cur != nil && cur.Type == TextNode {
+			if len(doc.ranges) > 0 {
+				doc.rangesMerge(node, cur, length)
+			}
+			length += cur.Length()
+			cur = cur.NextSibling
+		}
+		for c := node.NextSibling; c != nil && c.Type == TextNode; {
+			next := c.NextSibling
+			c.remove(false)
+			c = next
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Clone
+
+// CloneNode implements Node.cloneNode.
+func (n *Node) CloneNode(deep bool) (*Node, error) {
+	return cloneNode(n, nil, deep, nil), nil
+}
+
+// Clone is CloneNode without the error result.
+func (n *Node) Clone(deep bool) *Node { return cloneNode(n, nil, deep, nil) }
+
+func cloneSingle(n *Node, doc *Document) *Node {
+	var c *Node
+	switch n.Type {
+	case DocumentNode:
+		od := n.OwnerDocument
+		nd := NewDocument()
+		nd.URL = od.URL
+		nd.ContentType = od.ContentType
+		nd.IsHTML = od.IsHTML
+		nd.Mode = od.Mode
+		nd.CharacterSet = od.CharacterSet
+		return &nd.Node
+	case ElementNode:
+		c = doc.NewElementPrefix(n.Namespace, n.Prefix, n.LocalName)
+		if len(n.Attrs) > 0 {
+			c.Attrs = append([]Attr(nil), n.Attrs...)
+		}
+		// cloning steps
+		if n.rare != nil {
+			if n.rare.form != nil {
+				f := *n.rare.form
+				c.rareData().form = &f
+			}
+			if n.rare.scriptAlreadyStarted {
+				c.rareData().scriptAlreadyStarted = true
+			}
+		}
+	default:
+		c = doc.newNode(n.Type)
+		c.Data = n.Data
+		c.Target = n.Target
+		c.Name = n.Name
+		c.PublicID = n.PublicID
+		c.SystemID = n.SystemID
+	}
+	return c
+}
+
+// cloneNode implements "clone a node". doc nil means n's node document.
+// The deep clone is iterative so that very deep trees cannot overflow the stack.
+func cloneNode(n *Node, doc *Document, deep bool, _ *Node) *Node {
+	if doc == nil {
+		doc = n.OwnerDocument
+	}
+	root := cloneSingle(n, doc)
+	if n.Type == DocumentNode {
+		doc = root.OwnerDocument
+	}
+	if n.TemplateContent != nil && deep {
+		cloneChildrenInto(n.TemplateContent, root.TemplateContent, root.TemplateContent.OwnerDocument)
+	}
+	if !deep {
+		return root
+	}
+	cloneChildrenInto(n, root, doc)
+	return root
+}
+
+func cloneChildrenInto(src, dstRoot *Node, doc *Document) {
+	x := src.FirstChild
+	dst := dstRoot
+	for x != nil {
+		c := cloneSingle(x, doc)
+		if x.TemplateContent != nil {
+			cloneChildrenInto(x.TemplateContent, c.TemplateContent, c.TemplateContent.OwnerDocument)
+		}
+		dst.link(c, nil)
+		if x.FirstChild != nil {
+			x = x.FirstChild
+			dst = c
+			continue
+		}
+		for x != src && x.NextSibling == nil {
+			x = x.Parent
+			dst = dst.Parent
+		}
+		if x == src {
+			break
+		}
+		x = x.NextSibling
+	}
+	doc.bump()
+}

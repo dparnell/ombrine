@@ -1,0 +1,224 @@
+package html
+
+import (
+	"strings"
+
+	"browser/dom"
+)
+
+// Serialize returns the HTML serialization of n itself (outerHTML for
+// elements; for a Document or DocumentFragment, the serialization of its
+// children; for text/comment/PI/doctype nodes, their markup).
+func Serialize(n *dom.Node) string {
+	if n == nil {
+		return ""
+	}
+	var sb strings.Builder
+	switch n.Type {
+	case dom.DocumentNode, dom.DocumentFragmentNode:
+		serializeChildren(&sb, n)
+	default:
+		serializeNode(&sb, n)
+	}
+	return sb.String()
+}
+
+// SerializeChildren returns the HTML fragment serialization of n's
+// children (innerHTML). For <template> the template contents are used.
+func SerializeChildren(n *dom.Node) string {
+	if n == nil {
+		return ""
+	}
+	var sb strings.Builder
+	serializeChildren(&sb, n)
+	return sb.String()
+}
+
+func serializesAsVoid(n *dom.Node) bool {
+	return n.Type == dom.ElementNode && n.Namespace == dom.NamespaceHTML && dom.IsVoidElement(n.LocalName)
+}
+
+func tagNameFor(n *dom.Node) string {
+	switch n.Namespace {
+	case dom.NamespaceHTML, dom.NamespaceSVG, dom.NamespaceMathML:
+		return n.LocalName
+	}
+	return n.QualifiedName()
+}
+
+func childrenRoot(n *dom.Node) *dom.Node {
+	if n.Type == dom.ElementNode && n.Namespace == dom.NamespaceHTML && n.LocalName == "template" && n.TemplateContent != nil {
+		return n.TemplateContent
+	}
+	return n
+}
+
+func writeStartTag(sb *strings.Builder, n *dom.Node) {
+	sb.WriteByte('<')
+	sb.WriteString(tagNameFor(n))
+	for _, a := range n.Attrs {
+		sb.WriteByte(' ')
+		switch a.Namespace {
+		case "":
+			sb.WriteString(a.Name)
+		case dom.NamespaceXML:
+			sb.WriteString("xml:")
+			sb.WriteString(a.Name)
+		case dom.NamespaceXMLNS:
+			if a.Name == "xmlns" {
+				sb.WriteString("xmlns")
+			} else {
+				sb.WriteString("xmlns:")
+				sb.WriteString(a.Name)
+			}
+		case dom.NamespaceXLink:
+			sb.WriteString("xlink:")
+			sb.WriteString(a.Name)
+		default:
+			sb.WriteString(a.QualifiedName())
+		}
+		sb.WriteString(`="`)
+		escapeString(sb, a.Value, true)
+		sb.WriteByte('"')
+	}
+	sb.WriteByte('>')
+}
+
+func isRawTextParent(n *dom.Node) bool {
+	if n == nil || n.Type != dom.ElementNode || n.Namespace != dom.NamespaceHTML {
+		return false
+	}
+	switch n.LocalName {
+	case "style", "script", "xmp", "iframe", "noembed", "noframes", "plaintext":
+		return true
+	case "noscript":
+		return n.OwnerDocument != nil && n.OwnerDocument.ScriptingEnabled
+	}
+	return false
+}
+
+// writeLeaf serializes a non-element node.
+func writeLeaf(sb *strings.Builder, n *dom.Node) {
+	switch n.Type {
+	case dom.TextNode, dom.CDATASectionNode:
+		if isRawTextParent(n.Parent) {
+			sb.WriteString(n.Data)
+		} else {
+			escapeString(sb, n.Data, false)
+		}
+	case dom.CommentNode:
+		sb.WriteString("<!--")
+		sb.WriteString(n.Data)
+		sb.WriteString("-->")
+	case dom.ProcessingInstructionNode:
+		sb.WriteString("<?")
+		sb.WriteString(n.Target)
+		sb.WriteByte(' ')
+		sb.WriteString(n.Data)
+		sb.WriteString("?>")
+	case dom.DocumentTypeNode:
+		sb.WriteString("<!DOCTYPE ")
+		sb.WriteString(n.Name)
+		sb.WriteByte('>')
+	}
+}
+
+// serializeNode writes the outer serialization of n.
+func serializeNode(sb *strings.Builder, n *dom.Node) {
+	if n.Type != dom.ElementNode {
+		writeLeaf(sb, n)
+		return
+	}
+	writeStartTag(sb, n)
+	if serializesAsVoid(n) {
+		return
+	}
+	serializeChildren(sb, n)
+	sb.WriteString("</")
+	sb.WriteString(tagNameFor(n))
+	sb.WriteByte('>')
+}
+
+// serializeChildren is iterative so that deep trees cannot overflow the stack.
+func serializeChildren(sb *strings.Builder, n *dom.Node) {
+	if serializesAsVoid(n) {
+		return
+	}
+	type frame struct {
+		el   *dom.Node // element whose end tag is pending (nil for the root)
+		next *dom.Node // next child to serialize
+	}
+	stack := []frame{{nil, childrenRoot(n).FirstChild}}
+	for len(stack) > 0 {
+		top := &stack[len(stack)-1]
+		c := top.next
+		if c == nil {
+			if top.el != nil {
+				sb.WriteString("</")
+				sb.WriteString(tagNameFor(top.el))
+				sb.WriteByte('>')
+			}
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		top.next = c.NextSibling
+		if c.Type != dom.ElementNode {
+			writeLeaf(sb, c)
+			continue
+		}
+		writeStartTag(sb, c)
+		if serializesAsVoid(c) {
+			continue
+		}
+		stack = append(stack, frame{c, childrenRoot(c).FirstChild})
+	}
+}
+
+// escapeString implements "escaping a string" (attribute mode escapes '"').
+func escapeString(sb *strings.Builder, s string, attr bool) {
+	last := 0
+	for i := 0; i < len(s); i++ {
+		var rep string
+		switch s[i] {
+		case '&':
+			rep = "&amp;"
+		case '<':
+			rep = "&lt;"
+		case '>':
+			rep = "&gt;"
+		case '"':
+			if !attr {
+				continue
+			}
+			rep = "&quot;"
+		case 0xC2:
+			if i+1 < len(s) && s[i+1] == 0xA0 {
+				sb.WriteString(s[last:i])
+				sb.WriteString("&nbsp;")
+				i++
+				last = i + 1
+			}
+			continue
+		default:
+			continue
+		}
+		sb.WriteString(s[last:i])
+		sb.WriteString(rep)
+		last = i + 1
+	}
+	sb.WriteString(s[last:])
+}
+
+// EscapeText escapes s for use as HTML text content.
+func EscapeText(s string) string {
+	var sb strings.Builder
+	escapeString(&sb, s, false)
+	return sb.String()
+}
+
+// EscapeAttr escapes s for use inside a double-quoted attribute value.
+func EscapeAttr(s string) string {
+	var sb strings.Builder
+	escapeString(&sb, s, true)
+	return sb.String()
+}

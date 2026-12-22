@@ -1,0 +1,69 @@
+# html — known gaps, deliberate drops, and notes
+
+## Status
+- Tokenizer: all WHATWG states, including the 2025+ processing-instruction
+  states. The named character reference table is complete (2231 entries,
+  generated from entities.json).
+- Tree builder: all insertion modes, including the new "customizable select"
+  rules (select/option/optgroup handled in "in body", plus selectedcontent
+  cloning). Also covered: adoption agency, Noah's Ark, foster parenting,
+  templates, foreign content, quirks/limited-quirks detection, noscript per
+  scripting flag, and fragment parsing.
+- html5lib/WPT tree-construction (WPT copy, Dec 2026, 1870 tests / 3904 runs
+  with both scripting modes): 3902/3904 in spec-compatible mode. The only
+  failure is tests1.dat:1129, a 1041-byte attribute name dropped by
+  `Limits.MaxAttrNameLen` (1 KiB).
+- html5lib tokenizer tests: 7042/7042 in spec-compatible mode
+  (`KeepControlChars`). 4 tests are skipped because their input contains
+  lone surrogates, which Go strings can't represent.
+
+## Deliberate drops (policy: drop pathological input)
+All of these are configurable through `ParseOptions.Limits` and
+`ParseOptions.KeepControlChars`:
+- Control characters (except tab/LF/FF/CR) and Unicode noncharacters are
+  stripped from input text and from numeric character references. NUL
+  becomes U+FFFD or is dropped, as the spec says. This fails 7
+  entities01.dat tests ×2 (e.g. `&#x0081;`, `&#x10FFFE;`) and 267 tokenizer
+  tests. All of them pass with `KeepControlChars: true`.
+- Open-element depth limit is 512. Deeper start tags are ignored (their
+  text goes to the deepest allowed element). Raw-text elements (script,
+  style, textarea, title, ...) are always inserted, so the tokenizer state
+  stays consistent.
+- Default limits: 1024 attributes per element, 1 KiB attribute names, 1 MiB
+  attribute values, and 256-byte tag names. Longer tags are dropped
+  entirely. Comments are capped at 1 MiB and doctypes at 1 KiB. Building
+  stops after 2M nodes. Input is capped at 64 MiB.
+- `<plaintext>` keeps the spec's PLAINTEXT tokenizer state (raw text to
+  EOF), which is effectively `<pre>` with raw text.
+- `<isindex>` is no longer special in the spec, and it isn't special here
+  either. `<image>` → `<img>` is kept, since sites depend on it.
+
+## Not implemented
+- Declarative shadow DOM (`<template shadowrootmode>`): it is parsed as a
+  plain template. Template `for` patching and template content namespaces
+  are ignored as well.
+- Encoding sniffing/decoding is netload's job: input must be UTF-8. Invalid
+  UTF-8 becomes U+FFFD. `<meta charset>` reparsing isn't supported.
+- Speculative parsing / preload scanner.
+- document.write: `Parser.DocumentWrite` inserts at the insertion point and
+  tokenizes reentrantly while a script runs from `OnScript`. Nesting is
+  bounded at 32 levels; deeper writes are tokenized later by the outer
+  loop. Async/deferred scripts and "pending parsing-blocking script" are
+  engine concerns. The parser only calls `OnScript` synchronously at
+  `</script>`. An implied `document.open()` (writing after parsing
+  finishes) isn't supported: `DocumentWrite` returns false.
+- Parse errors are reported through `OnError` with codes for the common
+  cases. Not every spec error code is emitted, and the html5lib `#errors`
+  sections aren't checked.
+- `Parser.Stop()` aborts parsing. There is no "aborted" readyState handling
+  beyond that.
+
+## Testing
+- `go test ./html/` runs the embedded cases (testdata/tree/*.dat,
+  testdata/tokenizer/*.test), robustness/limit tests, chunked-input
+  equivalence tests, document.write tests and fuzz seeds.
+- External suites:
+  `HTML5LIB_TREE=<dir with *.dat> HTML5LIB_TOKENIZER=<html5lib tokenizer dir> go test ./html/ -run HTML5Lib -v`
+  (with `HTML5LIB_FAILURES=<file>`, failures are written for inspection).
+  scripted_*.dat tests run with a tiny fake script runner in script_test.go.
+- Fuzz: `go test ./html/ -run XXX -fuzz FuzzParse` / `-fuzz FuzzParseFragment`.

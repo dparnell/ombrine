@@ -1,0 +1,451 @@
+package dom
+
+import "strconv"
+
+// ElementState is a bit set of dynamic element states used by selector
+// matching. The first group is stored on Node.State; the rest are computed
+// on demand by ElementAdapter.State from attributes and form state.
+type ElementState uint32
+
+const (
+	// Stored flags.
+	StateHover ElementState = 1 << iota
+	StateActive
+	StateFocus
+	StateFocusVisible
+	StateFocusWithin
+	StateVisited
+	StateTarget
+
+	// Computed states (never stored on Node.State).
+	StateChecked
+	StateDisabled
+	StateEnabled
+	StateLink
+	StateAnyLink
+	StatePlaceholderShown
+	StateIndeterminate
+	StateRequired
+	StateOptional
+	StateReadOnly
+	StateReadWrite
+	StateDefault
+	StateDefined
+	StateOpen
+	StateValid
+	StateInvalid
+	StateTargetWithin
+	StateAutofill
+)
+
+const storedStates = StateHover | StateActive | StateFocus | StateFocusVisible |
+	StateFocusWithin | StateVisited | StateTarget
+
+var stateNames = map[string]ElementState{
+	"hover": StateHover, "active": StateActive, "focus": StateFocus,
+	"focus-visible": StateFocusVisible, "focus-within": StateFocusWithin,
+	"visited": StateVisited, "target": StateTarget, "checked": StateChecked,
+	"disabled": StateDisabled, "enabled": StateEnabled, "link": StateLink,
+	"any-link": StateAnyLink, "placeholder-shown": StatePlaceholderShown,
+	"indeterminate": StateIndeterminate, "required": StateRequired,
+	"optional": StateOptional, "read-only": StateReadOnly, "read-write": StateReadWrite,
+	"default": StateDefault, "defined": StateDefined, "open": StateOpen,
+	"valid": StateValid, "invalid": StateInvalid, "target-within": StateTargetWithin,
+	"autofill": StateAutofill,
+}
+
+// StateByName maps a pseudo-class name (without ':') to its ElementState
+// bit; ok is false for unknown names. css glue code can use it to map its
+// own state constants onto dom's.
+func StateByName(name string) (ElementState, bool) {
+	s, ok := stateNames[asciiLower(name)]
+	return s, ok
+}
+
+// HasState reports whether the element is in state s (a single bit).
+// Stored flags are read from Node.State; the others are computed.
+func (n *Node) HasState(s ElementState) bool {
+	switch s {
+	case StateHover, StateActive, StateFocus, StateFocusVisible, StateFocusWithin, StateTarget:
+		return n.State&s != 0
+	}
+	return n.Type == ElementNode && n.computedState(s)
+}
+
+// SetState sets or clears stored state flags (bumping the document version
+// when something changes).
+func (n *Node) SetState(s ElementState, on bool) {
+	s &= storedStates
+	old := n.State
+	if on {
+		n.State |= s
+	} else {
+		n.State &^= s
+	}
+	if n.State != old && n.OwnerDocument != nil {
+		n.OwnerDocument.bump()
+	}
+}
+
+func setChainState(el *Node, s ElementState, on bool) {
+	for x := el; x != nil; x = x.Parent {
+		if x.Type == ElementNode {
+			x.SetState(s, on)
+		}
+	}
+}
+
+// Hovered returns the element the pointer is over (or nil).
+func (d *Document) Hovered() *Node { return d.hovered }
+
+// SetHover makes el the hovered element: el and its ancestors match :hover.
+func (d *Document) SetHover(el *Node) {
+	if d.hovered == el {
+		return
+	}
+	if d.hovered != nil {
+		setChainState(d.hovered, StateHover, false)
+	}
+	d.hovered = el
+	if el != nil {
+		setChainState(el, StateHover, true)
+	}
+}
+
+// ActiveNode returns the element being activated (mouse down), or nil.
+func (d *Document) ActiveNode() *Node { return d.active }
+
+// SetActive makes el (and its ancestors) match :active; nil clears.
+func (d *Document) SetActive(el *Node) {
+	if d.active == el {
+		return
+	}
+	if d.active != nil {
+		setChainState(d.active, StateActive, false)
+	}
+	d.active = el
+	if el != nil {
+		setChainState(el, StateActive, true)
+	}
+}
+
+// Target returns the :target element.
+func (d *Document) Target() *Node { return d.target }
+
+// SetTarget sets the element matching :target (the fragment's indicated element).
+func (d *Document) SetTarget(el *Node) {
+	if d.target == el {
+		return
+	}
+	if d.target != nil {
+		d.target.SetState(StateTarget, false)
+	}
+	d.target = el
+	if el != nil {
+		el.SetState(StateTarget, true)
+	}
+}
+
+// Focused returns the focused element (nil if none).
+func (d *Document) Focused() *Node { return d.focused }
+
+// SetFocus moves focus to el (nil = no focused element). focusVisible
+// controls :focus-visible (true for keyboard focus). The caller fires
+// focus/blur events.
+func (d *Document) SetFocus(el *Node, focusVisible bool) {
+	if d.focused != nil {
+		d.focused.SetState(StateFocus|StateFocusVisible, false)
+		setChainState(d.focused, StateFocusWithin, false)
+	}
+	d.focused = el
+	if el != nil {
+		el.SetState(StateFocus, true)
+		if focusVisible {
+			el.SetState(StateFocusVisible, true)
+		}
+		setChainState(el, StateFocusWithin, true)
+	}
+}
+
+// ActiveElement implements document.activeElement: the focused element, or
+// the body element, or the document element.
+func (d *Document) ActiveElement() *Node {
+	if d.focused != nil && d.focused.IsConnected() && d.focused.OwnerDocument == d {
+		return d.focused
+	}
+	if b := d.Body(); b != nil {
+		return b
+	}
+	return d.DocumentElement()
+}
+
+// removedSubtreeState fixes focus/hover/active/target pointers when the
+// subtree rooted at n was removed from parent.
+func (d *Document) removedSubtreeState(n, parent *Node) {
+	if d.focused != nil && n.IsInclusiveAncestorOf(d.focused) {
+		d.focused.SetState(StateFocus|StateFocusVisible, false)
+		setChainState(d.focused, StateFocusWithin, false)
+		d.focused = nil
+	}
+	newPtr := parent
+	if parent.Type != ElementNode {
+		newPtr = nil
+	}
+	if d.hovered != nil && n.IsInclusiveAncestorOf(d.hovered) {
+		for x := d.hovered; x != nil; x = x.Parent {
+			x.SetState(StateHover, false)
+		}
+		d.hovered = newPtr
+	}
+	if d.active != nil && n.IsInclusiveAncestorOf(d.active) {
+		for x := d.active; x != nil; x = x.Parent {
+			x.SetState(StateActive, false)
+		}
+		d.active = newPtr
+	}
+	if d.target != nil && n.IsInclusiveAncestorOf(d.target) {
+		d.target.SetState(StateTarget, false)
+		d.target = nil
+	}
+}
+
+// TabIndex returns the tabIndex IDL value.
+func (n *Node) TabIndex() int {
+	if v, ok := n.getAttrNoNS("tabindex"); ok {
+		if i, err := strconv.Atoi(TrimASCIIWhitespace(v)); err == nil {
+			return i
+		}
+	}
+	if n.IsFocusableByDefault() {
+		return 0
+	}
+	return -1
+}
+
+// IsFocusableByDefault reports whether the element is focusable without a
+// tabindex attribute.
+func (n *Node) IsFocusableByDefault() bool {
+	if n.Type != ElementNode {
+		return false
+	}
+	if n.Namespace == NamespaceSVG && n.LocalName == "a" {
+		return n.HasAttribute("href") || n.HasAttributeNS(NamespaceXLink, "href")
+	}
+	if !n.IsHTML() {
+		return false
+	}
+	switch n.LocalName {
+	case "a", "area":
+		return n.HasAttribute("href")
+	case "button", "select", "textarea":
+		return !n.IsDisabled()
+	case "input":
+		return n.InputType() != "hidden" && !n.IsDisabled()
+	case "iframe", "embed", "object":
+		return true
+	case "summary":
+		p := n.Parent
+		return p.IsHTMLElement("details") && p.firstSummary() == n
+	}
+	return n.IsContentEditable() && (n.Parent == nil || !n.Parent.IsContentEditable())
+}
+
+// IsFocusable reports whether the element can be focused (focusable area).
+func (n *Node) IsFocusable() bool {
+	if n.Type != ElementNode {
+		return false
+	}
+	if n.IsDisabled() {
+		return false
+	}
+	if _, ok := n.getAttrNoNS("tabindex"); ok {
+		return true
+	}
+	return n.IsFocusableByDefault()
+}
+
+func (n *Node) firstSummary() *Node {
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		if c.IsHTMLElement("summary") {
+			return c
+		}
+	}
+	return nil
+}
+
+// IsLink reports whether the element is a hyperlink matching :any-link
+// (a/area with href in HTML, a with href in SVG).
+func (n *Node) IsLink() bool {
+	if n.Type != ElementNode {
+		return false
+	}
+	if n.Namespace == NamespaceHTML && (n.LocalName == "a" || n.LocalName == "area") {
+		return n.HasAttribute("href")
+	}
+	if n.Namespace == NamespaceSVG && n.LocalName == "a" {
+		return n.HasAttribute("href") || n.HasAttributeNS(NamespaceXLink, "href")
+	}
+	return false
+}
+
+// Href returns the href attribute of a/area/link/base (or SVG a/image/use
+// with href or xlink:href) resolved against the document base URL. If the
+// attribute cannot be parsed, the raw value is returned. ok is false when
+// the element has no href attribute.
+func (n *Node) Href() (string, bool) {
+	v, ok := n.getAttrNoNS("href")
+	if !ok && n.Namespace == NamespaceSVG {
+		v, ok = n.GetAttributeNS(NamespaceXLink, "href")
+	}
+	if !ok {
+		return "", false
+	}
+	if r, ok2 := n.OwnerDocument.ResolveURL(v); ok2 {
+		return r, true
+	}
+	return v, true
+}
+
+// ResolveURLAttr resolves the named attribute (src, action, poster, ...)
+// against the document base URL; "" if absent.
+func (n *Node) ResolveURLAttr(name string) string {
+	v, ok := n.getAttrNoNS(name)
+	if !ok {
+		return ""
+	}
+	if r, ok2 := n.OwnerDocument.ResolveURL(v); ok2 {
+		return r
+	}
+	return v
+}
+
+// Lang returns the element's language (xml:lang or lang on the nearest
+// inclusive ancestor), or "".
+func (n *Node) Lang() string {
+	for x := n; x != nil; x = x.Parent {
+		if x.Type != ElementNode {
+			continue
+		}
+		if v, ok := x.GetAttributeNS(NamespaceXML, "lang"); ok {
+			return v
+		}
+		if x.Namespace == NamespaceHTML || x.Namespace == NamespaceSVG {
+			if v, ok := x.getAttrNoNS("lang"); ok {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+// IsVoidElement reports whether the HTML element local name is a void element.
+func IsVoidElement(local string) bool {
+	switch local {
+	case "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
+		"source", "track", "wbr", "basefont", "bgsound", "frame", "keygen", "param":
+		return true
+	}
+	return false
+}
+
+// computedState returns whether the computed (non-stored) state s applies.
+func (n *Node) computedState(s ElementState) bool {
+	switch s {
+	case StateChecked:
+		if n.IsHTMLElement("input") {
+			t := n.InputType()
+			return (t == "checkbox" || t == "radio") && n.Checked()
+		}
+		if n.IsHTMLElement("option") {
+			return n.Selected()
+		}
+		return false
+	case StateDisabled:
+		return n.CanBeDisabled() && n.IsDisabled()
+	case StateEnabled:
+		return n.CanBeDisabled() && !n.IsDisabled()
+	case StateLink:
+		return n.IsLink() && n.State&StateVisited == 0
+	case StateVisited:
+		return n.IsLink() && n.State&StateVisited != 0
+	case StateAnyLink:
+		return n.IsLink()
+	case StatePlaceholderShown:
+		if n.IsHTMLElement("input") || n.IsHTMLElement("textarea") {
+			_, has := n.getAttrNoNS("placeholder")
+			return has && n.Value() == ""
+		}
+		return false
+	case StateIndeterminate:
+		if n.IsHTMLElement("input") {
+			switch n.InputType() {
+			case "checkbox":
+				return n.Indeterminate()
+			case "radio":
+				if n.GetAttr("name") == "" {
+					return !n.Checked()
+				}
+				for _, r := range n.RadioGroup() {
+					if r.Checked() {
+						return false
+					}
+				}
+				return true
+			}
+		}
+		if n.IsHTMLElement("progress") {
+			return !n.HasAttribute("value")
+		}
+		return false
+	case StateRequired, StateOptional:
+		if n.IsHTMLElement("input") || n.IsHTMLElement("select") || n.IsHTMLElement("textarea") {
+			req := n.HasAttribute("required")
+			if s == StateRequired {
+				return req
+			}
+			return !req
+		}
+		return false
+	case StateReadOnly:
+		return n.IsReadOnly()
+	case StateReadWrite:
+		return !n.IsReadOnly()
+	case StateDefault:
+		if n.IsHTMLElement("input") {
+			t := n.InputType()
+			return (t == "checkbox" || t == "radio") && n.HasAttribute("checked")
+		}
+		if n.IsHTMLElement("option") {
+			return n.HasAttribute("selected")
+		}
+		return false
+	case StateDefined:
+		return true
+	case StateOpen:
+		if n.IsHTMLElement("details") || n.IsHTMLElement("dialog") {
+			return n.HasAttribute("open")
+		}
+		return false
+	case StateValid, StateInvalid:
+		valid := true
+		if n.IsHTMLElement("input") || n.IsHTMLElement("textarea") || n.IsHTMLElement("select") {
+			if n.HasAttribute("required") && !n.IsDisabled() {
+				if n.IsHTMLElement("input") && (n.InputType() == "checkbox" || n.InputType() == "radio") {
+					valid = n.Checked()
+				} else {
+					valid = n.Value() != ""
+				}
+			}
+		} else if !n.IsHTMLElement("form") && !n.IsHTMLElement("fieldset") {
+			return false
+		}
+		if s == StateValid {
+			return valid
+		}
+		return !valid
+	case StateTargetWithin:
+		t := n.OwnerDocument.target
+		return t != nil && n.IsInclusiveAncestorOf(t)
+	}
+	return false
+}

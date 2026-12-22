@@ -1,0 +1,720 @@
+package dom
+
+import (
+	"strings"
+	"unicode/utf8"
+)
+
+// ---------------------------------------------------------------------------
+// Name validation (DOM Standard "valid ... name" productions, 2025 relaxed rules)
+
+// IsValidElementLocalName reports whether s is a valid element local name.
+func IsValidElementLocalName(s string) bool {
+	if s == "" {
+		return false
+	}
+	c0 := s[0]
+	if isASCIIAlpha(c0) {
+		for i := 0; i < len(s); i++ {
+			switch s[i] {
+			case ' ', '\t', '\n', '\f', '\r', 0, '/', '>':
+				return false
+			}
+		}
+		return true
+	}
+	r0, sz := utf8.DecodeRuneInString(s)
+	if !(r0 == ':' || r0 == '_' || r0 >= 0x80) {
+		return false
+	}
+	for _, r := range s[sz:] {
+		if !(isASCIIAlnumRune(r) || r == '-' || r == '.' || r == ':' || r == '_' || r >= 0x80) {
+			return false
+		}
+	}
+	return true
+}
+
+// IsValidAttributeLocalName reports whether s is a valid attribute local name.
+func IsValidAttributeLocalName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ', '\t', '\n', '\f', '\r', 0, '/', '=', '>':
+			return false
+		}
+	}
+	return true
+}
+
+// IsValidNamespacePrefix reports whether s is a valid namespace prefix.
+func IsValidNamespacePrefix(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ', '\t', '\n', '\f', '\r', 0, '/', '>':
+			return false
+		}
+	}
+	return true
+}
+
+// IsValidDoctypeName reports whether s is a valid doctype name.
+func IsValidDoctypeName(s string) bool {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ', '\t', '\n', '\f', '\r', 0, '>':
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIAlpha(c byte) bool { return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' }
+func isASCIIAlnumRune(r rune) bool {
+	return 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9'
+}
+
+// isXMLName is a simplified XML Name check (used for PI targets).
+func isXMLName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		start := r == ':' || r == '_' || isASCIIAlnumRune(r) && !('0' <= r && r <= '9') || r >= 0xC0 && r != 0xD7 && r != 0xF7
+		if i == 0 {
+			if !start {
+				return false
+			}
+			continue
+		}
+		if !(start || r == '-' || r == '.' || '0' <= r && r <= '9' || r == 0xB7) {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateAndExtract implements "validate and extract" for createElementNS
+// (element=true) and setAttributeNS / createAttributeNS (element=false).
+func ValidateAndExtract(ns, qname string, element bool) (nsOut, prefix, local string, err error) {
+	prefix, local = "", qname
+	hasPrefix := false
+	if i := strings.IndexByte(qname, ':'); i >= 0 {
+		prefix, local = qname[:i], qname[i+1:]
+		hasPrefix = true
+		if !IsValidNamespacePrefix(prefix) {
+			return "", "", "", newErr("InvalidCharacterError", "invalid namespace prefix")
+		}
+	}
+	if element {
+		if !IsValidElementLocalName(local) {
+			return "", "", "", newErr("InvalidCharacterError", "invalid element name")
+		}
+	} else if !IsValidAttributeLocalName(local) {
+		return "", "", "", newErr("InvalidCharacterError", "invalid attribute name")
+	}
+	if hasPrefix && ns == "" {
+		return "", "", "", newErr("NamespaceError", "prefix without namespace")
+	}
+	if prefix == "xml" && ns != NamespaceXML {
+		return "", "", "", newErr("NamespaceError", "xml prefix requires the XML namespace")
+	}
+	if (qname == "xmlns" || prefix == "xmlns") != (ns == NamespaceXMLNS) {
+		return "", "", "", newErr("NamespaceError", "xmlns requires the XMLNS namespace")
+	}
+	return ns, prefix, local, nil
+}
+
+// ---------------------------------------------------------------------------
+// Attribute access
+
+// lowersAttrNames reports whether attribute-name lookups lowercase the name
+// (HTML element in an HTML document).
+func (n *Node) lowersAttrNames() bool {
+	return n.Namespace == NamespaceHTML && n.OwnerDocument != nil && n.OwnerDocument.IsHTML
+}
+
+func (n *Node) attrIndexByQName(qname string) int {
+	if n.lowersAttrNames() {
+		qname = asciiLower(qname)
+	}
+	for i := range n.Attrs {
+		a := &n.Attrs[i]
+		if a.Prefix == "" {
+			if a.Name == qname {
+				return i
+			}
+		} else if len(qname) == len(a.Prefix)+1+len(a.Name) && a.QualifiedName() == qname {
+			return i
+		}
+	}
+	return -1
+}
+
+func (n *Node) attrIndexNS(ns, local string) int {
+	for i := range n.Attrs {
+		if n.Attrs[i].Name == local && n.Attrs[i].Namespace == ns {
+			return i
+		}
+	}
+	return -1
+}
+
+// getAttrNoNS returns the value of the no-namespace attribute local (exact match).
+func (n *Node) getAttrNoNS(local string) (string, bool) {
+	for i := range n.Attrs {
+		if n.Attrs[i].Name == local && n.Attrs[i].Namespace == "" {
+			return n.Attrs[i].Value, true
+		}
+	}
+	return "", false
+}
+
+// GetAttribute implements Element.getAttribute (ok=false means null).
+func (n *Node) GetAttribute(name string) (string, bool) {
+	if i := n.attrIndexByQName(name); i >= 0 {
+		return n.Attrs[i].Value, true
+	}
+	return "", false
+}
+
+// GetAttr returns the attribute value or "" (convenience).
+func (n *Node) GetAttr(name string) string {
+	v, _ := n.GetAttribute(name)
+	return v
+}
+
+// GetAttributeNS implements Element.getAttributeNS.
+func (n *Node) GetAttributeNS(ns, local string) (string, bool) {
+	if i := n.attrIndexNS(ns, local); i >= 0 {
+		return n.Attrs[i].Value, true
+	}
+	return "", false
+}
+
+// HasAttribute implements Element.hasAttribute.
+func (n *Node) HasAttribute(name string) bool { return n.attrIndexByQName(name) >= 0 }
+
+// HasAttr is an alias of HasAttribute (boolean attributes).
+func (n *Node) HasAttr(name string) bool { return n.attrIndexByQName(name) >= 0 }
+
+// HasAttributeNS implements Element.hasAttributeNS.
+func (n *Node) HasAttributeNS(ns, local string) bool { return n.attrIndexNS(ns, local) >= 0 }
+
+// HasAttributes implements Element.hasAttributes.
+func (n *Node) HasAttributes() bool { return len(n.Attrs) > 0 }
+
+// GetAttributeNames implements Element.getAttributeNames.
+func (n *Node) GetAttributeNames() []string {
+	out := make([]string, len(n.Attrs))
+	for i, a := range n.Attrs {
+		out[i] = a.QualifiedName()
+	}
+	return out
+}
+
+// SetAttribute implements Element.setAttribute without name validation
+// (see SetAttributeChecked).
+func (n *Node) SetAttribute(name, value string) {
+	if n.Type != ElementNode {
+		return
+	}
+	if n.lowersAttrNames() {
+		name = asciiLower(name)
+	}
+	if i := n.attrIndexByQName(name); i >= 0 {
+		n.changeAttr(i, value)
+		return
+	}
+	n.appendAttr(Attr{Name: name, Value: value})
+}
+
+// SetAttributeChecked implements Element.setAttribute with
+// InvalidCharacterError checking.
+func (n *Node) SetAttributeChecked(name, value string) error {
+	if !IsValidAttributeLocalName(name) {
+		return newErr("InvalidCharacterError", "invalid attribute name")
+	}
+	n.SetAttribute(name, value)
+	return nil
+}
+
+// SetAttributeNS implements Element.setAttributeNS.
+func (n *Node) SetAttributeNS(ns, qname, value string) error {
+	ns, prefix, local, err := ValidateAndExtract(ns, qname, false)
+	if err != nil {
+		return err
+	}
+	n.SetAttributeNSUnchecked(ns, prefix, local, value)
+	return nil
+}
+
+// SetAttributeNSUnchecked sets the attribute (ns, local) without validation.
+func (n *Node) SetAttributeNSUnchecked(ns, prefix, local, value string) {
+	if i := n.attrIndexNS(ns, local); i >= 0 {
+		n.changeAttr(i, value)
+		return
+	}
+	n.appendAttr(Attr{Namespace: ns, Prefix: prefix, Name: local, Value: value})
+}
+
+// RemoveAttribute implements Element.removeAttribute.
+func (n *Node) RemoveAttribute(name string) {
+	if i := n.attrIndexByQName(name); i >= 0 {
+		n.removeAttrAt(i)
+	}
+}
+
+// RemoveAttributeNS implements Element.removeAttributeNS.
+func (n *Node) RemoveAttributeNS(ns, local string) {
+	if i := n.attrIndexNS(ns, local); i >= 0 {
+		n.removeAttrAt(i)
+	}
+}
+
+// ToggleAttribute implements Element.toggleAttribute (force may be nil).
+func (n *Node) ToggleAttribute(name string, force *bool) (bool, error) {
+	if !IsValidAttributeLocalName(name) {
+		return false, newErr("InvalidCharacterError", "invalid attribute name")
+	}
+	if n.lowersAttrNames() {
+		name = asciiLower(name)
+	}
+	i := n.attrIndexByQName(name)
+	if i < 0 {
+		if force == nil || *force {
+			n.appendAttr(Attr{Name: name})
+			return true, nil
+		}
+		return false, nil
+	}
+	if force == nil || !*force {
+		n.removeAttrAt(i)
+		return false, nil
+	}
+	return true, nil
+}
+
+// SetBoolAttr adds (value "") or removes a boolean attribute.
+func (n *Node) SetBoolAttr(name string, on bool) {
+	if on {
+		if !n.HasAttribute(name) {
+			n.SetAttribute(name, "")
+		}
+	} else {
+		n.RemoveAttribute(name)
+	}
+}
+
+// InitAttrs sets the attribute list of a freshly created element (no
+// mutation records) and runs the element's reset algorithm. Used by the
+// HTML parser ("create an element for a token").
+func (n *Node) InitAttrs(attrs []Attr) {
+	n.Attrs = attrs
+	for _, a := range attrs {
+		if a.Namespace == "" {
+			n.attributeChanged(a.Name, "", a.Value, false)
+		}
+	}
+}
+
+// AppendAttrUnchecked appends an attribute without checking for duplicates
+// (used by the parser when merging attributes onto <html>/<body>).
+func (n *Node) AppendAttrUnchecked(a Attr) { n.appendAttr(a) }
+
+func (n *Node) changeAttr(i int, value string) {
+	a := &n.Attrs[i]
+	old := a.Value
+	n.OwnerDocument.queueAttr(n, a.Name, a.Namespace, old, true)
+	a.Value = value
+	n.OwnerDocument.bump()
+	n.attributeChanged(a.Name, a.Namespace, value, false)
+}
+
+func (n *Node) appendAttr(a Attr) {
+	n.OwnerDocument.queueAttr(n, a.Name, a.Namespace, "", false)
+	n.Attrs = append(n.Attrs, a)
+	n.OwnerDocument.bump()
+	n.attributeChanged(a.Name, a.Namespace, a.Value, false)
+}
+
+func (n *Node) removeAttrAt(i int) {
+	a := n.Attrs[i]
+	n.OwnerDocument.queueAttr(n, a.Name, a.Namespace, a.Value, true)
+	n.Attrs = append(n.Attrs[:i:i], n.Attrs[i+1:]...)
+	n.OwnerDocument.bump()
+	n.attributeChanged(a.Name, a.Namespace, "", true)
+}
+
+// attributeChanged runs the "attribute change steps".
+func (n *Node) attributeChanged(local, ns, value string, removed bool) {
+	if ns != "" {
+		return
+	}
+	switch local {
+	case "class":
+		if n.rare != nil {
+			n.rare.classValid = false
+		}
+	}
+	if n.Namespace != NamespaceHTML {
+		return
+	}
+	switch {
+	case local == "checked" && n.LocalName == "input":
+		f := n.formData()
+		if !f.checkedDirty {
+			f.checked = !removed
+		}
+	case local == "selected" && n.LocalName == "option":
+		f := n.formData()
+		if !f.selectedDirty {
+			f.selected = !removed
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// id / class / style helpers
+
+// ID returns the id attribute.
+func (n *Node) ID() string {
+	v, _ := n.getAttrNoNS("id")
+	return v
+}
+
+// SetID sets the id attribute.
+func (n *Node) SetID(id string) { n.SetAttribute("id", id) }
+
+// ClassName returns the class attribute.
+func (n *Node) ClassName() string {
+	v, _ := n.getAttrNoNS("class")
+	return v
+}
+
+// SetClassName sets the class attribute.
+func (n *Node) SetClassName(s string) { n.SetAttribute("class", s) }
+
+// ClassList returns the element's classes (cached; do not modify the slice).
+func (n *Node) ClassList() []string {
+	if n.Type != ElementNode {
+		return nil
+	}
+	src, ok := n.getAttrNoNS("class")
+	if !ok {
+		return nil
+	}
+	r := n.rareData()
+	if !r.classValid || r.classSrc != src {
+		r.classSrc = src
+		r.classList = orderedSetParse(src)
+		r.classValid = true
+	}
+	return r.classList
+}
+
+// HasClass reports whether the element has class name (ASCII
+// case-insensitively in quirks mode documents).
+func (n *Node) HasClass(name string) bool {
+	quirks := n.OwnerDocument != nil && n.OwnerDocument.Mode == Quirks
+	for _, c := range n.ClassList() {
+		if c == name || quirks && asciiLower(c) == asciiLower(name) {
+			return true
+		}
+	}
+	return false
+}
+
+// StyleAttr returns the style attribute string.
+func (n *Node) StyleAttr() string {
+	v, _ := n.getAttrNoNS("style")
+	return v
+}
+
+// SetStyleAttr sets the style attribute string.
+func (n *Node) SetStyleAttr(s string) { n.SetAttribute("style", s) }
+
+func orderedSetParse(s string) []string {
+	toks := SplitASCIIWhitespace(s)
+	if len(toks) < 2 {
+		return toks
+	}
+	out := toks[:0:0]
+	for _, t := range toks {
+		dup := false
+		for _, o := range out {
+			if o == t {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// ---------------------------------------------------------------------------
+// DOMTokenList
+
+// TokenList is a DOMTokenList view of a space-separated attribute
+// (classList, relList, sandbox, ...).
+type TokenList struct {
+	El   *Node
+	Attr string
+}
+
+// TokenList returns a DOMTokenList for attribute attr of the element.
+func (n *Node) TokenList(attr string) TokenList { return TokenList{n, attr} }
+
+// Items returns the ordered set of tokens.
+func (t TokenList) Items() []string {
+	if t.Attr == "class" {
+		return t.El.ClassList()
+	}
+	v, _ := t.El.getAttrNoNS(t.Attr)
+	return orderedSetParse(v)
+}
+
+// Len returns the number of tokens.
+func (t TokenList) Len() int { return len(t.Items()) }
+
+// Item returns the i-th token.
+func (t TokenList) Item(i int) (string, bool) {
+	it := t.Items()
+	if i < 0 || i >= len(it) {
+		return "", false
+	}
+	return it[i], true
+}
+
+// Contains reports whether token is present.
+func (t TokenList) Contains(token string) bool {
+	for _, x := range t.Items() {
+		if x == token {
+			return true
+		}
+	}
+	return false
+}
+
+// Value returns the attribute value.
+func (t TokenList) Value() string {
+	v, _ := t.El.getAttrNoNS(t.Attr)
+	return v
+}
+
+// SetValue sets the attribute value.
+func (t TokenList) SetValue(v string) { t.El.SetAttribute(t.Attr, v) }
+
+func validateToken(tok string) error {
+	if tok == "" {
+		return newErr("SyntaxError", "empty token")
+	}
+	for i := 0; i < len(tok); i++ {
+		if isASCIIWhitespace(tok[i]) {
+			return newErr("InvalidCharacterError", "token contains whitespace")
+		}
+	}
+	return nil
+}
+
+func (t TokenList) update(set []string) {
+	_, has := t.El.getAttrNoNS(t.Attr)
+	if !has && len(set) == 0 {
+		return
+	}
+	t.El.SetAttribute(t.Attr, strings.Join(set, " "))
+}
+
+// Add implements DOMTokenList.add.
+func (t TokenList) Add(tokens ...string) error {
+	for _, tok := range tokens {
+		if err := validateToken(tok); err != nil {
+			return err
+		}
+	}
+	set := append([]string(nil), t.Items()...)
+	for _, tok := range tokens {
+		found := false
+		for _, x := range set {
+			if x == tok {
+				found = true
+				break
+			}
+		}
+		if !found {
+			set = append(set, tok)
+		}
+	}
+	t.update(set)
+	return nil
+}
+
+// Remove implements DOMTokenList.remove.
+func (t TokenList) Remove(tokens ...string) error {
+	for _, tok := range tokens {
+		if err := validateToken(tok); err != nil {
+			return err
+		}
+	}
+	var set []string
+	for _, x := range t.Items() {
+		keep := true
+		for _, tok := range tokens {
+			if x == tok {
+				keep = false
+				break
+			}
+		}
+		if keep {
+			set = append(set, x)
+		}
+	}
+	t.update(set)
+	return nil
+}
+
+// Toggle implements DOMTokenList.toggle (force may be nil).
+func (t TokenList) Toggle(token string, force *bool) (bool, error) {
+	if err := validateToken(token); err != nil {
+		return false, err
+	}
+	if t.Contains(token) {
+		if force == nil || !*force {
+			return false, t.Remove(token)
+		}
+		return true, nil
+	}
+	if force == nil || *force {
+		return true, t.Add(token)
+	}
+	return false, nil
+}
+
+// Replace implements DOMTokenList.replace.
+func (t TokenList) Replace(token, newToken string) (bool, error) {
+	if err := validateToken(token); err != nil {
+		return false, err
+	}
+	if err := validateToken(newToken); err != nil {
+		return false, err
+	}
+	items := t.Items()
+	idx := -1
+	for i, x := range items {
+		if x == token {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return false, nil
+	}
+	var set []string
+	placed := false
+	for i, x := range items {
+		switch {
+		case i == idx:
+			if !placed {
+				set = append(set, newToken)
+				placed = true
+			}
+		case x == newToken:
+			if !placed && i < idx {
+				set = append(set, newToken)
+				placed = true
+			}
+		default:
+			set = append(set, x)
+		}
+	}
+	t.update(set)
+	return true, nil
+}
+
+// ---------------------------------------------------------------------------
+// dataset
+
+// DatasetGet returns the value of data-* attribute for the camelCase name.
+func (n *Node) DatasetGet(name string) (string, bool) {
+	attr, ok := datasetAttrName(name)
+	if !ok {
+		return "", false
+	}
+	return n.getAttrNoNS(attr)
+}
+
+// DatasetSet implements the DOMStringMap setter.
+func (n *Node) DatasetSet(name, value string) error {
+	for i := 0; i+1 < len(name); i++ {
+		if name[i] == '-' && 'a' <= name[i+1] && name[i+1] <= 'z' {
+			return newErr("SyntaxError", "invalid dataset name")
+		}
+	}
+	attr, _ := datasetAttrName(name)
+	if !IsValidAttributeLocalName(attr) {
+		return newErr("InvalidCharacterError", "invalid attribute name")
+	}
+	n.SetAttribute(attr, value)
+	return nil
+}
+
+// DatasetDelete implements the DOMStringMap deleter.
+func (n *Node) DatasetDelete(name string) {
+	if attr, ok := datasetAttrName(name); ok {
+		n.RemoveAttribute(attr)
+	}
+}
+
+// DatasetNames returns the camelCase names of the element's data-* attributes.
+func (n *Node) DatasetNames() []string {
+	var out []string
+	for _, a := range n.Attrs {
+		if a.Namespace != "" || !strings.HasPrefix(a.Name, "data-") {
+			continue
+		}
+		rest := a.Name[5:]
+		upperOK := true
+		for i := 0; i < len(rest); i++ {
+			if 'A' <= rest[i] && rest[i] <= 'Z' {
+				upperOK = false
+			}
+		}
+		if !upperOK {
+			continue
+		}
+		var sb strings.Builder
+		for i := 0; i < len(rest); i++ {
+			if rest[i] == '-' && i+1 < len(rest) && 'a' <= rest[i+1] && rest[i+1] <= 'z' {
+				sb.WriteByte(rest[i+1] - 32)
+				i++
+				continue
+			}
+			sb.WriteByte(rest[i])
+		}
+		out = append(out, sb.String())
+	}
+	return out
+}
+
+func datasetAttrName(name string) (string, bool) {
+	var sb strings.Builder
+	sb.WriteString("data-")
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if 'A' <= c && c <= 'Z' {
+			sb.WriteByte('-')
+			sb.WriteByte(c + 32)
+		} else {
+			sb.WriteByte(c)
+		}
+	}
+	return sb.String(), true
+}
