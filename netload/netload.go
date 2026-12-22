@@ -1,0 +1,440 @@
+// Package netload loads resources for the browser: http(s) via net/http
+// (pure-Go TLS), file:, data:, about:blank and registered schemes (e.g.
+// blob: from webapi). It handles redirects, cookies, an in-memory HTTP
+// cache, Content-Encoding with decompression-bomb protection, MIME
+// sniffing, charset sniffing/decoding and WHATWG-style URL parsing.
+//
+// All input from the network is treated as hostile: every body, header,
+// URL and label is size-capped before buffering, and malformed input
+// yields errors, never panics.
+package netload
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Defaults.
+const (
+	DefaultMaxBodySize     = 50 << 20
+	DefaultMaxImageSize    = 32 << 20
+	DefaultMaxScriptSize   = 16 << 20
+	DefaultMaxRedirects    = 20
+	DefaultTimeout         = 60 * time.Second
+	DefaultUserAgent       = "Mozilla/5.0 (X11; Linux x86_64) browser-go/0.1 (like Gecko)"
+	DefaultAcceptLanguage  = "en-US,en;q=0.9"
+	maxResponseHeaderBytes = 256 << 10
+	dialTimeout            = 15 * time.Second
+	tlsHandshakeTimeout    = 15 * time.Second
+	responseHeaderTimeout  = 30 * time.Second
+	idleConnTimeout        = 90 * time.Second
+)
+
+// Destination is the Fetch request destination; it selects Accept
+// headers and size limits.
+type Destination int
+
+const (
+	DestEmpty    Destination = iota // fetch() / XMLHttpRequest
+	DestDocument                    // top-level navigation
+	DestIframe                      // nested navigation
+	DestStyle
+	DestScript
+	DestImage
+	DestFont
+	DestMedia
+	DestObject
+)
+
+func (d Destination) String() string {
+	switch d {
+	case DestDocument:
+		return "document"
+	case DestIframe:
+		return "iframe"
+	case DestStyle:
+		return "style"
+	case DestScript:
+		return "script"
+	case DestImage:
+		return "image"
+	case DestFont:
+		return "font"
+	case DestMedia:
+		return "media"
+	case DestObject:
+		return "object"
+	}
+	return "empty"
+}
+
+func (d Destination) isNavigation() bool { return d == DestDocument || d == DestIframe }
+
+// CacheMode is the Fetch request cache mode.
+type CacheMode int
+
+const (
+	CacheDefault CacheMode = iota
+	CacheNoStore
+	CacheReload
+	CacheNoCache
+	CacheForceCache
+	CacheOnlyIfCached
+)
+
+// CredentialsMode controls cookies (Fetch credentials mode).
+type CredentialsMode int
+
+const (
+	CredentialsInclude    CredentialsMode = iota // send/store cookies (default)
+	CredentialsSameOrigin                        // only for same-origin requests
+	CredentialsOmit                              // never
+)
+
+// RedirectMode is the Fetch redirect mode.
+type RedirectMode int
+
+const (
+	RedirectFollow RedirectMode = iota
+	RedirectError
+	RedirectManual // return the 3xx response itself
+)
+
+// Request describes a resource load.
+type Request struct {
+	URL    *url.URL
+	Method string // default GET
+	Header http.Header
+	Body   []byte
+	Dest   Destination
+
+	// Initiator is the URL of the document that started the request; nil
+	// means a browser-initiated navigation (typed URL, command line).
+	// It drives the file: policy, the default referrer, credentials
+	// same-origin checks and SameSite.
+	Initiator *url.URL
+	// TopLevel is the top-level document URL ("site for cookies") for
+	// subresource and iframe loads; if nil, Initiator is used. It is
+	// ignored for DestDocument (a top-level navigation is judged against
+	// its Initiator).
+	TopLevel *url.URL
+	// Referrer overrides the referrer URL (default: Initiator).
+	// NoReferrer suppresses it.
+	Referrer       *url.URL
+	NoReferrer     bool
+	ReferrerPolicy string
+
+	Cache       CacheMode
+	Credentials CredentialsMode
+	Redirect    RedirectMode
+	// MaxBodySize overrides the loader's per-destination limit if > 0.
+	MaxBodySize int64
+}
+
+// Response is a loaded resource. Non-2xx HTTP statuses are returned as
+// responses, not errors.
+type Response struct {
+	URL        *url.URL   // final URL (after redirects)
+	URLList    []*url.URL // every URL fetched, in order
+	Status     int
+	StatusText string
+	Header     http.Header
+	Body       []byte
+	// ContentType is the computed MIME type essence after sniffing, e.g.
+	// "text/html"; Charset is the charset parameter of the Content-Type
+	// header ("" if absent or if sniffing changed the type).
+	ContentType string
+	Charset     string
+	MIMEType    MIMEType
+	Redirected  bool
+	FromCache   bool
+	NoSniff     bool
+}
+
+// OK reports a 2xx status.
+func (r *Response) OK() bool { return r.Status >= 200 && r.Status < 300 }
+
+// finishType computes ContentType/Charset/MIMEType from headers + body.
+func (r *Response) finishType() {
+	r.NoSniff = strings.EqualFold(trimHTTPWhitespace(firstToken(r.Header.Get("X-Content-Type-Options"))), "nosniff")
+	ctHeader := r.Header.Get("Content-Type")
+	if len(r.Header.Values("Content-Type")) > 1 {
+		ctHeader = strings.Join(r.Header.Values("Content-Type"), ", ")
+	}
+	computed := SniffMIME(ctHeader, r.NoSniff, r.Body)
+	mt, ok := ParseMIMEType(computed)
+	if !ok {
+		mt = MIMEType{Type: "application", Subtype: "octet-stream"}
+	}
+	r.MIMEType = mt
+	r.ContentType = mt.Essence()
+	r.Charset = strings.ToLower(mt.Param("charset"))
+}
+
+func firstToken(s string) string {
+	if i := strings.IndexByte(s, ','); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
+// Text decodes the body to a string: HTML via DecodeHTML (encoding
+// sniffing), CSS via the CSS rules, other types via the charset parameter
+// (default UTF-8). A BOM always wins.
+func (r *Response) Text() (string, error) {
+	switch {
+	case r.ContentType == "text/html":
+		return DecodeHTML(r.Body, r.Header.Get("Content-Type"))
+	case r.ContentType == "text/css":
+		return DecodeCSS(r.Body, r.Charset, "")
+	}
+	if r.Charset != "" {
+		if s, err := DecodeText(r.Body, r.Charset); err == nil {
+			return s, nil
+		}
+	}
+	return DecodeText(r.Body, "")
+}
+
+// SchemeHandler loads a URL of a registered scheme.
+type SchemeHandler func(ctx context.Context, req *Request) (*Response, error)
+
+var (
+	globalSchemesMu sync.RWMutex
+	globalSchemes   = map[string]SchemeHandler{}
+)
+
+// RegisterScheme registers a handler for a URL scheme for all loaders
+// (e.g. "blob" from webapi). Built-in schemes cannot be overridden.
+func RegisterScheme(name string, h SchemeHandler) {
+	globalSchemesMu.Lock()
+	defer globalSchemesMu.Unlock()
+	globalSchemes[strings.ToLower(name)] = h
+}
+
+// Errors.
+var (
+	ErrTooManyRedirects  = errors.New("netload: too many redirects")
+	ErrRedirect          = errors.New("netload: redirect not allowed (redirect mode error)")
+	ErrBadRedirect       = errors.New("netload: redirect to disallowed scheme or invalid URL")
+	ErrUnsupportedScheme = errors.New("netload: unsupported URL scheme")
+	ErrCredentialsInURL  = errors.New("netload: subresource URL with embedded credentials")
+	ErrNotCached         = errors.New("netload: not in cache (only-if-cached)")
+	ErrNilURL            = errors.New("netload: request without URL")
+	ErrBadMethod         = errors.New("netload: invalid request method")
+)
+
+// Loader fetches resources. The zero value is usable (no cookies, no
+// cache); NewLoader returns one with a cookie jar and cache. Fields must
+// not be changed after the first Fetch. All methods are goroutine-safe.
+type Loader struct {
+	// Client performs HTTP requests. If nil a hardened client is built
+	// (TLS >= 1.2, staged timeouts, 256 KiB header cap). A supplied
+	// client is copied with redirects and its Jar disabled (the loader
+	// handles both).
+	Client *http.Client
+	// Jar stores cookies; *CookieJar gets full SameSite/HttpOnly
+	// semantics, other jars the plain http.CookieJar interface.
+	Jar   http.CookieJar
+	Cache *Cache
+
+	UserAgent      string
+	AcceptLanguage string
+	// MaxBodySize caps every body (default 50 MiB); images are further
+	// capped at 32 MiB and scripts/styles at 16 MiB.
+	MaxBodySize  int64
+	MaxRedirects int
+	// Timeout bounds a whole Fetch including redirects and body
+	// (default 60s).
+	Timeout time.Duration
+
+	// FilePolicy decides whether a request may load a file: URL. If nil,
+	// file: is allowed only for browser-initiated loads (Initiator nil)
+	// or when the initiator is itself a file: document.
+	FilePolicy func(req *Request) bool
+
+	once    sync.Once
+	client  *http.Client
+	schemes sync.Map // string -> SchemeHandler
+}
+
+// NewLoader returns a Loader with a CookieJar and a 64 MiB Cache.
+func NewLoader() *Loader {
+	return &Loader{Jar: NewCookieJar(), Cache: NewCache(0)}
+}
+
+// NewTransport returns the hardened HTTP transport used by default.
+func NewTransport() *http.Transport {
+	d := &net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
+	return &http.Transport{
+		Proxy:                  http.ProxyFromEnvironment,
+		DialContext:            d.DialContext,
+		TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS12},
+		TLSHandshakeTimeout:    tlsHandshakeTimeout,
+		ResponseHeaderTimeout:  responseHeaderTimeout,
+		ExpectContinueTimeout:  time.Second,
+		IdleConnTimeout:        idleConnTimeout,
+		MaxIdleConns:           100,
+		MaxIdleConnsPerHost:    6,
+		MaxResponseHeaderBytes: maxResponseHeaderBytes,
+		DisableCompression:     true, // we decode Content-Encoding ourselves (with limits)
+		ForceAttemptHTTP2:      true,
+	}
+}
+
+func (l *Loader) init() {
+	l.once.Do(func() {
+		var c http.Client
+		if l.Client != nil {
+			c = *l.Client
+		} else {
+			c.Transport = NewTransport()
+		}
+		c.Jar = nil
+		c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		l.client = &c
+	})
+}
+
+// RegisterScheme registers a scheme handler on this loader only.
+func (l *Loader) RegisterScheme(name string, h SchemeHandler) {
+	l.schemes.Store(strings.ToLower(name), h)
+}
+
+func (l *Loader) userAgent() string {
+	if l.UserAgent != "" {
+		return l.UserAgent
+	}
+	return DefaultUserAgent
+}
+
+func (l *Loader) maxRedirects() int {
+	if l.MaxRedirects > 0 {
+		return l.MaxRedirects
+	}
+	return DefaultMaxRedirects
+}
+
+// bodyLimit returns the size cap for a request.
+func (l *Loader) bodyLimit(req *Request) int64 {
+	if req.MaxBodySize > 0 {
+		return req.MaxBodySize
+	}
+	limit := l.MaxBodySize
+	if limit <= 0 {
+		limit = DefaultMaxBodySize
+	}
+	switch req.Dest {
+	case DestImage:
+		limit = min(limit, DefaultMaxImageSize)
+	case DestScript, DestStyle:
+		limit = min(limit, DefaultMaxScriptSize)
+	}
+	return limit
+}
+
+func (l *Loader) fileAllowed(req *Request) bool {
+	if l.FilePolicy != nil {
+		return l.FilePolicy(req)
+	}
+	return req.Initiator == nil || strings.EqualFold(req.Initiator.Scheme, "file")
+}
+
+// Fetch loads req. It is safe for concurrent use; cancel ctx to abort.
+func (l *Loader) Fetch(ctx context.Context, req Request) (*Response, error) {
+	l.init()
+	if req.URL == nil {
+		return nil, ErrNilURL
+	}
+	if req.Method == "" {
+		req.Method = "GET"
+	}
+	if !isToken(req.Method) {
+		return nil, ErrBadMethod
+	}
+	req.Method = normalizeMethod(req.Method)
+	timeout := l.Timeout
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	limit := l.bodyLimit(&req)
+	scheme := strings.ToLower(req.URL.Scheme)
+	switch scheme {
+	case "http", "https":
+		return l.fetchHTTP(ctx, &req, limit)
+	case "data":
+		d, err := decodeDataURL(req.URL, limit)
+		if err != nil {
+			return nil, err
+		}
+		resp := &Response{URL: req.URL, URLList: []*url.URL{req.URL}, Status: 200, StatusText: "OK",
+			Header: http.Header{"Content-Type": {d.MIMEType.String()}}, Body: d.Data}
+		resp.finishType()
+		// data: URLs carry an authoritative type; don't let sniffing
+		// rewrite it except for the unknown types.
+		return resp, nil
+	case "file":
+		if !l.fileAllowed(&req) {
+			return nil, ErrFileNotAllowed
+		}
+		resp, err := l.fetchFile(&req, limit)
+		if resp != nil {
+			resp.URLList = []*url.URL{resp.URL}
+		}
+		return resp, err
+	case "about":
+		if strings.EqualFold(req.URL.Opaque, "blank") || (req.URL.Opaque == "" && strings.EqualFold(req.URL.Path, "blank")) {
+			resp := &Response{URL: req.URL, URLList: []*url.URL{req.URL}, Status: 200, StatusText: "OK",
+				Header: http.Header{"Content-Type": {"text/html; charset=utf-8"}}}
+			resp.finishType()
+			return resp, nil
+		}
+		return nil, fmt.Errorf("%w: %s", ErrUnsupportedScheme, req.URL.String())
+	}
+	if h, ok := l.schemes.Load(scheme); ok {
+		return h.(SchemeHandler)(ctx, &req)
+	}
+	globalSchemesMu.RLock()
+	h := globalSchemes[scheme]
+	globalSchemesMu.RUnlock()
+	if h != nil {
+		return h(ctx, &req)
+	}
+	return nil, fmt.Errorf("%w: %q", ErrUnsupportedScheme, scheme)
+}
+
+func normalizeMethod(m string) string {
+	switch u := strings.ToUpper(m); u {
+	case "DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT":
+		return u
+	}
+	return m
+}
+
+// Result is the outcome of FetchAsync.
+type Result struct {
+	Response *Response
+	Err      error
+}
+
+// FetchAsync starts Fetch in a goroutine; the channel receives exactly
+// one Result and is then closed.
+func (l *Loader) FetchAsync(ctx context.Context, req Request) <-chan Result {
+	ch := make(chan Result, 1)
+	go func() {
+		defer close(ch)
+		resp, err := l.Fetch(ctx, req)
+		ch <- Result{resp, err}
+	}()
+	return ch
+}

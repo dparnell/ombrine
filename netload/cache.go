@@ -1,0 +1,352 @@
+package netload
+
+import (
+	"container/list"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Cache defaults.
+const (
+	DefaultCacheBytes      = 64 << 20
+	DefaultCacheEntryBytes = 8 << 20
+	maxHeuristicFreshness  = 7 * 24 * time.Hour
+)
+
+// Cache is an in-memory private HTTP cache (RFC 9111 subset): freshness
+// from Cache-Control max-age / Expires / heuristics, no-store, no-cache,
+// Vary, ETag / Last-Modified revalidation and LRU eviction. It is
+// goroutine-safe.
+type Cache struct {
+	MaxBytes      int64
+	MaxEntryBytes int64
+
+	mu      sync.Mutex
+	entries map[string]*cacheEntry
+	lru     *list.List // front = most recently used
+	size    int64
+	now     func() time.Time
+}
+
+type cacheEntry struct {
+	key      string
+	status   int
+	header   http.Header
+	body     []byte
+	reqTime  time.Time
+	respTime time.Time
+	vary     map[string]string // request header values for Vary fields
+	elem     *list.Element
+}
+
+// NewCache creates a cache bounded to maxBytes (<= 0: 64 MiB).
+func NewCache(maxBytes int64) *Cache {
+	if maxBytes <= 0 {
+		maxBytes = DefaultCacheBytes
+	}
+	return &Cache{MaxBytes: maxBytes, MaxEntryBytes: DefaultCacheEntryBytes,
+		entries: map[string]*cacheEntry{}, lru: list.New(), now: time.Now}
+}
+
+func (c *Cache) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func cacheKey(u *url.URL) string { return StripFragment(u).String() }
+
+// cacheControl parses a Cache-Control header into directive → value.
+func cacheControl(h http.Header) map[string]string {
+	cc := map[string]string{}
+	for _, v := range h.Values("Cache-Control") {
+		if len(v) > 4096 {
+			continue
+		}
+		for _, part := range splitHeaderValues(v) {
+			if part == "" {
+				continue
+			}
+			name, val, _ := strings.Cut(part, "=")
+			name = strings.ToLower(trimHTTPWhitespace(name))
+			val = strings.Trim(trimHTTPWhitespace(val), `"`)
+			if _, dup := cc[name]; !dup {
+				cc[name] = val
+			}
+		}
+	}
+	return cc
+}
+
+func parseDelta(s string) (time.Duration, bool) {
+	if s == "" {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		// Overflowing values mean "very large".
+		if strings.Trim(s, "0123456789") == "" {
+			return 1 << 62, true
+		}
+		return 0, false
+	}
+	if n < 0 {
+		return 0, false
+	}
+	if n > 1<<31 {
+		n = 1 << 31
+	}
+	return time.Duration(n) * time.Second, true
+}
+
+func heuristicallyCacheable(status int) bool {
+	switch status {
+	case 200, 203, 204, 206, 300, 301, 308, 404, 405, 410, 414, 501:
+		return true
+	}
+	return false
+}
+
+// freshnessLifetime computes the freshness lifetime of a stored response.
+func freshnessLifetime(status int, h http.Header, cc map[string]string) (time.Duration, bool) {
+	if v, ok := cc["max-age"]; ok {
+		if d, ok := parseDelta(v); ok {
+			return d, true
+		}
+		return 0, true
+	}
+	date, derr := http.ParseTime(h.Get("Date"))
+	if e := h.Get("Expires"); e != "" {
+		exp, err := http.ParseTime(e)
+		if err != nil {
+			return 0, true // invalid Expires = already expired
+		}
+		if derr != nil {
+			return 0, true
+		}
+		return exp.Sub(date), true
+	}
+	if lm := h.Get("Last-Modified"); lm != "" && heuristicallyCacheable(status) && derr == nil {
+		if t, err := http.ParseTime(lm); err == nil && date.After(t) {
+			d := date.Sub(t) / 10
+			if d > maxHeuristicFreshness {
+				d = maxHeuristicFreshness
+			}
+			return d, false
+		}
+	}
+	return 0, false
+}
+
+func (e *cacheEntry) currentAge(now time.Time) time.Duration {
+	apparent := time.Duration(0)
+	if date, err := http.ParseTime(e.header.Get("Date")); err == nil {
+		if d := e.respTime.Sub(date); d > 0 {
+			apparent = d
+		}
+	}
+	ageValue, _ := parseDelta(e.header.Get("Age"))
+	corrected := ageValue + e.respTime.Sub(e.reqTime)
+	initial := apparent
+	if corrected > initial {
+		initial = corrected
+	}
+	return initial + now.Sub(e.respTime)
+}
+
+// fresh reports whether e can be served without revalidation.
+func (e *cacheEntry) fresh(now time.Time) bool {
+	cc := cacheControl(e.header)
+	if _, ok := cc["no-cache"]; ok {
+		return false
+	}
+	life, _ := freshnessLifetime(e.status, e.header, cc)
+	return life > e.currentAge(now)
+}
+
+func (e *cacheEntry) hasValidators() bool {
+	return e.header.Get("ETag") != "" || e.header.Get("Last-Modified") != ""
+}
+
+func (e *cacheEntry) varyMatches(reqHeader http.Header) bool {
+	for name, v := range e.vary {
+		if strings.Join(reqHeader.Values(name), ",") != v {
+			return false
+		}
+	}
+	return true
+}
+
+func varyFields(h http.Header) ([]string, bool) {
+	var out []string
+	for _, v := range h.Values("Vary") {
+		for _, f := range strings.Split(v, ",") {
+			f = trimHTTPWhitespace(f)
+			if f == "*" {
+				return nil, false
+			}
+			if f != "" {
+				out = append(out, http.CanonicalHeaderKey(f))
+			}
+		}
+	}
+	return out, true
+}
+
+// lookup returns a copy of a stored entry matching the request.
+func (c *Cache) lookup(u *url.URL, reqHeader http.Header) *cacheEntry {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.entries[cacheKey(u)]
+	if e == nil || !e.varyMatches(reqHeader) {
+		return nil
+	}
+	c.lru.MoveToFront(e.elem)
+	cp := *e
+	cp.header = e.header.Clone()
+	return &cp
+}
+
+// storable decides whether a response may be stored.
+func storable(method string, status int, reqHeader, respHeader http.Header, size int64, maxEntry int64) bool {
+	if method != "GET" || size > maxEntry {
+		return false
+	}
+	if _, ok := cacheControl(reqHeader)["no-store"]; ok {
+		return false
+	}
+	cc := cacheControl(respHeader)
+	if _, ok := cc["no-store"]; ok {
+		return false
+	}
+	if status == 206 || status == 304 {
+		return false
+	}
+	if _, ok := varyFields(respHeader); !ok {
+		return false
+	}
+	_, explicit := freshnessLifetime(status, respHeader, cc)
+	if explicit {
+		return true
+	}
+	if !heuristicallyCacheable(status) {
+		return false
+	}
+	_, noCache := cc["no-cache"]
+	return noCache || respHeader.Get("ETag") != "" || respHeader.Get("Last-Modified") != ""
+}
+
+// store saves a response.
+func (c *Cache) store(u *url.URL, reqHeader http.Header, status int, respHeader http.Header, body []byte, reqTime, respTime time.Time) {
+	maxEntry := c.MaxEntryBytes
+	if maxEntry <= 0 {
+		maxEntry = DefaultCacheEntryBytes
+	}
+	if !storable("GET", status, reqHeader, respHeader, int64(len(body)), maxEntry) {
+		return
+	}
+	fields, _ := varyFields(respHeader)
+	vary := map[string]string{}
+	for _, f := range fields {
+		vary[f] = strings.Join(reqHeader.Values(f), ",")
+	}
+	e := &cacheEntry{key: cacheKey(u), status: status, header: respHeader.Clone(), body: append([]byte(nil), body...),
+		reqTime: reqTime, respTime: respTime, vary: vary}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = map[string]*cacheEntry{}
+		c.lru = list.New()
+	}
+	c.removeLocked(e.key)
+	e.elem = c.lru.PushFront(e)
+	c.entries[e.key] = e
+	c.size += entrySize(e)
+	maxBytes := c.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultCacheBytes
+	}
+	for c.size > maxBytes && c.lru.Len() > 0 {
+		old := c.lru.Back().Value.(*cacheEntry)
+		c.removeLocked(old.key)
+	}
+}
+
+func entrySize(e *cacheEntry) int64 {
+	n := int64(len(e.body)) + int64(len(e.key)) + 256
+	for k, vs := range e.header {
+		for _, v := range vs {
+			n += int64(len(k) + len(v))
+		}
+	}
+	return n
+}
+
+func (c *Cache) removeLocked(key string) {
+	if e := c.entries[key]; e != nil {
+		c.lru.Remove(e.elem)
+		delete(c.entries, key)
+		c.size -= entrySize(e)
+	}
+}
+
+// Invalidate removes the entry for u.
+func (c *Cache) Invalidate(u *url.URL) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries != nil {
+		c.removeLocked(cacheKey(u))
+	}
+}
+
+// freshen updates a stored entry after a 304 Not Modified.
+func (c *Cache) freshen(u *url.URL, h304 http.Header, reqTime, respTime time.Time) *cacheEntry {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.entries[cacheKey(u)]
+	if e == nil {
+		return nil
+	}
+	old := entrySize(e)
+	for k, v := range h304 {
+		switch k {
+		case "Content-Length", "Content-Encoding", "Transfer-Encoding", "Content-Range", "Set-Cookie":
+			continue
+		}
+		e.header[k] = append([]string(nil), v...)
+	}
+	e.reqTime, e.respTime = reqTime, respTime
+	c.size += entrySize(e) - old
+	c.lru.MoveToFront(e.elem)
+	cp := *e
+	cp.header = e.header.Clone()
+	return &cp
+}
+
+// Len returns the number of entries; Size their approximate byte size.
+func (c *Cache) Len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.entries)
+}
+
+// Size returns the approximate number of bytes stored.
+func (c *Cache) Size() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.size
+}
+
+// Clear empties the cache.
+func (c *Cache) Clear() {
+	c.mu.Lock()
+	c.entries = map[string]*cacheEntry{}
+	c.lru = list.New()
+	c.size = 0
+	c.mu.Unlock()
+}

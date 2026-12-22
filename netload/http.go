@@ -1,0 +1,327 @@
+package netload
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+// acceptFor returns the Accept header for a destination.
+func acceptFor(d Destination) string {
+	switch d {
+	case DestDocument, DestIframe:
+		return "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+	case DestStyle:
+		return "text/css,*/*;q=0.1"
+	case DestImage:
+		return "image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5"
+	case DestFont:
+		return "font/woff2;q=1.0,font/woff;q=0.9,font/ttf;q=0.8,font/otf;q=0.8,*/*;q=0.5"
+	}
+	return "*/*"
+}
+
+// IsForbiddenRequestHeader reports whether scripts may not set a request
+// header (Fetch "forbidden request-header"); webapi should filter
+// script-supplied headers with it.
+func IsForbiddenRequestHeader(name string) bool {
+	n := strings.ToLower(name)
+	if strings.HasPrefix(n, "proxy-") || strings.HasPrefix(n, "sec-") {
+		return true
+	}
+	switch n {
+	case "accept-charset", "accept-encoding", "access-control-request-headers",
+		"access-control-request-method", "connection", "content-length", "cookie", "cookie2",
+		"date", "dnt", "expect", "host", "keep-alive", "origin", "referer", "set-cookie", "te",
+		"trailer", "transfer-encoding", "upgrade", "via":
+		return true
+	}
+	return false
+}
+
+// loaderControlledHeader: headers the loader always sets itself.
+func loaderControlledHeader(name string) bool {
+	switch strings.ToLower(name) {
+	case "host", "content-length", "transfer-encoding", "connection", "accept-encoding",
+		"cookie", "cookie2", "te", "trailer", "upgrade", "keep-alive", "referer":
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(name), "proxy-")
+}
+
+func isRedirectStatus(s int) bool {
+	return s == 301 || s == 302 || s == 303 || s == 307 || s == 308
+}
+
+// hop is the result of one HTTP exchange (possibly from cache).
+type hop struct {
+	status     int
+	statusText string
+	header     http.Header
+	body       []byte
+	fromCache  bool
+}
+
+func (l *Loader) cookieContext(req *Request, target *url.URL, method string) CookieContext {
+	// SameSite is decided against the initiating document's site; for
+	// subresources the top-level site (when known) is authoritative.
+	site := req.Initiator
+	if req.Dest != DestDocument && req.TopLevel != nil {
+		site = req.TopLevel
+	}
+	return CookieContext{SiteForCookies: site, TopLevelNav: req.Dest == DestDocument, Method: method}
+}
+
+func (l *Loader) credentialsAllowed(req *Request, target *url.URL) bool {
+	switch req.Credentials {
+	case CredentialsOmit:
+		return false
+	case CredentialsSameOrigin:
+		return req.Initiator == nil || SameOrigin(req.Initiator, target)
+	}
+	return true
+}
+
+func (l *Loader) fetchHTTP(ctx context.Context, req *Request, limit int64) (*Response, error) {
+	if req.URL.User != nil {
+		if !req.Dest.isNavigation() {
+			return nil, ErrCredentialsInURL
+		}
+	}
+	cur := StripFragment(req.URL)
+	cur.User = nil
+	fragment, rawFragment := req.URL.Fragment, req.URL.RawFragment
+	method, body := req.Method, req.Body
+	header := req.Header.Clone()
+	if header == nil {
+		header = http.Header{}
+	}
+	referrer := req.Referrer
+	if referrer == nil {
+		referrer = req.Initiator
+	}
+	if req.NoReferrer {
+		referrer = nil
+	}
+	var urlList []*url.URL
+	for redirects := 0; ; redirects++ {
+		urlList = append(urlList, cur)
+		h, err := l.httpHop(ctx, req, cur, method, header, body, referrer, limit)
+		if err != nil {
+			return nil, err
+		}
+		loc := h.header.Get("Location")
+		if isRedirectStatus(h.status) && loc != "" && req.Redirect != RedirectManual {
+			if req.Redirect == RedirectError {
+				return nil, ErrRedirect
+			}
+			if redirects >= l.maxRedirects() {
+				return nil, ErrTooManyRedirects
+			}
+			next, err := Resolve(cur, loc)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", ErrBadRedirect, err)
+			}
+			if s := next.Scheme; s != "http" && s != "https" {
+				// Never redirect to file:, data:, javascript: etc.
+				return nil, fmt.Errorf("%w: %s", ErrBadRedirect, s)
+			}
+			if next.User != nil && !req.Dest.isNavigation() {
+				return nil, ErrCredentialsInURL
+			}
+			if next.Fragment != "" || next.RawFragment != "" {
+				fragment, rawFragment = next.Fragment, next.RawFragment
+			}
+			next = StripFragment(next)
+			next.User = nil
+			if (h.status == 301 || h.status == 302) && method == "POST" || h.status == 303 && method != "GET" && method != "HEAD" {
+				method, body = "GET", nil
+				for _, k := range []string{"Content-Type", "Content-Encoding", "Content-Language", "Content-Location"} {
+					header.Del(k)
+				}
+			}
+			if !SameOrigin(cur, next) {
+				header.Del("Authorization")
+			}
+			// The referrer stays the original document; the policy is
+			// re-applied for the new target in httpHop.
+			cur = next
+			continue
+		}
+		final := *cur
+		final.Fragment, final.RawFragment = fragment, rawFragment
+		resp := &Response{URL: &final, URLList: urlList, Status: h.status, StatusText: h.statusText,
+			Header: h.header, Body: h.body, Redirected: redirects > 0, FromCache: h.fromCache}
+		resp.finishType()
+		return resp, nil
+	}
+}
+
+// httpHop performs one request/response exchange, consulting the cache.
+func (l *Loader) httpHop(ctx context.Context, req *Request, u *url.URL, method string, extra http.Header,
+	body []byte, referrer *url.URL, limit int64) (*hop, error) {
+
+	hreq, err := http.NewRequestWithContext(ctx, method, u.String(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("netload: %w", err)
+	}
+	if body != nil {
+		hreq.Body = http.NoBody
+		hreq.GetBody = nil
+		hreq.ContentLength = int64(len(body))
+		hreq.Body = readCloser{bytes.NewReader(body)}
+	}
+	hreq.Header.Set("User-Agent", l.userAgent())
+	hreq.Header.Set("Accept", acceptFor(req.Dest))
+	al := l.AcceptLanguage
+	if al == "" {
+		al = DefaultAcceptLanguage
+	}
+	hreq.Header.Set("Accept-Language", al)
+	for k, vs := range extra {
+		if loaderControlledHeader(k) {
+			continue
+		}
+		hreq.Header[http.CanonicalHeaderKey(k)] = append([]string(nil), vs...)
+	}
+	hreq.Header.Set("Accept-Encoding", "gzip, deflate")
+	if referrer != nil {
+		if ref := ReferrerFor(req.ReferrerPolicy, referrer, u); ref != "" {
+			hreq.Header.Set("Referer", ref)
+		}
+	}
+	useCookies := l.Jar != nil && l.credentialsAllowed(req, u)
+	cctx := l.cookieContext(req, u, method)
+	if useCookies {
+		var ch string
+		if j, ok := l.Jar.(*CookieJar); ok {
+			ch = j.CookieHeader(u, cctx)
+		} else {
+			var parts []string
+			for _, c := range l.Jar.Cookies(u) {
+				parts = append(parts, c.Name+"="+c.Value)
+			}
+			ch = strings.Join(parts, "; ")
+		}
+		if ch != "" {
+			hreq.Header.Set("Cookie", ch)
+		}
+	}
+
+	// Cache lookup.
+	cache := l.Cache
+	mode := req.Cache
+	if mode == CacheDefault {
+		cc := cacheControl(hreq.Header)
+		_, nc := cc["no-cache"]
+		if nc || strings.Contains(strings.ToLower(hreq.Header.Get("Pragma")), "no-cache") {
+			mode = CacheNoCache
+		}
+		if _, ns := cc["no-store"]; ns {
+			mode = CacheNoStore
+		}
+	}
+	var cached *cacheEntry
+	if cache != nil && method == "GET" && mode != CacheNoStore && mode != CacheReload {
+		cached = cache.lookup(u, hreq.Header)
+	}
+	now := time.Now
+	if cache != nil {
+		now = cache.clock
+	}
+	if cached != nil {
+		switch {
+		case mode == CacheForceCache || mode == CacheOnlyIfCached:
+			return cached.toHop(), nil
+		case mode == CacheDefault && cached.fresh(now()):
+			return cached.toHop(), nil
+		}
+		if cached.hasValidators() {
+			if et := cached.header.Get("ETag"); et != "" {
+				hreq.Header.Set("If-None-Match", et)
+			}
+			if lm := cached.header.Get("Last-Modified"); lm != "" {
+				hreq.Header.Set("If-Modified-Since", lm)
+			}
+		} else {
+			cached = nil
+		}
+	}
+	if mode == CacheOnlyIfCached {
+		return nil, ErrNotCached
+	}
+
+	reqTime := now()
+	hresp, err := l.client.Do(hreq)
+	if err != nil {
+		return nil, fmt.Errorf("netload: %w", err)
+	}
+	defer hresp.Body.Close()
+	respTime := now()
+
+	if useCookies {
+		if cs := hresp.Cookies(); len(cs) > 0 {
+			if j, ok := l.Jar.(*CookieJar); ok {
+				j.SetCookiesFromResponse(u, cs, cctx)
+			} else {
+				l.Jar.SetCookies(u, cs)
+			}
+		}
+	}
+
+	if hresp.StatusCode == http.StatusNotModified && cached != nil {
+		if e := cache.freshen(u, hresp.Header, reqTime, respTime); e != nil {
+			return e.toHop(), nil
+		}
+		return cached.toHop(), nil
+	}
+
+	var data []byte
+	noBody := method == "HEAD" || hresp.StatusCode == 204 || hresp.StatusCode == 304 || (hresp.StatusCode >= 100 && hresp.StatusCode < 200)
+	if !noBody {
+		if hresp.ContentLength > limit {
+			return nil, ErrTooLarge
+		}
+		raw, err := readLimited(hresp.Body, limit, hresp.ContentLength)
+		if err != nil {
+			if errors.Is(err, ErrTooLarge) {
+				return nil, err
+			}
+			return nil, fmt.Errorf("netload: reading body: %w", err)
+		}
+		codings := parseContentEncoding(hresp.Header.Values("Content-Encoding"))
+		data, err = decodeContent(raw, codings, limit)
+		if err != nil {
+			return nil, fmt.Errorf("netload: %s: %w", u.Redacted(), err)
+		}
+		if len(codings) > 0 {
+			hresp.Header.Del("Content-Encoding")
+			hresp.Header.Del("Content-Length")
+		}
+	}
+	h := &hop{status: hresp.StatusCode, statusText: http.StatusText(hresp.StatusCode), header: hresp.Header, body: data}
+	if cache != nil {
+		switch {
+		case method == "GET" && mode != CacheNoStore:
+			cache.store(u, hreq.Header, h.status, h.header, h.body, reqTime, respTime)
+		case method != "GET" && method != "HEAD" && h.status < 400:
+			cache.Invalidate(u)
+		}
+	}
+	return h, nil
+}
+
+type readCloser struct{ *bytes.Reader }
+
+func (readCloser) Close() error { return nil }
+
+func (e *cacheEntry) toHop() *hop {
+	// Copy: callers own Response.Body and may modify it.
+	return &hop{status: e.status, statusText: http.StatusText(e.status), header: e.header,
+		body: append([]byte(nil), e.body...), fromCache: true}
+}

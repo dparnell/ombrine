@@ -1,0 +1,105 @@
+package netload
+
+import (
+	"net/url"
+	"strings"
+)
+
+// Referrer policies (Referrer Policy spec).
+const (
+	PolicyNoReferrer                  = "no-referrer"
+	PolicyNoReferrerWhenDowngrade     = "no-referrer-when-downgrade"
+	PolicySameOrigin                  = "same-origin"
+	PolicyOrigin                      = "origin"
+	PolicyStrictOrigin                = "strict-origin"
+	PolicyOriginWhenCrossOrigin       = "origin-when-cross-origin"
+	PolicyStrictOriginWhenCrossOrigin = "strict-origin-when-cross-origin"
+	PolicyUnsafeURL                   = "unsafe-url"
+)
+
+// maxReferrerLen: longer referrers are reduced to their origin.
+const maxReferrerLen = 4096
+
+// ParseReferrerPolicy returns the last valid policy token of a
+// Referrer-Policy header / referrerpolicy attribute value ("" if none).
+func ParseReferrerPolicy(s string) string {
+	out := ""
+	for _, tok := range strings.Split(s, ",") {
+		tok = strings.ToLower(trimHTTPWhitespace(tok))
+		switch tok {
+		case PolicyNoReferrer, PolicyNoReferrerWhenDowngrade, PolicySameOrigin, PolicyOrigin,
+			PolicyStrictOrigin, PolicyOriginWhenCrossOrigin, PolicyStrictOriginWhenCrossOrigin, PolicyUnsafeURL:
+			out = tok
+		}
+	}
+	return out
+}
+
+// ReferrerFor computes the Referer header value for a request from
+// referrer to target under policy ("" = default
+// strict-origin-when-cross-origin). It returns "" for no referrer.
+// Deviation: an https→http downgrade never gets a referrer, even under
+// unsafe-url.
+func ReferrerFor(policy string, referrer, target *url.URL) string {
+	if referrer == nil || target == nil {
+		return ""
+	}
+	switch strings.ToLower(referrer.Scheme) {
+	case "http", "https":
+	default:
+		return "" // file:, data:, about:, blob: etc. never leak
+	}
+	full := *referrer
+	full.User = nil
+	full.Fragment, full.RawFragment = "", ""
+	fullStr := full.String()
+	origin := Origin(referrer) + "/"
+	if len(fullStr) > maxReferrerLen {
+		fullStr = origin
+	}
+	// Downgrade: TLS-protected referrer to a non-TLS target. (Stricter than
+	// the spec, which exempts loopback targets.)
+	downgrade := strings.EqualFold(referrer.Scheme, "https") && !strings.EqualFold(target.Scheme, "https")
+	same := SameOrigin(referrer, target)
+	if downgrade {
+		// Hardening: never send a referrer from a secure context to an
+		// insecure one, whatever the policy (even unsafe-url).
+		return ""
+	}
+	switch policy {
+	case PolicyNoReferrer:
+		return ""
+	case PolicyNoReferrerWhenDowngrade:
+		if downgrade {
+			return ""
+		}
+		return fullStr
+	case PolicySameOrigin:
+		if same {
+			return fullStr
+		}
+		return ""
+	case PolicyOrigin:
+		return origin
+	case PolicyStrictOrigin:
+		if downgrade {
+			return ""
+		}
+		return origin
+	case PolicyOriginWhenCrossOrigin:
+		if same {
+			return fullStr
+		}
+		return origin
+	case PolicyUnsafeURL:
+		return fullStr
+	default: // strict-origin-when-cross-origin
+		if same {
+			return fullStr
+		}
+		if downgrade {
+			return ""
+		}
+		return origin
+	}
+}
