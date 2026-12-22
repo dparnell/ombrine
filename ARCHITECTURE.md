@@ -40,8 +40,7 @@ images, fonts, network data) is parsed by memory-safe Go code.
 | `layout` | 2 | Box tree, block/inline/float/positioned/flex/grid/table layout, display list painting |
 | `svg` | 2 | SVG rendering from DOM subtree onto `gfx` |
 | `canvas` | 2 | CanvasRenderingContext2D on `gfx` |
-| `webapi` | 2 | JS bindings for DOM/CSSOM/Canvas/events/timers/fetch/XHR/storage, event loop |
-| `webapi` | 3 | (see below) |
+| `webapi` | 3 | JS bindings for DOM/CSSOM/Canvas/events/timers/fetch/XHR/storage (window object) |
 | `engine` | 3 | Page pipeline: load → parse → script → style → layout → paint; navigation |
 | `cmd/browser` | 3 | GUI browser (X11) and `-headless -o out.png URL` screenshot mode |
 
