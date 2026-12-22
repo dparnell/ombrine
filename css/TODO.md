@@ -93,6 +93,12 @@
 
 ## Site-compat findings
 
+Fixed: the `table[border]` rules were removed from css/ua.css. The
+presentational hints in style/hints.go already add the outset table
+border and the inset cell borders only when `border` parses to a value
+above 0.
+
+
 1. **`<table border="0">` gets borders.** `css/ua.css:196-200`
    (`table[border] { border-style: outset }` and
    `table[border] > ... > :is(td, th) { border-width: 1px; border-style: inset }`)

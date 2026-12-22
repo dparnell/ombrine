@@ -82,8 +82,9 @@ type Box struct {
 
 	// vertical writing-mode roots: content laid out in a logical space
 	// mapped to the box by vmat (border-box relative)
-	vert uint8
-	vmat geom.Matrix
+	vert     uint8
+	vmat     geom.Matrix
+	mirrored bool // vertical-lr: content already mirrored since the last layout
 
 	// grid containers: grid areas of abspos children
 	gridAbs func(cs *css.ComputedStyle) fc.AbsArea
@@ -156,6 +157,9 @@ func (b *Box) establishesBFC() bool {
 	}
 	if cs.Display.Inner == css.DisplayInnerFlowRoot {
 		return true
+	}
+	if b.vert != vertNone {
+		return true // orthogonal flow roots
 	}
 	if isMulticol(b) || (cs.ColumnSpan == css.ColumnSpanAll && b.Parent.mc != nil) {
 		return true // multicol containers and spanners

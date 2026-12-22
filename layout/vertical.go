@@ -214,9 +214,10 @@ func (l *lctx) layoutVertical(b *Box, cbH, forcedH float64) blockResult {
 // mirrorBlockAxis flips the logical y positions of b's content within a
 // block size of h (recursively, so that every level is reversed).
 func mirrorBlockAxis(b *Box, h float64, depth int) {
-	if depth > maxLayoutDepth {
-		return
+	if depth > maxLayoutDepth || (depth > 0 && b.mirrored) {
+		return // cached boxes keep their mirrored content
 	}
+	b.mirrored = depth > 0
 	for _, ln := range b.lines {
 		ny := h - ln.y - ln.h
 		d := ny - ln.y

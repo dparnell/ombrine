@@ -18,8 +18,8 @@ const (
 
 type logicalDef struct {
 	kind    logicalKind
-	pattern string // lkSide: "margin-%s"; lkSize: "" / "min-" / "max-"; lkAxis: "overflow-"
-	a, b    uint8  // lkSide: side (0 block-start, 1 block-end, 2 inline-start, 3 inline-end); lkSize/lkAxis: 0 block, 1 inline; lkCorner: a block side, b inline side
+	pattern string     // lkSide: "margin-%s"; lkSize: "" / "min-" / "max-"; lkAxis: "overflow-"
+	a, b    uint8      // lkSide: side (0 block-start, 1 block-end, 2 inline-start, 3 inline-end); lkSize/lkAxis: 0 block, 1 inline; lkCorner: a block side, b inline side
 	phys    [10]PropID // per writing mode (5) x direction (2)
 }
 

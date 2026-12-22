@@ -28,6 +28,7 @@ func (f *fontInfo) normalLineHeight() float64 {
 
 type fontKey struct {
 	db      *text.FontDB
+	dbGen   uint64 // FontDB generation (web fonts added later rematch)
 	family  string
 	weight  int
 	style   text.Style
@@ -78,7 +79,7 @@ func (l *lctx) font(cs *css.ComputedStyle) *fontInfo {
 	} else if len(cs.FontFamily) > 1 {
 		fam = strings.Join(cs.FontFamily, "\x00")
 	}
-	key := fontKey{l.fonts, fam, w, styleOf(cs), st, size}
+	key := fontKey{l.fonts, l.fontGen, fam, w, styleOf(cs), st, size}
 	if f := l.fontLocal[key]; f != nil {
 		return f
 	}
@@ -149,7 +150,8 @@ func (l *lctx) measure(cs *css.ComputedStyle, s string) float64 {
 }
 
 func (l *lctx) shapeOpts(cs *css.ComputedStyle, rtl bool) text.ShapeOptions {
-	o := text.ShapeOptions{RTL: rtl, NoKerning: cs.FontKerning == css.FontKerningNone}
+	o := text.ShapeOptions{RTL: rtl, NoKerning: cs.FontKerning == css.FontKerningNone,
+		NoLigatures: noLigatures(cs.FontVariantLigatures)}
 	if !cs.LetterSpacing.IsNormal() {
 		o.LetterSpacing = clampf(cs.LetterSpacing.ResolvePx(fontSizeOf(cs)))
 	}
@@ -171,3 +173,9 @@ func (l *lctx) lineHeight(cs *css.ComputedStyle, f *fontInfo) float64 {
 }
 
 func itoa(i int) string { return strconv.Itoa(i) }
+
+// noLigatures reports whether font-variant-ligatures turns off the
+// standard ligatures.
+func noLigatures(v string) bool {
+	return v == "none" || strings.Contains(v, "no-common-ligatures")
+}

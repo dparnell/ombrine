@@ -47,3 +47,19 @@ func TestMulticolLinesAndFill(t *testing.T) {
 		t.Errorf("column-fill:auto height = %v", h)
 	}
 }
+
+func TestVerticalRL(t *testing.T) {
+	p := layoutHTML(t, reset+`<div id=v style="writing-mode:vertical-rl;height:200px;border:1px solid">
+	<div id=a style="width:30px;margin-right:5px"></div><div id=b style="width:20px;height:50px"></div></div>
+	<div id=lr style="writing-mode:vertical-lr;height:100px"><div id=c style="width:30px"></div><div id=d style="width:20px"></div></div>`, 800, 600)
+	// physical width = sum of the children's block sizes (30 + 5 + 20)
+	p.expect("v", 0, 0, 57, 202)
+	p.expect("a", 1+20, 1, 30, 200) // first block at the right, after its block-start (right) margin
+	p.expect("b", 1, 1, 20, 50)     // second block at the left; physical height 50 = logical width
+	if n, _ := p.tr.HitTest(10, 20); n != p.doc.GetElementByID("b") {
+		t.Errorf("hit at (10,20) = %v, want #b", n)
+	}
+	p.expect("lr", 0, 202, 50, 100)
+	p.expect("c", 0, 202, 30, 100) // vertical-lr: first block at the left
+	p.expect("d", 30, 202, 20, 100)
+}

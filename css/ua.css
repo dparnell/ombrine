@@ -193,12 +193,8 @@ table[rules=cols i] > :is(thead, tbody, tfoot) > tr > :is(td, th),
 table[rules=all i] > :is(thead, tbody, tfoot) > tr > :is(td, th) {
   border-color: black;
 }
-table[border] { border-style: outset; }
-table[border] > tr > :is(td, th),
-table[border] > :is(thead, tbody, tfoot) > tr > :is(td, th) {
-  border-width: 1px;
-  border-style: inset;
-}
+/* table[border] outset / cell inset borders come from the presentational
+   hints (style/hints.go), which skip border values that parse to 0. */
 table[frame=void i] { border-style: hidden; }
 table[frame=above i] { border-style: outset hidden hidden hidden; }
 table[frame=below i] { border-style: hidden hidden outset hidden; }

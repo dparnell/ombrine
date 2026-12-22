@@ -42,6 +42,8 @@ func (l *lctx) layoutInside(b *Box, f *bfc, bx, by, cbH, forcedH float64) blockR
 	defer func() { l.depth-- }()
 	var res blockResult
 	b.lcur = 0
+	b.mirrored = false
+	b.cellShift = 0 // content is positioned anew (unshifted)
 	l.work++
 	if l.depth > maxLayoutDepth || l.work > l.budget {
 		b.H = l.usedHeight(b, 0, cbH, forcedH)

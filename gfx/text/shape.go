@@ -15,6 +15,10 @@ type ShapeOptions struct {
 	LetterSpacing float64 // px added after every character (CSS letter-spacing)
 	WordSpacing   float64 // px added to word separators (CSS word-spacing)
 	NoKerning     bool    // disable pair kerning (CSS font-kerning: none)
+	// NoLigatures disables standard ligatures (CSS font-variant-ligatures:
+	// none / no-common-ligatures). Ligatures are also off when
+	// LetterSpacing is non-zero, as CSS requires.
+	NoLigatures bool
 	// RTL marks a right-to-left run (one bidi level run): characters with
 	// the Bidi_Mirrored property are mirrored and glyphs are returned in
 	// visual (left-to-right) order.
@@ -213,6 +217,9 @@ func Shape(face Face, size float64, s string, opts ShapeOptions) Glyphs {
 		out = append(out, Glyph{Face: f, ID: gid, Size: size, Cluster: cluster, X: pen, Advance: adv})
 		pen += adv
 		prev = &out[len(out)-1]
+	}
+	if !opts.NoLigatures && opts.LetterSpacing == 0 && len(out) > 1 {
+		out = applyLigatures(out, size)
 	}
 	if opts.RTL {
 		for a, b := 0, len(out)-1; a < b; a, b = a+1, b-1 {

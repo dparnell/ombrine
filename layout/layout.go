@@ -67,6 +67,7 @@ type lctx struct {
 	fonts     *text.FontDB
 	vp        Viewport
 	fontLocal map[fontKey]*fontInfo
+	fontGen   uint64 // generation of fonts when this layout started
 	gen       int
 	absq      map[*Box][]*Box // containing block → pending abspos boxes
 	fixedq    []*Box
@@ -175,6 +176,7 @@ func (t *Tree) layoutPass(vsbKnown bool) {
 	if l.fonts == nil {
 		l.fonts = resource.Null{}.Fonts()
 	}
+	l.fontGen = l.fonts.Generation()
 	t.lc = l
 	l.layoutRoot(root)
 	t.computeOverflow()

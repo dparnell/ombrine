@@ -470,10 +470,15 @@ func (ds *docState) setFrameSize(w, h float64) {
 	ds.viewportChanged()
 }
 
-// paintFrames paints child frames that layout did not paint itself
-// (layout without resource.FrameProvider support): each child document is
-// painted into its frame element's content box on top of ds's content.
+// paintFrames was the overlay fallback for layouts without
+// resource.FrameProvider support. Layout now paints every visible frame
+// through PaintFrame in stacking order (honoring clips, transforms,
+// opacity and visibility), so frames it did not paint must stay unpainted
+// (hidden, clipped away or culled); the fallback is disabled.
 func (ds *docState) paintFrames(c *gfx.Canvas) {
+	if !paintFrameOverlay {
+		return
+	}
 	for _, child := range ds.childFrames() {
 		if ds.framesPainted[child.frameEl] {
 			continue
@@ -598,3 +603,6 @@ func (p *Page) keyTarget() *docState {
 	p.focusDoc = nil
 	return p.cur
 }
+
+// paintFrameOverlay re-enables the old overlay fallback (debugging only).
+var paintFrameOverlay = false

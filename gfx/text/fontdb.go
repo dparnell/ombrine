@@ -63,6 +63,7 @@ type FontDB struct {
 	coverIdx bool // coverage of all system fonts loaded
 	fallback map[fallbackKey]*faceEntry
 	seq      int
+	gen      uint64 // bumped whenever faces are added (see Generation)
 	// DefaultFamily is used when no family in a list matches (CSS UA default).
 	DefaultFamily string
 }
@@ -687,8 +688,20 @@ func (db *FontDB) AddWebFont(family string, data []byte, desc WebFontDescriptor)
 	db.addEntry(e)
 	e.face = face
 	clear(db.fallback)
+	db.gen++
 	db.mu.Unlock()
 	return face, nil
+}
+
+// Generation changes whenever faces are added to the database, so that
+// callers caching Match results (layout) can tell when to match again.
+func (db *FontDB) Generation() uint64 {
+	if db == nil {
+		return 0
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	return db.gen
 }
 
 // MatchedFace is the result of FontDB.Match: the primary face plus the

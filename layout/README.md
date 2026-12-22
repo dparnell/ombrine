@@ -1,0 +1,124 @@
+# layout
+
+Box tree construction, layout (block, inline, flex, grid, table,
+multi-column, positioned and vertical writing modes) and painting through a
+display list. `TODO.md` lists the gaps and limits.
+
+```go
+t := layout.Layout(doc, resolver, provider, layout.Viewport{W: 1280, H: 800, DPR: 1})
+t.SetScroll(nil, 0, scrollY)
+t.Paint(canvas, dirtyRect) // canvas translated by (-scrollX, -scrollY)
+```
+
+## Queries
+
+| API | Purpose |
+| --- | --- |
+| `HitTest(x, y) (*dom.Node, geom.Point)` | topmost element at a document point |
+| `BorderBox(n)`, `ClientRects(n)`, `Offset(n)`, `ContentBox(n)` | geometry |
+| `ScrollInfo(n)`, `SetScroll(n, x, y)`, `ScrollPosition(n)` | scrolling (`n == nil`: viewport) |
+| `CursorAt`, `LinkAt` | pointer feedback |
+| `FrameAt(x, y) (frame *dom.Node, fx, fy float64, ok bool)` | frame hit-test delegation |
+| `TextPositionAt`, `RangeRects`, `CaretRect` | text positions, selection, caret (below) |
+
+All coordinates are document coordinates (CSS px, viewport scroll not
+applied). Transforms, the clip chain, `clip-path`, `pointer-events` and
+`visibility` are honored by every query.
+
+## Text positions, selection and carets
+
+```go
+func (t *Tree) TextPositionAt(x, y float64) (node *dom.Node, offset int, ok bool)
+func (t *Tree) RangeRects(startNode *dom.Node, startOff int, endNode *dom.Node, endOff int) []geom.Rect
+func (t *Tree) CaretRect(node *dom.Node, offset int) geom.Rect
+
+type Selection struct {
+    StartNode   *dom.Node
+    StartOffset int
+    EndNode     *dom.Node
+    EndOffset   int
+}
+t.Selection = &layout.Selection{...} // painted by the next Paint; nil clears it
+```
+
+- Offsets are DOM offsets: UTF-16 code units into a text node's data, or a
+  child index for element boundary points. These are the same as
+  `Range.setStart` and `Selection.anchorOffset`.
+- `TextPositionAt` returns the nearest text position (a text node and an
+  offset) for a point. The point can be in a line's gap, beside a line or
+  below the last line, as with caret placement on click. It uses each
+  glyph's half-advance to decide between the offsets before and after it,
+  and handles RTL runs. ok is false when no text is near.
+- `RangeRects` returns one rectangle per selected line fragment, each the
+  full line height. The boundary points can be in any order, and element
+  boundary points are accepted. Collapsed whitespace and `display: none`
+  text produce no rectangles.
+- `CaretRect` returns a 1px wide rectangle (line height tall) at a
+  position. An element boundary point uses the nearest text position, and
+  an empty block uses its content-box start.
+- Selection painting draws the background behind the selected glyphs, then
+  repaints them in the selected color, honoring `::selection` (`color`,
+  `background-color`). The default is a translucent blue background with
+  the text color unchanged.
+- `cmd/render -select <id>` selects an element's contents, for visual
+  checks.
+
+## Masks and clip paths
+
+- `mask-image` (and `-webkit-mask-*`, plus the `mask`/`-webkit-mask`
+  shorthands): url() images (raster and SVG), gradients, `image-set()`,
+  and references to an SVG `<mask>` in the same document (`url(#m)`), with
+  `maskUnits`/`maskContentUnits` and `mask-type`. Also supported:
+  `mask-size`, `mask-position`, `mask-repeat` (including space/round),
+  `mask-origin`, `mask-clip`, `mask-mode` (alpha/luminance) and
+  `mask-composite` (add/subtract/intersect/exclude, and the -webkit-
+  keywords). A mask image that is not loaded yet hides the element, as in
+  browsers. CSS images used by backgrounds and masks are prefetched at
+  layout time, so the engine loads them before the first paint.
+- `clip-path`: `inset()`, `circle()`, `ellipse()`, `polygon()`, `path()`,
+  `rect()`, `xywh()`, with `round` radii and a geometry box
+  (margin/border/padding/content/fill/stroke/view-box). Also
+  `url(#clipPath)` references with `clipPathUnits`. Basic shapes clip
+  both painting and hit testing. SVG references clip painting only,
+  through a mask layer; hit testing ignores them.
+
+## ::first-letter and ::first-line
+
+Generated for block containers when a rule targets them. `::first-letter`
+covers leading punctuation and can be floated (drop caps). `::first-line`
+applies font, color, text-decoration and similar properties to the first
+formatted line. When those properties change the font metrics, the line is
+broken again with the first-line style, iterating until it is stable.
+
+## Iframes
+
+When the resource provider implements `resource.FrameProvider`,
+`<iframe>`/`<frame>` content is painted by `PaintFrame` at the element's
+place in the paint order. Transforms, clips, opacity, border-radius and
+overlapping content all apply. `FrameAt` maps a document point to a frame
+and to coordinates in its content box.
+
+## Scrollbars
+
+Classic, space-reserving scrollbars as in desktop Chrome on Linux:
+`ScrollbarSize = 15` (`ThinScrollbarSize = 11` for
+`scrollbar-width: thin`, nothing for `none`). Space is reserved for
+`overflow: scroll`, for overflowing `overflow: auto`, and for the viewport
+when the document overflows it. Set `layout.ScrollbarSize = 0` for overlay
+scrollbars.
+
+## Multi-column and vertical writing modes
+
+Basic implementations, described at the top of `multicol.go` and
+`vertical.go` (gaps are in `TODO.md`). Multi-column supports
+`column-count`, `column-width`, `column-gap`, `column-rule`,
+`column-fill` and `column-span: all`. Vertical writing modes support
+`vertical-rl`, `vertical-lr`, `sideways-rl` and `sideways-lr` for block
+containers. The CSS logical properties (`margin-inline-start` and so on)
+are resolved by the cascade from `direction` and `writing-mode`.
+
+## Embedder hooks
+
+`RenderSVG`, `SVGIntrinsicSize`, `SVGHitTest` and `RenderSVGDocument` are
+function variables set by the embedder (see `cmd/render` and
+`engine/svgwire.go`). Masks and clip paths also use them.

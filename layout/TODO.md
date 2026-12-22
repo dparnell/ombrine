@@ -1,17 +1,28 @@
 # layout — TODO and known gaps
 
-## Not implemented (optional per the task)
+## Basic implementations (see README.md for details)
 
-- **Multi-column layout** (`columns`, `column-count`, `column-width`,
-  `column-rule`, `column-span`). Multicol containers lay out as ordinary
-  block containers.
-- **Writing modes** (`writing-mode: vertical-*`, `text-orientation`, logical
-  property mapping for vertical flows). Everything is laid out as
-  `horizontal-tb`.
+- **Multi-column layout** (multicol.go): content is laid out as one column
+  and cut into line boxes and monolithic blocks, which are then moved into
+  balanced columns. Gaps: a block that straddles a column break keeps
+  only its first fragment's box (no box fragments in later columns, so no
+  background, border or `box-decoration-break` there). Spanners must be
+  direct children. `break-before/after/inside` are ignored, as are RTL
+  column order and nested multicol fragmentation. Intrinsic sizes of
+  multicol containers ignore the columns.
+- **Vertical writing modes** (vertical.go): orthogonal flow roots (a block
+  container whose vertical writing-mode differs from its parent's) are
+  laid out in a rotated logical space. Gaps: all glyphs are set sideways
+  (no upright CJK, `text-orientation` ignored). A horizontal element
+  nested inside a vertical one is laid out as vertical. In vertical-lr,
+  asymmetric borders and padding of descendants paint mirrored. The
+  root's intrinsic size contributions to its parent use its logical
+  (horizontal) sizes. Flex/grid/table containers are never orthogonal
+  roots, and a vertical root element does not change the viewport scroll
+  origin.
 
 ## Known gaps
 
-- `::first-letter` and `::first-line` are not generated.
 - `box-decoration-break: clone` is ignored (inline fragments are always sliced).
 - `text-align: -webkit-center` only centers inline content. It does not
   center block children.
@@ -22,7 +33,8 @@
 - `text-overflow: ellipsis` is only handled for LTR lines and only at the
   end of the line (no string values).
 - Text shaping is per item with the gfx/text shaper. Arabic has no joining
-  forms (gfx/text limitation, see gfx/TODO.md).
+  forms (gfx/text limitation, see gfx/TODO.md). GSUB support covers
+  standard ligatures only.
 - Bidi: runs are reordered per line (UAX #9 L2). `unicode-bidi` values
   other than `normal` are treated as `normal` (isolates ≈ embeddings).
 - Tab stops are approximated by `tab-size` × space width. They don't snap to
@@ -30,17 +42,25 @@
 - `position: sticky` is basic: it uses the nearest scroll container or the
   viewport and is constrained by the parent's content box. It ignores
   scroll-padding and nested sticky interactions.
-- Abspos children of a grid container use the container's padding box. They
-  don't use the grid area named by their grid-placement properties (that
-  needs line positions from layout/grid).
-- Percentage heights on table rows and cells are ignored (layout/table gap).
-- Scrollbars are overlay-style: they take no layout space (like macOS /
-  mobile). `scrollbar-gutter` is ignored.
+- Abspos grid children: `grid-area` names resolve through the line names
+  (`a-start`/`a-end`); `span` against an `auto` line resolves to the
+  padding edge.
+- Scrollbars are classic (15px, 11px for `scrollbar-width: thin`, none for
+  `none`) and reserve space for `overflow: scroll` and for overflowing
+  `overflow: auto`. Overflowing `auto` boxes need a second layout pass (at
+  most 3 passes in total, including the viewport scrollbar guess).
+  `scrollbar-gutter` is ignored. Set `layout.ScrollbarSize = 0` for
+  overlay scrollbars.
 - Filters: `url()` filters are ignored. The other functions are applied to
   the layer image covering the current clip, so a blur at the clip edge
   fades against transparent.
-- `clip-path` and `mask-image` create stacking contexts but are not applied
-  when painting.
+- `mask-border-*` is ignored. `mask-clip: no-clip` clips to the border box.
+  SVG `<mask>`/`<clipPath>` references must be in the same document.
+- `::first-line` is not applied to `::before`/`::after` content or to
+  `::marker`. `::first-letter` does not look inside inline-blocks or table
+  cells nested inside the block, and has no `initial-letter`.
+- Selection painting covers text only. Replaced elements are not tinted,
+  and selected line ends are not extended.
 - `background-clip: text` is approximated by the border box.
 - `background-blend-mode` composites each layer with the backdrop below it,
   not only with the element's own lower layers.
@@ -49,9 +69,8 @@
 - Incremental layout is not implemented: Layout always rebuilds the box tree.
   SetScroll does not need a relayout or a display-list rebuild, because
   spatial nodes are evaluated at paint time.
-- CaretAt/TextAt (optional in the contract) are not implemented.
-- HitTest returns elements, never text nodes. For pseudo-element boxes it
-  returns the originating element.
+- HitTest returns elements, never text nodes (TextPositionAt returns text
+  positions). For pseudo-element boxes it returns the originating element.
 
 ## Implementation limits (robustness)
 
@@ -68,14 +87,17 @@
 
 ## Cross-package needs
 
-- layout/grid: return track line positions in `fc.ContainerResult` so that
-  abspos children can use their grid area as containing block. Also add
-  `MinW`/`MaxW` to `fc.Container` for auto-repeat intrinsic sizing.
 - svg: none. The hooks `RenderSVG`, `SVGIntrinsicSize`, `SVGHitTest` and
-  `RenderSVGDocument` are wired by the embedder (cmd/render does it).
+  `RenderSVGDocument` are wired by the embedder (cmd/render, engine). Masks
+  and clip paths reuse `RenderSVG` to render `<mask>`/`<clipPath>` children.
 - engine: call `Tree.SetScroll(nil, x, y)` and translate the canvas by
   (-scrollX, -scrollY) before `Paint`. Fixed-position content compensates
-  for the viewport scroll by itself.
+  for the viewport scroll by itself. The viewport client size (without the
+  classic scrollbar) is `ScrollInfo(nil)`'s clientW/clientH. Frame
+  hit-testing can use `Tree.FrameAt(x, y)`, which honors transforms, in
+  place of `HitTest` plus `BorderBox` (engine/frames.go frameAt).
+- style: animations need the `Resolver.Override` hook and
+  `Resolver.InvalidateStyles` described in anim/README.md.
 
 ## Bugs found in other packages
 
@@ -121,6 +143,12 @@
 
 ## Requests from integration
 
+Done: frames are painted through `resource.FrameProvider.PaintFrame` at the
+replaced element's place in the paint order (paintrepl.go), and
+`Tree.FrameAt` / `Tree.ContentBox` support hit-test delegation. The
+engine's overlay fallback (engine/frames.go paintFrames) is now disabled.
+
+
 1. **Paint nested frames through `resource.FrameProvider`.**
    `resource.FrameProvider` (resource/resource.go) is implemented by the
    engine's provider. In `layout/paintrepl.go`, the `case replIframe` branch
@@ -146,6 +174,14 @@
    not implemented.
 
 ## Site-compat findings
+
+Both fixed: (1) cell content positions were reset by `cellItem.Layout` even
+when the item layout cache skipped relayout, so the vertical-align shift
+was applied twice (layout/zz_valign_test.go); (2) gfx/text now applies
+GSUB ligatures, and layout's font cache is keyed by
+`FontDB.Generation()`, so web fonts that arrive after the first layout are
+used (the go.dev icons failed for that reason, not only for ligatures).
+
 
 1. **`vertical-align: middle` (and `bottom`) in table cells is applied
    twice.** Cell content ends up at the bottom of the cell (middle) or below

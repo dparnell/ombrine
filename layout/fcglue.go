@@ -250,7 +250,9 @@ func (c *cellItem) ShiftContent(dy float64) {
 func (c *cellItem) SetPosition(x, y float64) { c.gx, c.gy = x, y }
 
 func (c *cellItem) Layout(w, h, cbW, cbH float64) fc.Result {
-	c.b.cellShift = 0
+	// layoutInside resets cellShift when it positions the content anew; a
+	// cached layout keeps the content (and the shift already applied), so
+	// resetting here would apply vertical-align twice
 	return c.item.Layout(w, h, cbW, cbH)
 }
 

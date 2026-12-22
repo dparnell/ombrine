@@ -108,6 +108,8 @@ type sfntFace struct {
 	advances map[GlyphID]float64
 	paths    map[GlyphID]*gfx.Path
 	kerns    map[uint32]float64
+
+	ligs ligatureTable // GSUB standard ligatures (read-only after load)
 }
 
 // emPPEM is the pixels-per-em at which outlines and metrics are loaded
@@ -183,6 +185,7 @@ func newSFNTFace(data []byte, idx int, meta *fontMeta) (face *sfntFace, err erro
 		fc.style = StyleOblique
 	}
 	fc.metrics = fc.computeMetrics(meta)
+	fc.ligs = loadLigatures(data, idx)
 	return fc, nil
 }
 
