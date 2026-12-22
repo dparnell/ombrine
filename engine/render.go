@@ -85,7 +85,7 @@ func (p *Page) wantsFrame() bool {
 			return true
 		}
 		if ds.win.HasAnimationFrameCallbacks() || ds.doc.Version != ds.frameVer || ds.resGen != ds.frameRes ||
-			len(ds.in.scrollEvents) > 0 || ds.animPending || ds.animFull {
+			len(ds.in.scrollEvents) > 0 || ds.animPending || ds.animFull || ds.animationsRunning() {
 			return true
 		}
 	}
@@ -121,6 +121,7 @@ func (p *Page) renderStep() {
 			d.win.RunAnimationFrameCallbacks(ts)
 			d.checkpoint()
 		}
+		d.updateAnimations()
 		if p.cur != ds {
 			return
 		}

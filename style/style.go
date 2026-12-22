@@ -86,6 +86,12 @@ type Resolver struct {
 	Doc    *dom.Document
 	Engine *css.Engine
 
+	// Override, if set, post-processes every computed element style before
+	// it is cached and before descendants inherit from it. It returns cs
+	// itself or a modified copy and must not mutate cs. anim.Timeline.Apply
+	// implements it (CSS animations and transitions).
+	Override func(n *dom.Node, cs *css.ComputedStyle) *css.ComputedStyle
+
 	version uint64 // doc.Version the cache corresponds to
 	cache   map[*dom.Node]*css.ComputedStyle
 	pseudo  map[pseudoKey]*css.ComputedStyle
@@ -149,6 +155,13 @@ func (r *Resolver) SetExtraSheets(s []*css.Stylesheet) {
 	r.extra = s
 	r.sheetsVersion = 0
 	r.Invalidate()
+}
+
+// InvalidateStyles drops the cached computed styles but keeps the parsed
+// sheets and the selector index (cheap; used after animated values change).
+func (r *Resolver) InvalidateStyles() {
+	r.cache = map[*dom.Node]*css.ComputedStyle{}
+	r.pseudo = map[pseudoKey]*css.ComputedStyle{}
 }
 
 // Invalidate drops all cached computed styles.
@@ -330,6 +343,11 @@ func (r *Resolver) style(n *dom.Node, _ int) *css.ComputedStyle {
 	for i := len(chain) - 1; i >= 0; i-- {
 		e := chain[i]
 		cs := r.Engine.Compute(Element(e), r.inlineDecls(e), parent, css.PseudoNone)
+		if r.Override != nil {
+			if o := r.Override(e, cs); o != nil {
+				cs = o
+			}
+		}
 		r.cache[e] = cs
 		parent = cs
 	}

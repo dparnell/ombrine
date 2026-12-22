@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"browser/anim"
 	"context"
 	"html"
 	"net/url"
@@ -30,6 +31,7 @@ type docState struct {
 
 	doc       *dom.Document
 	res       *style.Resolver
+	anim      *anim.Timeline // CSS animations/transitions (lazily created)
 	win       scriptWindow
 	h         *host
 	scripting bool
