@@ -35,6 +35,8 @@ images, fonts, network data) is parsed by memory-safe Go code.
 | `gfx/text` | 1 | Font loading (sfnt via x/image), glyph outlines → gfx paths, shaping basics, line metrics |
 | `netload` | 1 | Resource loading: http(s), file, data:, about:; cookies; charset sniffing |
 | `platform` | 1 | Window abstraction; `platform/x11` (pure-Go X11 wire protocol), `platform/headless` |
+| `style` | done | dom↔css glue: css.Element wrapper, querySelector hook, sheet collection, cached ComputedStyle per node |
+| `xml` | 2 | Own XML parser → dom.Document (SVG files, XHTML); no DTD/entity expansion beyond predefined |
 | `layout` | 2 | Box tree, block/inline/float/positioned/flex/grid/table layout, display list painting |
 | `svg` | 2 | SVG rendering from DOM subtree onto `gfx` |
 | `canvas` | 2 | CanvasRenderingContext2D on `gfx` |
@@ -282,5 +284,75 @@ func Open(title string, w, h int) (Window, error)   // picks x11 when $DISPLAY s
 keymap → keysym → text, WM_DELETE_WINDOW, clipboard optional). No xgb, no Xlib.
 `platform/headless` renders into memory for tests and screenshots.
 
-### layout, svg, canvas, webapi, engine — Phase 2/3
-Specified when those phases start; they consume the contracts above.
+### style (done)
+```go
+func Element(n *dom.Node) css.Element; func Node(e css.Element) *dom.Node
+func InstallSelectorHook()                       // also run from init(): dom.QuerySelector works once style is imported
+type Resolver struct{ Doc *dom.Document; Engine *css.Engine; ... }
+func NewResolver(doc *dom.Document) *Resolver
+func (r *Resolver) Style(n *dom.Node) *css.ComputedStyle            // text nodes -> parent element style
+func (r *Resolver) PseudoStyle(n *dom.Node, p css.PseudoElement) *css.ComputedStyle  // nil if no rules
+func (r *Resolver) SetMedia(css.MediaEnv); SetLinkedSheet(link *dom.Node, s *css.Stylesheet); SetExtraSheets([]*css.Stylesheet); Invalidate(); Sheets()
+func StyleSheetNodes(doc) []*dom.Node; IsStylesheetLink(n) bool
+```
+Cache is dropped whenever `doc.Version` changes (incremental invalidation is a later optimisation).
+
+### Resources provided to layout/svg by the engine
+```go
+// package layout (also used by svg via an identical small interface)
+type Resources interface {
+    Image(n *dom.Node, url string) (img image.Image, ok bool)  // decoded <img>/CSS background/SVG <image>; ok=false while loading/broken
+    SVGImage(url string) (*dom.Document, bool)                 // parsed standalone SVG document for <img src=x.svg> / background-image
+    Canvas(n *dom.Node) *image.RGBA                            // current bitmap of a <canvas> element (nil if none)
+    Fonts() *text.FontDB
+}
+```
+
+### layout (package `browser/layout`)
+```go
+type Viewport struct{ W, H float64; DPR float64 }
+func Layout(doc *dom.Document, r *style.Resolver, res Resources, vp Viewport) *Tree   // full layout (incremental later)
+func (t *Tree) Paint(c *gfx.Canvas, dirty geom.Rect)       // paints in CSS px, caller sets DPR/scroll transform
+func (t *Tree) HitTest(x, y float64) (n *dom.Node, local geom.Point)   // in document coordinates (viewport scroll applied by caller)
+func (t *Tree) DocumentSize() (w, h float64)
+func (t *Tree) BorderBox(n *dom.Node) (geom.Rect, bool)    // first box, document coords
+func (t *Tree) ClientRects(n *dom.Node) []geom.Rect        // getClientRects (one per fragment/line box)
+func (t *Tree) Offset(n *dom.Node) (parent *dom.Node, r geom.Rect)  // offsetParent/offsetTop/Left/Width/Height
+func (t *Tree) ScrollInfo(n *dom.Node) (scrollW, scrollH, clientW, clientH float64)
+func (t *Tree) SetScroll(n *dom.Node, x, y float64)        // element scroll offsets (nil = viewport); clamps
+func (t *Tree) CursorAt(x, y float64) string              // CSS cursor for hover feedback
+func (t *Tree) LinkAt(x, y float64) *dom.Node
+func (t *Tree) CaretAt / TextAt optional
+```
+
+### svg (package `browser/svg`)
+```go
+func Render(c *gfx.Canvas, root *dom.Node, r *style.Resolver, res Resources, viewport geom.Rect)  // inline <svg> or standalone root; establishes viewBox/preserveAspectRatio
+func IntrinsicSize(root *dom.Node, r *style.Resolver) (w, h float64, ratio float64, ok bool)
+func RenderDocument(doc *dom.Document, w, h int, res Resources) *image.RGBA                 // standalone SVG as image
+func HitTest(root *dom.Node, r *style.Resolver, viewport geom.Rect, p geom.Point) *dom.Node    // pointer-events aware
+func BBox(n *dom.Node, r *style.Resolver) geom.Rect                                          // getBBox
+func (various) path length / point at length for SVGGeometryElement
+```
+### xml (package `browser/xml`)
+```go
+func Parse(r io.Reader, opts Options) (*dom.Document, error)   // namespaces, CDATA, PIs, predefined + numeric entities only, internal DTD subset parsed but entity expansion bounded/disabled; limits like html.Limits
+```
+
+### canvas (package `browser/canvas`) — Go side of the Canvas 2D API, JS bindings live in webapi
+```go
+type Context2D struct{...}
+func NewContext2D(w, h int, fonts *text.FontDB, opts Options) *Context2D   // Options{Alpha bool, ColorSpace, WillReadFrequently}
+func (c *Context2D) Bitmap() *image.RGBA; Resize(w, h int) (resets state per spec)
+// Every CanvasRenderingContext2D attribute/method, spec names in Go case: FillStyle()/SetFillStyleString/SetFillStyleGradient/Pattern,
+// LineWidth/SetLineWidth, ..., Font/SetFont (CSS font shorthand via css), TextAlign, TextBaseline, Direction, LetterSpacing, ...
+// BeginPath, MoveTo..., Fill(path *Path2D, rule), Stroke, Clip, IsPointInPath/Stroke, FillRect/StrokeRect/ClearRect, FillText/StrokeText/MeasureText,
+// DrawImage(src image.Image, sx,sy,sw,sh,dx,dy,dw,dh), CreateImageData/GetImageData/PutImageData (non-premultiplied RGBA), CreateLinearGradient/Radial/Conic,
+// CreatePattern, Save/Restore/Reset, transforms, globalAlpha/globalCompositeOperation, shadows, imageSmoothing, filter (CSS filter string), roundRect, ellipse, setLineDash...
+type Path2D struct{...}; func NewPath2D(); ParsePath2D(svgPathData string); AddPath(p, m)
+func (c *Context2D) ToPNG() []byte; ToJPEG(q) []byte  // toDataURL/toBlob (encoding our own pixels with stdlib encoders is fine)
+```
+Errors use DOMException names (IndexSizeError, InvalidStateError, SyntaxError) as Go error values.
+
+### webapi, engine — Phase 3
+Specified when that phase starts.
