@@ -166,8 +166,10 @@ type conn struct {
 	idShift uint
 	idMax   uint32
 
-	extMu sync.Mutex
-	exts  map[string]extInfo
+	extMu        sync.Mutex
+	exts         map[string]extInfo
+	xkbEventBase byte // first XKEYBOARD event code (valid if xkbEvents)
+	xkbEvents    bool // XKB map change events selected
 
 	intercept func(ev *[32]byte) bool // called by the reader (under mu); true consumes the event
 

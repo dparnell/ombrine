@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"browser/platform/internal/compose"
 	"browser/platform/internal/ptypes"
 )
 
@@ -29,6 +30,9 @@ type Window struct {
 	kmMu       sync.Mutex
 	km         *keymap
 	detectable bool // XKB detectable auto-repeat enabled
+	// XKB map-change events (core MappingNotify is not sent to XKB clients).
+	xkbEvents    bool
+	xkbEventBase byte
 
 	mu      sync.Mutex
 	w, h    int
@@ -53,18 +57,31 @@ type Window struct {
 	lastTime     atomic.Uint32
 
 	clip clipState
+
+	compose *compose.State // event goroutine only
+
+	// HiDPI scale (guarded by mu).
+	scale float64
+
+	// Fullscreen state (guarded by fsMu).
+	fsMu       sync.Mutex
+	fullscreen bool
+	fsFallback bool            // fullscreen applied by ConfigureWindow (no WM)
+	fsSaved    image.Rectangle // geometry restored when leaving fallback fullscreen
 }
 
 type atomSet struct {
 	wmProtocols, wmDeleteWindow, netWMPing, netWMName, netWMIconName, utf8String,
 	netWMPid, netWMWindowType, netWMWindowTypeNormal, wmHints,
 	clipboard, targets, text, incr, timestamp, clipProp uint32
+	resourceManager, netWMIcon, netWMState, netWMStateFullscreen, netSupportingWMCheck uint32
 }
 
 var atomNames = []string{"WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_PING", "_NET_WM_NAME",
 	"_NET_WM_ICON_NAME", "UTF8_STRING", "_NET_WM_PID", "_NET_WM_WINDOW_TYPE",
 	"_NET_WM_WINDOW_TYPE_NORMAL", "WM_HINTS", "CLIPBOARD", "TARGETS", "TEXT", "INCR", "TIMESTAMP",
-	"_BROWSER_GO_SELECTION"}
+	"_BROWSER_GO_SELECTION", "RESOURCE_MANAGER", "_NET_WM_ICON", "_NET_WM_STATE",
+	"_NET_WM_STATE_FULLSCREEN", "_NET_SUPPORTING_WM_CHECK"}
 
 // useXKBAutoRepeat enables XKB detectable auto-repeat (tests turn it off
 // to exercise the Release+Press folding fallback).
@@ -129,6 +146,8 @@ func newWindow(c *conn, title string, w, h int) (*Window, error) {
 	win := &Window{c: c, w: w, h: h, title: title,
 		events: make(chan ptypes.Event, 256), closing: make(chan struct{}), done: make(chan struct{})}
 	win.clip.notify = make(chan [32]byte, 4)
+	win.clip.propNotify = make(chan [32]byte, 16)
+	win.compose = compose.NewState(loadCompose())
 
 	depth, vt, isRoot, err := chooseVisual(c.setup, c.screen)
 	if err != nil {
@@ -147,7 +166,8 @@ func newWindow(c *conn, title string, w, h int) (*Window, error) {
 	a := &win.atoms
 	for i, p := range []*uint32{&a.wmProtocols, &a.wmDeleteWindow, &a.netWMPing, &a.netWMName,
 		&a.netWMIconName, &a.utf8String, &a.netWMPid, &a.netWMWindowType, &a.netWMWindowTypeNormal,
-		&a.wmHints, &a.clipboard, &a.targets, &a.text, &a.incr, &a.timestamp, &a.clipProp} {
+		&a.wmHints, &a.clipboard, &a.targets, &a.text, &a.incr, &a.timestamp, &a.clipProp,
+		&a.resourceManager, &a.netWMIcon, &a.netWMState, &a.netWMStateFullscreen, &a.netSupportingWMCheck} {
 		*p = atoms[i]
 	}
 
@@ -158,6 +178,9 @@ func newWindow(c *conn, title string, w, h int) (*Window, error) {
 	}
 	if useXKBAutoRepeat {
 		win.detectable = c.xkbDetectableAutoRepeat()
+		c.extMu.Lock()
+		win.xkbEvents, win.xkbEventBase = c.xkbEvents, c.xkbEventBase
+		c.extMu.Unlock()
 	}
 
 	if win.id, err = c.newID(); err != nil {
@@ -225,16 +248,9 @@ func newWindow(c *conn, title string, w, h int) (*Window, error) {
 	if err := c.sendVoid(newReq(opMapWindow, 0, 4).u32(win.id)); err != nil {
 		return nil, err
 	}
-	c.setIntercept(func(ev *[32]byte) bool {
-		if ev[0]&0x7f == evSelectionNotify && le.Uint32(ev[8:]) == win.id {
-			select {
-			case win.clip.notify <- *ev:
-			default:
-			}
-			return true
-		}
-		return false
-	})
+	c.setIntercept(win.routeSelectionEvent)
+	win.initScale()
+	win.setDefaultIcon()
 	go win.eventLoop()
 	return win, nil
 }
@@ -562,8 +578,28 @@ func xButton(detail byte) (button, bit int, ok bool) {
 // wheelStep is the pixel delta reported per wheel notch (3 lines of 16px).
 const wheelStep = 48
 
+// reloadKeymap re-reads the keyboard mapping (event goroutine).
+func (w *Window) reloadKeymap() {
+	if km, err := w.c.loadKeymap(); err == nil {
+		w.kmMu.Lock()
+		w.km = km
+		w.kmMu.Unlock()
+	}
+}
+
 func (w *Window) handle(ev [32]byte) {
 	code := ev[0] & 0x7f
+	if w.xkbEvents && code == w.xkbEventBase && code >= 64 {
+		// XkbNewKeyboardNotify (0) or XkbMapNotify (1).
+		// Bursts are coalesced: reload once for the last of them.
+		if next, ok := w.c.peekEvent(); ok && next[0]&0x7f == code && (next[1] == 0 || next[1] == 1) {
+			return
+		}
+		if ev[1] == 0 || ev[1] == 1 {
+			w.reloadKeymap()
+		}
+		return
+	}
 	switch code {
 	case evKeyPress, evKeyRelease:
 		w.handleKey(ev)
@@ -639,6 +675,7 @@ func (w *Window) handle(ev [32]byte) {
 		if code == evFocusOut {
 			w.pressed = [256]bool{}
 			w.repeatNext = [256]bool{}
+			w.compose.Reset()
 		}
 		w.emit(ptypes.FocusEvent{Focused: code == evFocusIn})
 	case evExpose:
@@ -681,18 +718,27 @@ func (w *Window) handle(ev [32]byte) {
 		}
 	case evMappingNotify:
 		if ev[4] == 0 || ev[4] == 1 { // Modifier or Keyboard
-			if km, err := w.c.loadKeymap(); err == nil {
-				w.kmMu.Lock()
-				w.km = km
-				w.kmMu.Unlock()
-			}
+			w.reloadKeymap()
 		}
 	case evSelectionRequest:
 		w.handleSelectionRequest(ev)
 	case evSelectionClear:
 		w.handleSelectionClear(ev)
 	case evPropertyNotify:
-		w.lastTime.Store(le.Uint32(ev[12:]))
+		win, atom := le.Uint32(ev[4:]), le.Uint32(ev[8:])
+		switch {
+		case win == w.id:
+			w.lastTime.Store(le.Uint32(ev[12:]))
+			if atom != 0 && atom == w.atoms.netWMState {
+				w.updateFullscreenState()
+			}
+		case win == w.c.screen.Root:
+			if atom != 0 && atom == w.atoms.resourceManager {
+				w.updateScale()
+			}
+		default:
+			w.handleIncrProperty(ev)
+		}
 	}
 }
 
@@ -733,14 +779,15 @@ func (w *Window) handleKey(ev [32]byte) {
 			mods &^= m
 		}
 	}
-	key, printable := KeysymKey(ks)
-	if ks == 0 {
-		key = "Unidentified"
+	var key, text string
+	if down {
+		key, text = w.compose.KeyDown(ks, mods)
+	} else {
+		key, _ = KeysymKey(ks)
+		if ks == 0 {
+			key = "Unidentified"
+		}
 	}
-	ke := ptypes.KeyEvent{Key: key, Code: KeycodeCode(kc), Mods: mods, Down: down, Repeat: repeat,
-		Keycode: uint32(kc), Keysym: ks}
-	if down && printable && mods&(ptypes.ModCtrl|ptypes.ModAlt|ptypes.ModMeta) == 0 {
-		ke.Text = key
-	}
-	w.emit(ke)
+	w.emit(ptypes.KeyEvent{Key: key, Code: KeycodeCode(kc), Text: text, Mods: mods, Down: down, Repeat: repeat,
+		Keycode: uint32(kc), Keysym: ks})
 }

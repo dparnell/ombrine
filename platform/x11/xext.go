@@ -15,8 +15,20 @@ func (c *conn) xkbDetectableAutoRepeat() bool {
 	if err != nil || len(data) < 12 || data[1] == 0 {
 		return false
 	}
-	// XkbPerClientFlags(deviceSpec=UseCoreKbd, change=value=DetectableAutoRepeat)
 	const useCoreKbd = 0x100
+	// XkbSelectEvents(UseCoreKbd, NewKeyboardNotify|MapNotify): once a
+	// client has initialized XKB the server stops sending it core
+	// MappingNotify events, so keyboard remapping must be followed via
+	// XKB events instead.
+	const xkbNewKeyboardNotifyMask, xkbMapNotifyMask = 1 << 0, 1 << 1
+	const sel = xkbNewKeyboardNotifyMask | xkbMapNotifyMask
+	const allMapParts = 0xff // MapNotify details live in affectMap/map
+	if c.sendVoid(newReq(e.major, 1, 12).u16(useCoreKbd).u16(sel).u16(0).u16(sel).u16(allMapParts).u16(allMapParts)) == nil {
+		c.extMu.Lock()
+		c.xkbEventBase, c.xkbEvents = e.firstEvent, true
+		c.extMu.Unlock()
+	}
+	// XkbPerClientFlags(deviceSpec=UseCoreKbd, change=value=DetectableAutoRepeat)
 	const detectableAutoRepeat = 1
 	r := newReq(e.major, 21, 24).u16(useCoreKbd).zero(2).
 		u32(detectableAutoRepeat).u32(detectableAutoRepeat).u32(0).u32(0).u32(0)

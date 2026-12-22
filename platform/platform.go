@@ -1,7 +1,8 @@
 // Package platform is the window-system abstraction of the browser: a
 // Window that displays an *image.RGBA back buffer and delivers input
-// events. Backends: platform/x11 (pure-Go X11 wire protocol client) and
-// platform/headless (in-memory, for tests and screenshots).
+// events. Backends: platform/wayland (pure-Go Wayland client),
+// platform/x11 (pure-Go X11 wire protocol client) and platform/headless
+// (in-memory, for tests and screenshots).
 //
 // All types are defined in an internal package (so that backends can use
 // them without an import cycle) and re-exported here as aliases.
@@ -9,10 +10,8 @@ package platform
 
 import (
 	"errors"
-	"os"
 
 	"browser/platform/internal/ptypes"
-	"browser/platform/x11"
 )
 
 type (
@@ -29,6 +28,13 @@ type (
 	FocusEvent  = ptypes.FocusEvent
 	Mods        = ptypes.Mods
 	Cursor      = ptypes.Cursor
+	ScaleEvent  = ptypes.ScaleEvent
+
+	// Optional interfaces (check with a type assertion on Window).
+	Scaler           = ptypes.Scaler
+	Fullscreener     = ptypes.Fullscreener
+	PrimarySelection = ptypes.PrimarySelection
+	Iconer           = ptypes.Iconer
 )
 
 const (
@@ -86,17 +92,5 @@ const NumCursors = ptypes.NumCursors
 func CursorFromCSS(s string) Cursor { return ptypes.CursorFromCSS(s) }
 
 // ErrNoDisplay is returned by Open when no window system is available.
-var ErrNoDisplay = errors.New("platform: no display available ($DISPLAY not set)")
-
-// Open creates a top-level window of the given client size. It uses the
-// X11 backend when $DISPLAY is set and returns ErrNoDisplay otherwise.
-func Open(title string, w, h int) (Window, error) {
-	if os.Getenv("DISPLAY") == "" {
-		return nil, ErrNoDisplay
-	}
-	win, err := x11.Open(title, w, h)
-	if err != nil {
-		return nil, err
-	}
-	return win, nil
-}
+// Open itself lives in a per-OS file (open_unix.go for X11/Wayland).
+var ErrNoDisplay = errors.New("platform: no display available ($WAYLAND_DISPLAY and $DISPLAY not set)")

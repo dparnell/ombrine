@@ -180,6 +180,12 @@ func (c *conn) queryExtension(name string) (extInfo, error) {
 		return extInfo{}, errors.New("x11: short QueryExtension reply")
 	}
 	e := extInfo{present: data[8] != 0, major: data[9], firstEvent: data[10], firstError: data[11]}
+	if e.present && (e.major < 128 || (e.firstEvent != 0 && e.firstEvent < 64)) {
+		// Extension opcodes are 128-255 and extension events 64-127: a
+		// reply outside those ranges is bogus, so don't use the extension
+		// (it would alias core requests or events).
+		e = extInfo{}
+	}
 	c.extMu.Lock()
 	c.exts[name] = e
 	c.extMu.Unlock()

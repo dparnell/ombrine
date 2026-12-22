@@ -260,3 +260,45 @@ func CursorFromCSS(s string) Cursor {
 	}
 	return CursorDefault
 }
+
+// ScaleEvent reports that the window's device scale factor changed (the
+// ratio of device pixels to logical/CSS pixels: 1 on a standard display,
+// 2 on a HiDPI one, possibly fractional, e.g. 1.25). It is followed by a
+// ResizeEvent when the device-pixel size changed as a result.
+type ScaleEvent struct{ Scale float64 }
+
+func (ScaleEvent) isEvent() {}
+
+// Scaler is optionally implemented by windows that know the display's
+// scale factor (X11: Xft.dpi/96 from RESOURCE_MANAGER, overridable with
+// $BROWSER_SCALE; Wayland: wl_output / preferred buffer scale /
+// fractional-scale-v1). Size, mouse coordinates, wheel pixel deltas and
+// Present all stay in device pixels; the browser should set its device
+// pixel ratio to ScaleFactor and lay out at Size()/ScaleFactor CSS px.
+type Scaler interface {
+	ScaleFactor() float64
+}
+
+// Fullscreener is optionally implemented by windows that can switch to
+// fullscreen (X11: _NET_WM_STATE_FULLSCREEN; Wayland:
+// xdg_toplevel.set_fullscreen). The change is asynchronous: a
+// ResizeEvent follows when the window manager applies it.
+type Fullscreener interface {
+	SetFullscreen(on bool) error
+	IsFullscreen() bool
+}
+
+// PrimarySelection is optionally implemented by windows that support the
+// PRIMARY selection (X11 PRIMARY, Wayland primary-selection-unstable-v1):
+// text selected with the mouse, pasted with a middle click. Write it when
+// the user selects text; read it on middle-button MouseDown.
+type PrimarySelection interface {
+	ReadPrimary() (string, error)
+	WritePrimary(text string) error
+}
+
+// Iconer is optionally implemented by windows that can change their
+// window icon (X11 _NET_WM_ICON). Backends set a built-in default icon.
+type Iconer interface {
+	SetIcon(img image.Image) error
+}

@@ -4,7 +4,9 @@
 //	DISPLAY=:91 go run ./platform/cmd/windemo
 //
 // Keys: c cycles the cursor, t changes the title, y copies text to the
-// clipboard, p prints the clipboard, q or Escape quits.
+// clipboard, p prints the clipboard, m sets the PRIMARY selection (a
+// middle click prints it), f toggles fullscreen, s prints the scale
+// factor, q or Escape quits.
 package main
 
 import (
@@ -80,6 +82,12 @@ func main() {
 				}
 				win.Present(img, r)
 			}
+			if e.Kind == platform.MouseDown && e.Button == platform.ButtonMiddle {
+				if ps, ok := win.(platform.PrimarySelection); ok {
+					s, err := ps.ReadPrimary()
+					fmt.Printf("primary: %q %v\n", s, err)
+				}
+			}
 			mouse = image.Pt(e.X, e.Y)
 		case platform.WheelEvent:
 			phase += int(e.DY / 16)
@@ -101,6 +109,18 @@ func main() {
 			case "y":
 				if cb, ok := win.(platform.Clipboard); ok {
 					fmt.Println("copy:", cb.WriteClipboard("windemo says héllo"))
+				}
+			case "f":
+				if fs, ok := win.(platform.Fullscreener); ok {
+					fmt.Println("fullscreen:", fs.SetFullscreen(!fs.IsFullscreen()))
+				}
+			case "s":
+				if sc, ok := win.(platform.Scaler); ok {
+					fmt.Println("scale factor:", sc.ScaleFactor())
+				}
+			case "m":
+				if ps, ok := win.(platform.PrimarySelection); ok {
+					fmt.Println("primary:", ps.WritePrimary("windemo primary ✓"))
 				}
 			case "p":
 				if cb, ok := win.(platform.Clipboard); ok {
