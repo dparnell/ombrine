@@ -1,0 +1,632 @@
+package webapi
+
+// Canvas bindings, part 3: ImageData, ImageBitmap, createImageBitmap,
+// CanvasImageSource resolution and origin tainting, structured cloning.
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"image"
+	"image/draw"
+	_ "image/gif" // decoders for createImageBitmap(blob)
+	_ "image/jpeg"
+	_ "image/png"
+	"math"
+	"strings"
+
+	_ "golang.org/x/image/bmp"
+	xdraw "golang.org/x/image/draw"
+	_ "golang.org/x/image/webp"
+
+	"browser/canvas"
+	"browser/dom"
+	"browser/js"
+	"browser/netload"
+)
+
+// imageDataHost is the host of an ImageData. The JS Uint8ClampedArray is
+// the source of truth for the pixels: it is read when the ImageData is
+// consumed (putImageData, createImageBitmap, cloning), so script writes to
+// imageData.data are seen.
+type imageDataHost struct {
+	w, h int
+	data js.Value // Uint8ClampedArray
+	cs   string
+}
+
+type imageBitmapHost struct {
+	img    *image.RGBA // premultiplied, origin (0, 0)
+	clean  bool
+	closed bool
+}
+
+// imgSrc is a resolved CanvasImageSource; img is nil when the source is
+// not ready (an image still loading, a video): nothing is drawn.
+type imgSrc struct {
+	img   image.Image
+	clean bool
+}
+
+// maxBitmapSide bounds the sides of ImageBitmaps and decoded images.
+const maxBitmapSide = 65535
+
+// ---------------------------------------------------------------------------
+// ImageData
+
+// imageDataSettings converts an ImageDataSettings argument and returns its
+// colorSpace (def when absent).
+func (c *Call) imageDataSettings(i int, def string) string {
+	if def == "" {
+		def = "srgb"
+	}
+	v := c.Arg(i)
+	if v.IsNullish() {
+		return def
+	}
+	o := v.Object()
+	if o == nil {
+		c.TypeError("parameter %d is not of type 'ImageDataSettings'.", i+1)
+	}
+	x := c.Get(o, "colorSpace")
+	if x.IsUndefined() {
+		return def
+	}
+	cs := c.W.toStr(x)
+	if cs != "srgb" && cs != "display-p3" {
+		c.TypeError("The provided value '%s' is not a valid enum value of type PredefinedColorSpace.", cs)
+	}
+	return cs
+}
+
+func (w *Window) imageDataObject(h *imageDataHost) js.Value {
+	return w.rt.NewHostObject(w.classes["ImageData"].JS, h).Value()
+}
+
+// newImageData wraps a Go ImageData (its bytes are copied into a new
+// Uint8ClampedArray).
+func (w *Window) newImageData(c *Call, id *canvas.ImageData) js.Value {
+	arr, err := w.NewUint8ClampedArray(id.Data)
+	c.Check(err)
+	cs := id.ColorSpace
+	if cs == "" {
+		cs = "srgb"
+	}
+	return w.imageDataObject(&imageDataHost{w: id.Width, h: id.Height, data: arr, cs: cs})
+}
+
+// newBlankImageData creates a transparent black ImageData.
+func (w *Window) newBlankImageData(c *Call, width, height int, cs string) js.Value {
+	if cs == "" {
+		cs = "srgb"
+	}
+	arr, err := w.callHelper("newU8C", js.Number(float64(width)*float64(height)*4))
+	c.Check(err)
+	return w.imageDataObject(&imageDataHost{w: width, h: height, data: arr, cs: cs})
+}
+
+// clampedArray reports whether v is a Uint8ClampedArray and returns its
+// length.
+func (w *Window) clampedArray(v js.Value) (js.Value, int, bool) {
+	if !v.IsObject() {
+		return v, 0, false
+	}
+	tag, err := w.callHelper("tag", v)
+	if err != nil || tag.StringValue() != "[object Uint8ClampedArray]" {
+		return v, 0, false
+	}
+	n, err := w.callHelper("byteLength", v)
+	if err != nil || !n.IsNumber() || n.Float() < 0 {
+		return v, 0, false
+	}
+	return v, int(n.Float()), true
+}
+
+// imageDataGo reads the current pixels of an ImageData.
+func (w *Window) imageDataGo(c *Call, h *imageDataHost) *canvas.ImageData {
+	b, _, err := w.BytesOf(h.data)
+	c.Check(err)
+	if len(b) != 4*h.w*h.h {
+		c.DOMError("InvalidStateError", "The ImageData's data has been detached.")
+	}
+	return &canvas.ImageData{Width: h.w, Height: h.h, Data: b, ColorSpace: h.cs}
+}
+
+// imageDataImage converts ImageData bytes (straight alpha) to an image.
+func imageDataImage(id *canvas.ImageData) image.Image {
+	return &image.NRGBA{Pix: id.Data, Stride: 4 * id.Width, Rect: image.Rect(0, 0, id.Width, id.Height)}
+}
+
+func (w *Window) installImageData() {
+	cl := w.DefineClass("ImageData", "", func(c *Call) js.Value {
+		c.Need(2)
+		o := c.This.Object()
+		// Overload resolution: a Uint8ClampedArray selects the data form;
+		// any other value is converted as the unsigned long sw.
+		if data, n, ok := w.clampedArray(c.Arg(0)); ok {
+			sw := int64(c.ULong(1))
+			hasSh := c.Has(2)
+			sh := int64(c.ULongOr(2, 0))
+			cs := c.imageDataSettings(3, "srgb")
+			length := int64(n)
+			if length == 0 || length%4 != 0 {
+				c.DOMError("InvalidStateError", "The input data has zero elements or its length is not a multiple of 4.")
+			}
+			if sw == 0 {
+				c.DOMError("IndexSizeError", "The source width is zero or not a number.")
+			}
+			px := length / 4
+			if px%sw != 0 {
+				c.DOMError("IndexSizeError", "The input data length is not a multiple of (4 * width).")
+			}
+			h := px / sw
+			if hasSh && sh != h {
+				c.DOMError("IndexSizeError", "The input data length is not equal to (4 * width * height).")
+			}
+			o.SetHost(&imageDataHost{w: int(sw), h: int(h), data: data, cs: cs})
+			return js.Undefined
+		}
+		sw, sh := int64(c.ULong(0)), int64(c.ULong(1))
+		cs := c.imageDataSettings(2, "srgb")
+		if sw == 0 || sh == 0 {
+			c.DOMError("IndexSizeError", fmt.Sprintf("The source %s is zero or not a number.", map[bool]string{true: "width", false: "height"}[sw == 0]))
+		}
+		if sw*sh > canvas.MaxPixels {
+			c.RangeError("Out of memory at ImageData creation.")
+		}
+		arr, err := w.callHelper("newU8C", js.Number(float64(sw*sh*4)))
+		c.Check(err)
+		o.SetHost(&imageDataHost{w: int(sw), h: int(sh), data: arr, cs: cs})
+		return js.Undefined
+	}, 2)
+	idh := func(c *Call) *imageDataHost { return HostAs[*imageDataHost](c) }
+	cl.Getter("width", func(c *Call) js.Value { return Int(idh(c).w) })
+	cl.Getter("height", func(c *Call) js.Value { return Int(idh(c).h) })
+	cl.Getter("data", func(c *Call) js.Value { return idh(c).data })
+	cl.Getter("colorSpace", func(c *Call) js.Value { return Str(idh(c).cs) })
+
+	bm := w.DefineClass("ImageBitmap", "", nil, 0)
+	bh := func(c *Call) *imageBitmapHost { return HostAs[*imageBitmapHost](c) }
+	bm.Getter("width", func(c *Call) js.Value {
+		h := bh(c)
+		if h.closed {
+			return Int(0)
+		}
+		return Int(h.img.Rect.Dx())
+	})
+	bm.Getter("height", func(c *Call) js.Value {
+		h := bh(c)
+		if h.closed {
+			return Int(0)
+		}
+		return Int(h.img.Rect.Dy())
+	})
+	bm.Method("close", 0, func(c *Call) js.Value {
+		h := bh(c)
+		h.closed = true
+		h.img = image.NewRGBA(image.Rectangle{})
+		return js.Undefined
+	})
+
+	w.global.DefineDataProperty("createImageBitmap", w.Func("createImageBitmap", 1, func(c *Call) js.Value {
+		return w.promiseCall(func() js.Value { return w.createImageBitmap(c) })
+	}).Value(), true, false, true)
+
+	// Structured cloning of ImageData and ImageBitmap.
+	type imageDataClone struct {
+		w, h int
+		cs   string
+		data []byte
+	}
+	type imageBitmapClone struct {
+		img   *image.RGBA
+		clean bool
+	}
+	w.RegisterCloneable(func(o *js.Object) (any, bool) {
+		switch h := o.Host().(type) {
+		case *imageDataHost:
+			if !w.classes["ImageData"].Is(o) {
+				return nil, false
+			}
+			b, ok, err := w.BytesOf(h.data)
+			if err != nil || !ok || len(b) != 4*h.w*h.h {
+				return nil, false
+			}
+			return &imageDataClone{w: h.w, h: h.h, cs: h.cs, data: b}, true
+		case *imageBitmapHost:
+			if h.closed || !w.classes["ImageBitmap"].Is(o) {
+				return nil, false
+			}
+			return &imageBitmapClone{img: cloneRGBA(h.img), clean: h.clean}, true
+		}
+		return nil, false
+	}, func(v any) js.Value {
+		switch x := v.(type) {
+		case *imageDataClone:
+			arr, err := w.NewUint8ClampedArray(x.data)
+			if err != nil {
+				return js.Null
+			}
+			return w.imageDataObject(&imageDataHost{w: x.w, h: x.h, data: arr, cs: x.cs})
+		case *imageBitmapClone:
+			return w.newImageBitmap(cloneRGBA(x.img), x.clean)
+		}
+		return js.Null
+	})
+}
+
+// ---------------------------------------------------------------------------
+// ImageBitmap
+
+func (w *Window) newImageBitmap(img *image.RGBA, clean bool) js.Value {
+	w.trackBitmap(img)
+	return w.rt.NewHostObject(w.classes["ImageBitmap"].JS, &imageBitmapHost{img: img, clean: clean}).Value()
+}
+
+type bitmapOpts struct {
+	flipY        bool
+	rw, rh       int
+	hasRW, hasRH bool
+	quality      string
+}
+
+func (c *Call) bitmapOptions(i int) bitmapOpts {
+	o := bitmapOpts{quality: "low"}
+	v := c.Arg(i)
+	if v.IsNullish() {
+		return o
+	}
+	obj := v.Object()
+	if obj == nil {
+		c.TypeError("parameter %d is not of type 'ImageBitmapOptions'.", i+1)
+	}
+	enum := func(key, typ string, allowed ...string) string {
+		x := c.Get(obj, key)
+		if x.IsUndefined() {
+			return ""
+		}
+		s := c.W.toStr(x)
+		for _, a := range allowed {
+			if s == a {
+				return s
+			}
+		}
+		c.TypeError("The provided value '%s' is not a valid enum value of type %s.", s, typ)
+		return ""
+	}
+	dim := func(key string) (int, bool) {
+		x := c.Get(obj, key)
+		if x.IsUndefined() {
+			return 0, false
+		}
+		f := c.enforceRange(x, 0, math.MaxUint32, "unsigned long")
+		if f == 0 {
+			c.DOMError("InvalidStateError", "The "+key+" option is 0.")
+		}
+		return int(f), true
+	}
+	// Dictionary members in lexicographic order.
+	enum("colorSpaceConversion", "ColorSpaceConversion", "none", "default")
+	o.flipY = enum("imageOrientation", "ImageOrientation", "from-image", "flipY", "none") == "flipY"
+	enum("premultiplyAlpha", "PremultiplyAlpha", "none", "premultiply", "default")
+	o.rh, o.hasRH = dim("resizeHeight")
+	if q := enum("resizeQuality", "ResizeQuality", "pixelated", "low", "medium", "high"); q != "" {
+		o.quality = q
+	}
+	o.rw, o.hasRW = dim("resizeWidth")
+	return o
+}
+
+// decodeSem bounds concurrent createImageBitmap(blob) decodes.
+var decodeSem = make(chan struct{}, 2)
+
+// bitmapOutPixels estimates the pixels makeBitmap allocates (0 when it
+// will fail its own size checks).
+func bitmapOutPixels(b image.Rectangle, rect *[4]int, o bitmapOpts) int64 {
+	sw, sh := int64(b.Dx()), int64(b.Dy())
+	if rect != nil {
+		sw, sh = int64(rect[2]), int64(rect[3])
+		if sw < 0 {
+			sw = -sw
+		}
+		if sh < 0 {
+			sh = -sh
+		}
+	}
+	if sw <= 0 || sh <= 0 || sw > maxBitmapSide || sh > maxBitmapSide {
+		return 0
+	}
+	n := sw * sh
+	ow, oh := sw, sh
+	switch {
+	case o.hasRW && o.hasRH:
+		ow, oh = int64(o.rw), int64(o.rh)
+	case o.hasRW:
+		ow = int64(o.rw)
+		oh = int64(math.Ceil(float64(sh) * float64(o.rw) / float64(sw)))
+	case o.hasRH:
+		oh = int64(o.rh)
+		ow = int64(math.Ceil(float64(sw) * float64(o.rh) / float64(sh)))
+	}
+	if ow > 0 && oh > 0 && ow <= maxBitmapSide && oh <= maxBitmapSide && (ow != sw || oh != sh) {
+		n += ow * oh
+	}
+	return n
+}
+
+var errBitmapAlloc = DOMErr("InvalidStateError", "The ImageBitmap could not be allocated.")
+
+// makeBitmap crops src to the rectangle (sx, sy, sw, sh) (nil: the whole
+// image; parts outside the image are transparent), resizes and flips it.
+func makeBitmap(src image.Image, rect *[4]int, o bitmapOpts) (*image.RGBA, error) {
+	b := src.Bounds()
+	sx, sy, sw, sh := 0, 0, b.Dx(), b.Dy()
+	if rect != nil {
+		sx, sy, sw, sh = rect[0], rect[1], rect[2], rect[3]
+		if sw < 0 {
+			sx, sw = sx+sw, -sw
+		}
+		if sh < 0 {
+			sy, sh = sy+sh, -sh
+		}
+	}
+	if sw <= 0 || sh <= 0 {
+		return nil, errBitmapAlloc
+	}
+	ow, oh := sw, sh
+	switch {
+	case o.hasRW && o.hasRH:
+		ow, oh = o.rw, o.rh
+	case o.hasRW:
+		ow = o.rw
+		oh = int(math.Ceil(float64(sh) * float64(o.rw) / float64(sw)))
+	case o.hasRH:
+		oh = o.rh
+		ow = int(math.Ceil(float64(sw) * float64(o.rh) / float64(sh)))
+	}
+	ok := func(w, h int) bool {
+		return w > 0 && h > 0 && w <= maxBitmapSide && h <= maxBitmapSide && int64(w)*int64(h) <= canvas.MaxPixels
+	}
+	if !ok(sw, sh) || !ok(ow, oh) {
+		return nil, errBitmapAlloc
+	}
+	crop := image.NewRGBA(image.Rect(0, 0, sw, sh))
+	draw.Draw(crop, crop.Rect, src, image.Pt(b.Min.X+sx, b.Min.Y+sy), draw.Src)
+	if ow != sw || oh != sh {
+		var sc xdraw.Scaler
+		switch o.quality {
+		case "pixelated":
+			sc = xdraw.NearestNeighbor
+		case "high":
+			sc = xdraw.CatmullRom
+		default:
+			sc = xdraw.ApproxBiLinear
+		}
+		dst := image.NewRGBA(image.Rect(0, 0, ow, oh))
+		sc.Scale(dst, dst.Rect, crop, crop.Rect, xdraw.Src, nil)
+		crop = dst
+	}
+	if o.flipY {
+		row := make([]byte, crop.Stride)
+		for y := 0; y < oh/2; y++ {
+			a := crop.Pix[y*crop.Stride : (y+1)*crop.Stride]
+			z := crop.Pix[(oh-1-y)*crop.Stride : (oh-y)*crop.Stride]
+			copy(row, a)
+			copy(a, z)
+			copy(z, row)
+		}
+	}
+	return crop, nil
+}
+
+// decodeImageBytes decodes PNG, JPEG, GIF, WebP or BMP data with size
+// limits checked before the pixels are allocated.
+func decodeImageBytes(data []byte) (img image.Image, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			img, err = nil, errors.New("decoder panic")
+		}
+	}()
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxBitmapSide || cfg.Height > maxBitmapSide ||
+		int64(cfg.Width)*int64(cfg.Height) > canvas.MaxPixels {
+		return nil, errors.New("image too large")
+	}
+	img, _, err = image.Decode(bytes.NewReader(data))
+	return img, err
+}
+
+func (w *Window) createImageBitmap(c *Call) js.Value {
+	n := len(c.Args)
+	c.Need(1)
+	var rect *[4]int
+	optIdx := 1
+	if n >= 3 {
+		if n < 5 {
+			c.TypeError("Valid arities are: [1, 2, 5, 6], but %d arguments provided.", n)
+		}
+		var r [4]int
+		for i := range r {
+			r[i] = int(c.enforceRange(c.Arg(i+1), math.MinInt32, math.MaxInt32, "long"))
+		}
+		rect = &r
+		optIdx = 5
+	}
+	v := c.Arg(0)
+	o := v.Object()
+	if o == nil {
+		c.TypeError("parameter 1 is not of type '(Blob or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or ImageData or OffscreenCanvas or SVGImageElement or VideoFrame)'.")
+	}
+	opts := c.bitmapOptions(optIdx)
+	if rect != nil && (rect[2] == 0 || rect[3] == 0) {
+		c.RangeError("The crop rect %s is 0.", map[bool]string{true: "width", false: "height"}[rect[2] == 0])
+	}
+	finish := func(src image.Image, clean bool) js.Value {
+		if !w.reservePixels(bitmapOutPixels(src.Bounds(), rect, opts), nil) {
+			c.Throw(errBitmapAlloc)
+		}
+		img, err := makeBitmap(src, rect, opts)
+		c.Check(err)
+		return w.ResolvedPromise(w.newImageBitmap(img, clean))
+	}
+	switch h := o.Host().(type) {
+	case *imageDataHost:
+		if w.classes["ImageData"].Is(o) {
+			return finish(imageDataImage(w.imageDataGo(c, h)), true)
+		}
+	case *dom.Node, *imageBitmapHost, *offscreenHost:
+		src := w.imageSource(c, 0)
+		if src.img == nil {
+			c.DOMError("InvalidStateError", "The source image is not available.")
+		}
+		return finish(src.img, src.clean)
+	}
+	if w.blobBytes != nil {
+		if data, _, ok := w.blobBytes(v); ok {
+			p, resolve, reject := w.NewPromise()
+			go func() {
+				var bmp *image.RGBA
+				var err error
+				func() {
+					decodeSem <- struct{}{}
+					defer func() {
+						<-decodeSem
+						if r := recover(); r != nil {
+							bmp, err = nil, DOMErr("InvalidStateError", "The source image could not be decoded.")
+						}
+					}()
+					var img image.Image
+					img, err = decodeImageBytes(data)
+					if err != nil {
+						err = DOMErr("InvalidStateError", "The source image could not be decoded.")
+						return
+					}
+					bmp, err = makeBitmap(img, rect, opts)
+				}()
+				w.Post("canvas", func() {
+					if err == nil && !w.reservePixels(int64(len(bmp.Pix)/4), nil) {
+						err = errBitmapAlloc
+					}
+					if err != nil {
+						reject(w.ErrorValue(err))
+						return
+					}
+					resolve(w.newImageBitmap(bmp, true))
+				})
+			}()
+			return p.Value()
+		}
+	}
+	if bl := w.classes["Blob"]; bl != nil && bl.JS.InstanceOf(o) {
+		c.DOMError("InvalidStateError", "The source image could not be decoded.")
+	}
+	c.TypeError("parameter 1 is not of type '(Blob or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or ImageData or OffscreenCanvas or SVGImageElement or VideoFrame)'.")
+	return js.Undefined
+}
+
+// ---------------------------------------------------------------------------
+// CanvasImageSource
+
+// imageSource resolves argument i as a CanvasImageSource. It throws a
+// TypeError for other values and InvalidStateError for unusable sources
+// (closed ImageBitmaps, canvases without pixels).
+func (w *Window) imageSource(c *Call, i int) imgSrc {
+	o := c.Obj(i)
+	bad := func() {
+		c.TypeError("The provided value is not of type '(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)'.")
+	}
+	if o == nil {
+		bad()
+	}
+	switch h := o.Host().(type) {
+	case *dom.Node:
+		if h.Type != dom.ElementNode {
+			break
+		}
+		switch {
+		case h.IsHTMLElement("img") || (h.IsSVG() && h.LocalName == "image"):
+			img := w.host.ImageFor(h)
+			if img == nil || img.Bounds().Empty() {
+				return imgSrc{}
+			}
+			return imgSrc{img: img, clean: w.imageClean(h)}
+		case h.IsHTMLElement("canvas"):
+			s := w.surfaceOf(h, true)
+			s.syncSize()
+			return w.surfaceImage(c, s)
+		case h.IsHTMLElement("video"):
+			return imgSrc{}
+		}
+	case *imageBitmapHost:
+		if !w.classes["ImageBitmap"].Is(o) {
+			break
+		}
+		if h.closed {
+			c.DOMError("InvalidStateError", "The image source is detached.")
+		}
+		return imgSrc{img: h.img, clean: h.clean}
+	case *offscreenHost:
+		return w.surfaceImage(c, h.s)
+	}
+	bad()
+	return imgSrc{}
+}
+
+// surfaceImage returns a canvas' bitmap as an image source.
+func (w *Window) surfaceImage(c *Call, s *surface) imgSrc {
+	if s.width == 0 || s.height == 0 {
+		c.DOMError("InvalidStateError", "The image argument is a canvas element with a width or height of 0.")
+	}
+	if s.ctx != nil {
+		return imgSrc{img: s.ctx.Bitmap(), clean: s.ctx.OriginClean()}
+	}
+	if s.width > canvas.MaxDimension || s.height > canvas.MaxDimension || int64(s.width)*int64(s.height) > canvas.MaxPixels {
+		c.DOMError("InvalidStateError", "The canvas has no bitmap.")
+	}
+	if !w.reservePixels(int64(s.width)*int64(s.height), nil) {
+		c.DOMError("InvalidStateError", "The canvas has no bitmap.")
+	}
+	return imgSrc{img: image.NewRGBA(image.Rect(0, 0, s.width, s.height)), clean: true}
+}
+
+// imageClean reports whether an image element's data is CORS-same-origin
+// with the document (drawing it does not taint a canvas). A crossorigin
+// attribute counts as a successful CORS request; data: URLs are
+// same-origin.
+func (w *Window) imageClean(n *dom.Node) bool {
+	if n.HasAttribute("crossorigin") {
+		return true
+	}
+	var src string
+	if n.IsHTMLElement("img") {
+		src, _ = n.GetAttribute("src")
+		if strings.TrimSpace(src) == "" {
+			if ss, ok := n.GetAttribute("srcset"); ok {
+				if f := strings.Fields(strings.SplitN(ss, ",", 2)[0]); len(f) > 0 {
+					src = f[0]
+				}
+			}
+		}
+	} else {
+		var ok bool
+		if src, ok = n.GetAttribute("href"); !ok {
+			src, _ = n.GetAttribute("xlink:href")
+		}
+	}
+	src = strings.TrimSpace(src)
+	if src == "" {
+		return false
+	}
+	u, err := w.resolveURL(src)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(u.Scheme, "data") {
+		return true
+	}
+	o := netload.Origin(u)
+	return o != "null" && o == w.origin()
+}

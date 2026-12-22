@@ -1,0 +1,937 @@
+package webapi
+
+// fetch(), Request, Response, the Body mixin and the CORS logic shared
+// with XMLHttpRequest.
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/url"
+	"sort"
+	"strings"
+
+	"browser/js"
+	"browser/netload"
+)
+
+// ---------------------------------------------------------------------------
+// Network layer (goroutine-safe; no JS access)
+
+// netRequest is a request ready for the network.
+type netRequest struct {
+	url         *url.URL
+	method      string
+	header      http.Header
+	body        []byte
+	mode        string // cors, no-cors, same-origin
+	credentials string // omit, same-origin, include
+	cache       string
+	redirect    string // follow, error, manual
+	referrer    string // "client", "" (no referrer) or an absolute URL
+	refPolicy   string
+	docURL      *url.URL
+	origin      string
+	loader      *netload.Loader
+}
+
+// netResponse is a filtered response.
+type netResponse struct {
+	typ        string // basic, cors, opaque, opaqueredirect, error, default
+	url        string
+	urlList    []string
+	status     int
+	statusText string
+	header     *headers
+	body       []byte
+	nullBody   bool
+	redirected bool
+}
+
+// netError is a network error with a diagnostic for the console.
+type netError struct {
+	msg     string
+	aborted bool
+	timeout bool
+}
+
+func (e *netError) Error() string { return e.msg }
+
+func isSimpleMethod(m string) bool { return m == "GET" || m == "HEAD" || m == "POST" }
+
+func isNullBodyStatus(s int) bool { return s == 101 || s == 103 || s == 204 || s == 205 || s == 304 }
+
+func isRedirectStatus(s int) bool {
+	return s == 301 || s == 302 || s == 303 || s == 307 || s == 308
+}
+
+var corsSafelistedResponse = map[string]bool{
+	"cache-control": true, "content-language": true, "content-length": true, "content-type": true,
+	"expires": true, "last-modified": true, "pragma": true,
+}
+
+func splitList(v string) []string {
+	var out []string
+	for _, p := range strings.Split(v, ",") {
+		p = trimHTTPWS(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// corsCheck implements the CORS check on a response.
+func corsCheck(h http.Header, origin string, include bool) error {
+	acao := h.Values("Access-Control-Allow-Origin")
+	if len(acao) != 1 {
+		return errors.New("No 'Access-Control-Allow-Origin' header is present on the requested resource.")
+	}
+	v := trimHTTPWS(acao[0])
+	if !include && v == "*" {
+		return nil
+	}
+	if v != origin {
+		return errors.New("The 'Access-Control-Allow-Origin' header has a value '" + v + "' that is not equal to the supplied origin.")
+	}
+	if !include {
+		return nil
+	}
+	if trimHTTPWS(h.Get("Access-Control-Allow-Credentials")) != "true" {
+		return errors.New("The value of the 'Access-Control-Allow-Credentials' header in the response is not 'true' when the request's credentials mode is 'include'.")
+	}
+	return nil
+}
+
+func credMode(s string) netload.CredentialsMode {
+	switch s {
+	case "omit":
+		return netload.CredentialsOmit
+	case "include":
+		return netload.CredentialsInclude
+	}
+	return netload.CredentialsSameOrigin
+}
+
+func cacheMode(s string) netload.CacheMode {
+	switch s {
+	case "no-store":
+		return netload.CacheNoStore
+	case "reload":
+		return netload.CacheReload
+	case "no-cache":
+		return netload.CacheNoCache
+	case "force-cache":
+		return netload.CacheForceCache
+	case "only-if-cached":
+		return netload.CacheOnlyIfCached
+	}
+	return netload.CacheDefault
+}
+
+func (r *netRequest) loadReq() netload.Request {
+	lr := netload.Request{
+		URL:            r.url,
+		Method:         r.method,
+		Header:         r.header,
+		Body:           r.body,
+		Dest:           netload.DestEmpty,
+		Initiator:      r.docURL,
+		TopLevel:       r.docURL,
+		ReferrerPolicy: r.refPolicy,
+		Cache:          cacheMode(r.cache),
+		Credentials:    credMode(r.credentials),
+	}
+	switch r.redirect {
+	case "error":
+		lr.Redirect = netload.RedirectError
+	case "manual":
+		lr.Redirect = netload.RedirectManual
+	}
+	switch r.referrer {
+	case "client":
+	case "":
+		lr.NoReferrer = true
+	default:
+		if u, err := netload.ParseURL(r.referrer); err == nil {
+			lr.Referrer = u
+		}
+	}
+	return lr
+}
+
+// unsafeHeaderNames returns the sorted lowercase names of headers that
+// are not CORS-safelisted.
+func unsafeHeaderNames(h http.Header) []string {
+	var out []string
+	for k, vs := range h {
+		v := strings.Join(vs, ", ")
+		if !isCORSSafelistedRequestHeader(k, v) {
+			out = append(out, strings.ToLower(k))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func containsFold(list []string, s string) bool {
+	for _, x := range list {
+		if strings.EqualFold(x, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// doFetch performs a request with the Fetch Standard's mode/CORS rules.
+// It may be called from any goroutine.
+func doFetch(ctx context.Context, r *netRequest) (*netResponse, error) {
+	if r.loader == nil {
+		return nil, &netError{msg: "no network loader"}
+	}
+	scheme := strings.ToLower(r.url.Scheme)
+	isSame := false
+	switch scheme {
+	case "http", "https":
+		isSame = netload.SameOrigin(r.docURL, r.url)
+	case "data", "about":
+		isSame = true
+	case "blob":
+		isSame = netload.Origin(r.url) == r.origin
+	case "file":
+		isSame = r.docURL != nil && r.docURL.Scheme == "file"
+		if !isSame {
+			return nil, &netError{msg: "Not allowed to load local resource: " + r.url.String()}
+		}
+	default:
+		return nil, &netError{msg: "URL scheme \"" + scheme + "\" is not supported."}
+	}
+	if !isSame {
+		switch {
+		case r.mode == "same-origin":
+			return nil, &netError{msg: "Request mode is \"same-origin\" but the URL's origin is not same as the request origin " + r.origin + "."}
+		case r.mode == "cors" && scheme != "http" && scheme != "https":
+			return nil, &netError{msg: "Cross origin requests are only supported for HTTP."}
+		}
+	}
+	header := r.header.Clone()
+	if header == nil {
+		header = http.Header{}
+	}
+	include := r.credentials == "include"
+	httpish := scheme == "http" || scheme == "https"
+	if httpish && ((!isSame && r.mode == "cors") || (r.method != "GET" && r.method != "HEAD")) {
+		header.Set("Origin", r.origin)
+	}
+	// CORS preflight
+	if !isSame && r.mode == "cors" {
+		unsafe := unsafeHeaderNames(r.header)
+		if !isSimpleMethod(r.method) || len(unsafe) > 0 {
+			ph := http.Header{}
+			ph.Set("Origin", r.origin)
+			ph.Set("Access-Control-Request-Method", r.method)
+			if len(unsafe) > 0 {
+				ph.Set("Access-Control-Request-Headers", strings.Join(unsafe, ","))
+			}
+			pr := netload.Request{URL: r.url, Method: "OPTIONS", Header: ph, Initiator: r.docURL, TopLevel: r.docURL,
+				Credentials: netload.CredentialsOmit, Redirect: netload.RedirectError, Cache: netload.CacheNoStore, NoReferrer: r.referrer == ""}
+			presp, err := r.loader.Fetch(ctx, pr)
+			if err != nil {
+				return nil, wrapNetErr(ctx, err)
+			}
+			if presp.Status < 200 || presp.Status > 299 {
+				return nil, &netError{msg: "Response to preflight request doesn't pass access control check: It does not have HTTP ok status."}
+			}
+			if err := corsCheck(presp.Header, r.origin, include); err != nil {
+				return nil, &netError{msg: "Response to preflight request doesn't pass access control check: " + err.Error()}
+			}
+			methods := splitList(strings.Join(presp.Header.Values("Access-Control-Allow-Methods"), ","))
+			if !isSimpleMethod(r.method) && !containsFold(methods, r.method) && !(!include && containsFold(methods, "*")) {
+				return nil, &netError{msg: "Method " + r.method + " is not allowed by Access-Control-Allow-Methods in preflight response."}
+			}
+			allowed := splitList(strings.Join(presp.Header.Values("Access-Control-Allow-Headers"), ","))
+			for _, n := range unsafe {
+				if containsFold(allowed, n) || (!include && containsFold(allowed, "*") && n != "authorization") {
+					continue
+				}
+				return nil, &netError{msg: "Request header field " + n + " is not allowed by Access-Control-Allow-Headers in preflight response."}
+			}
+		}
+	}
+	req := *r
+	req.header = header
+	lr := req.loadReq()
+	if r.mode == "no-cors" && !isSame {
+		// no-cors requests may only follow redirects.
+		lr.Redirect = netload.RedirectFollow
+	}
+	resp, err := r.loader.Fetch(ctx, lr)
+	if err != nil {
+		return nil, wrapNetErr(ctx, err)
+	}
+	out := &netResponse{
+		typ:        "basic",
+		status:     resp.Status,
+		statusText: resp.StatusText,
+		body:       resp.Body,
+		redirected: resp.Redirected,
+	}
+	if resp.URL != nil {
+		out.url = netload.StripFragment(resp.URL).String()
+	}
+	for _, u := range resp.URLList {
+		out.urlList = append(out.urlList, u.String())
+	}
+	crossOrigin := !isSame
+	if httpish {
+		for _, u := range resp.URLList {
+			if !netload.SameOrigin(r.docURL, u) {
+				crossOrigin = true
+			}
+		}
+	}
+	if r.redirect == "manual" && isRedirectStatus(resp.Status) && resp.Header.Get("Location") != "" {
+		return &netResponse{typ: "opaqueredirect", url: out.url, urlList: out.urlList, header: &headers{}, nullBody: true}, nil
+	}
+	if crossOrigin {
+		switch r.mode {
+		case "no-cors":
+			return &netResponse{typ: "opaque", header: &headers{}, nullBody: true}, nil
+		case "same-origin":
+			return nil, &netError{msg: "Request mode is \"same-origin\" but the response was redirected cross-origin."}
+		}
+		if err := corsCheck(resp.Header, r.origin, include); err != nil {
+			return nil, &netError{msg: "Access to resource at '" + r.url.String() + "' from origin '" + r.origin + "' has been blocked by CORS policy: " + err.Error()}
+		}
+		out.typ = "cors"
+		exposed := splitList(strings.Join(resp.Header.Values("Access-Control-Expose-Headers"), ","))
+		all := !include && containsFold(exposed, "*")
+		h := &headers{}
+		for _, kv := range headersFromHTTP(resp.Header).list {
+			if isForbiddenResponseHeader(kv.name) {
+				continue
+			}
+			if corsSafelistedResponse[kv.name] || all || containsFold(exposed, kv.name) {
+				h.list = append(h.list, kv)
+			}
+		}
+		out.header = h
+	} else {
+		h := headersFromHTTP(resp.Header)
+		h.del("set-cookie")
+		h.del("set-cookie2")
+		out.header = h
+	}
+	if isNullBodyStatus(out.status) || r.method == "HEAD" {
+		out.nullBody = len(out.body) == 0
+	}
+	return out, nil
+}
+
+func wrapNetErr(ctx context.Context, err error) error {
+	if ctx.Err() == context.Canceled {
+		return &netError{msg: "The operation was aborted.", aborted: true}
+	}
+	if ctx.Err() == context.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded) {
+		return &netError{msg: "The request timed out.", timeout: true}
+	}
+	return &netError{msg: err.Error()}
+}
+
+// netContext returns the document URL and origin for requests.
+func (w *Window) netContext() (*url.URL, string) {
+	return w.docURL(), w.origin()
+}
+
+// toLoadURL converts a URL record to a netload URL.
+func toLoadURL(rec *urlRec) (*url.URL, error) {
+	return netload.ParseURL(rec.String())
+}
+
+// ---------------------------------------------------------------------------
+// Body
+
+type body struct {
+	data []byte
+	null bool
+	used bool
+}
+
+// extractBody implements "extract a body" for BodyInit values.
+func (c *Call) extractBody(v js.Value) (data []byte, ctype string) {
+	if b, ok := blobOf(v); ok {
+		return b.data, b.typ
+	}
+	if o := v.Object(); o != nil {
+		switch h := o.Host().(type) {
+		case *formData:
+			return EncodeMultipart(h.entries())
+		case *searchParams:
+			return []byte(serializeURLEncoded(h.list)), "application/x-www-form-urlencoded;charset=UTF-8"
+		}
+		if c.W.IsBufferSource(v) {
+			b, _, err := c.W.BytesOf(v)
+			c.Check(err)
+			return b, ""
+		}
+	}
+	return []byte(c.W.toStr(v)), "text/plain;charset=UTF-8"
+}
+
+// bodyMIME returns the MIME type for Body.blob()/formData().
+func bodyMIME(h *headers) string {
+	v, ok := h.getRaw("content-type")
+	if !ok {
+		return ""
+	}
+	m, ok := netload.ExtractMIMEType([]string{v})
+	if !ok {
+		return ""
+	}
+	return m.String()
+}
+
+// consumeBody implements the Body mixin's "consume body" with kind:
+// text, json, arraybuffer, blob, formdata, bytes.
+func (w *Window) consumeBody(b *body, h *headers, kind string) js.Value {
+	if b.used {
+		return w.RejectedPromise(TypeErr("Failed to execute '%s': body stream already read", kind))
+	}
+	var data []byte
+	if !b.null {
+		b.used = true
+		data = b.data
+	}
+	v, err := w.bodyValue(data, h, kind)
+	if err != nil {
+		return w.RejectedPromise(err)
+	}
+	return w.ResolvedPromise(v)
+}
+
+func (w *Window) bodyValue(data []byte, h *headers, kind string) (js.Value, error) {
+	switch kind {
+	case "text":
+		return Str(decodeUTF8BOM(data)), nil
+	case "json":
+		return w.rt.JSONParse(decodeUTF8BOM(data))
+	case "arrayBuffer":
+		return w.NewArrayBuffer(data)
+	case "bytes":
+		return w.NewUint8Array(data)
+	case "blob":
+		return w.newBlob(&blobData{data: data, typ: normalizeBlobType(bodyMIME(h))}), nil
+	case "formData":
+		entries, err := parseFormBody(data, bodyMIME(h))
+		if err != nil {
+			return js.Undefined, err
+		}
+		return w.newFormDataFrom(entries), nil
+	}
+	return js.Undefined, nil
+}
+
+// bodyMixin adds the Body members to a class. get returns the body and
+// headers of `this`.
+func (w *Window) bodyMixin(cl *Class, get func(c *Call) (*body, *headers)) {
+	for _, k := range []string{"text", "json", "arrayBuffer", "blob", "formData", "bytes"} {
+		kind := k
+		cl.Method(kind, 0, func(c *Call) js.Value {
+			b, h := get(c)
+			return w.consumeBody(b, h, kind)
+		})
+	}
+	cl.Getter("bodyUsed", func(c *Call) js.Value { b, _ := get(c); return Bool(b.used) })
+	// ReadableStream is not implemented; body is always null.
+	cl.Getter("body", func(c *Call) js.Value { get(c); return js.Null })
+}
+
+// ---------------------------------------------------------------------------
+// Request
+
+type request struct {
+	method      string
+	url         string
+	headers     *headers
+	hobj        *js.Object
+	body        body
+	mode        string
+	credentials string
+	cache       string
+	redirect    string
+	referrer    string // "client", "" or URL
+	refPolicy   string
+	integrity   string
+	keepalive   bool
+	signal      *AbortSignal
+	duplex      string
+}
+
+var forbiddenMethods = map[string]bool{"CONNECT": true, "TRACE": true, "TRACK": true}
+
+func normalizeMethodName(m string) string {
+	switch u := strings.ToUpper(m); u {
+	case "DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH":
+		if u == "PATCH" {
+			return m // PATCH is not normalized (Fetch Standard)
+		}
+		return u
+	}
+	return m
+}
+
+func enumMember(c *Call, o *js.Object, key string, allowed ...string) (string, bool) {
+	v := c.Get(o, key)
+	if v.IsUndefined() {
+		return "", false
+	}
+	s := c.W.toStr(v)
+	for _, a := range allowed {
+		if s == a {
+			return s, true
+		}
+	}
+	c.TypeError("Failed to construct 'Request': Failed to read the '%s' property from 'RequestInit': The provided value '%s' is not a valid enum value of type Request%s.", key, s, strings.ToUpper(key[:1])+key[1:])
+	return "", false
+}
+
+// buildRequest implements the Request constructor steps.
+func (w *Window) buildRequest(c *Call, input, init js.Value) *request {
+	r := &request{method: "GET", mode: "cors", credentials: "same-origin", cache: "default", redirect: "follow", referrer: "client"}
+	var src *request
+	if o := input.Object(); o != nil {
+		if s, ok := o.Host().(*request); ok {
+			src = s
+		}
+	}
+	var fallbackSignal *AbortSignal
+	if src != nil {
+		cp := *src
+		r = &cp
+		r.headers = src.headers.clone()
+		r.body = src.body
+		fallbackSignal = src.signal
+	} else {
+		base, _ := parseURL(w.baseURL().String(), nil)
+		rec, ok := parseURL(w.toStr(input), base)
+		if !ok {
+			c.TypeError("Failed to construct 'Request': Failed to parse URL from %s", w.toStr(input))
+		}
+		if rec.includesCredentials() {
+			c.TypeError("Failed to construct 'Request': Request cannot be constructed from a URL that includes credentials: %s", rec.String())
+		}
+		r.url = rec.String()
+		r.headers = &headers{}
+	}
+	io := init.Object()
+	if !init.IsNullish() && io == nil {
+		c.TypeError("Failed to construct 'Request': The provided value is not of type 'RequestInit'.")
+	}
+	var initBody js.Value = js.Undefined
+	hasInitHeaders := false
+	var initHeaders js.Value
+	if io != nil {
+		if v := c.Get(io, "window"); !v.IsNullish() {
+			c.TypeError("Failed to construct 'Request': 'window' must be null")
+		}
+		initBody = c.Get(io, "body")
+		if s, ok := enumMember(c, io, "cache", "default", "no-store", "reload", "no-cache", "force-cache", "only-if-cached"); ok {
+			r.cache = s
+		}
+		if s, ok := enumMember(c, io, "credentials", "omit", "same-origin", "include"); ok {
+			r.credentials = s
+		}
+		if s, ok := enumMember(c, io, "duplex", "half"); ok {
+			r.duplex = s
+		}
+		if v := c.Get(io, "headers"); !v.IsUndefined() {
+			hasInitHeaders = true
+			initHeaders = v
+		}
+		if v := c.Get(io, "integrity"); !v.IsUndefined() {
+			r.integrity = w.toStr(v)
+		}
+		if v := c.Get(io, "keepalive"); !v.IsUndefined() {
+			r.keepalive = c.RT.ToBoolean(v)
+		}
+		if v := c.Get(io, "method"); !v.IsUndefined() {
+			m, ok := byteString(w.toStr(v))
+			if !ok || !isToken(m) {
+				c.TypeError("Failed to construct 'Request': '%s' is not a valid HTTP method.", w.toStr(v))
+			}
+			if forbiddenMethods[strings.ToUpper(m)] {
+				c.TypeError("Failed to construct 'Request': '%s' HTTP method is unsupported.", m)
+			}
+			r.method = normalizeMethodName(m)
+		}
+		if s, ok := enumMember(c, io, "mode", "navigate", "same-origin", "no-cors", "cors"); ok {
+			if s == "navigate" {
+				c.TypeError("Failed to construct 'Request': Cannot construct a Request with a RequestInit whose mode member is set as 'navigate'.")
+			}
+			r.mode = s
+		}
+		if s, ok := enumMember(c, io, "redirect", "follow", "error", "manual"); ok {
+			r.redirect = s
+		}
+		if v := c.Get(io, "referrer"); !v.IsUndefined() {
+			s := w.toStr(v)
+			if s == "" {
+				r.referrer = ""
+			} else {
+				base, _ := parseURL(w.baseURL().String(), nil)
+				rec, ok := parseURL(s, base)
+				if !ok {
+					c.TypeError("Failed to construct 'Request': Referrer '%s' is not a valid URL.", s)
+				}
+				if rec.String() == "about:client" || rec.origin() != w.origin() {
+					r.referrer = "client"
+				} else {
+					r.referrer = rec.String()
+				}
+			}
+		}
+		if s, ok := enumMember(c, io, "referrerPolicy", "", "no-referrer", "no-referrer-when-downgrade", "same-origin", "origin", "strict-origin", "origin-when-cross-origin", "strict-origin-when-cross-origin", "unsafe-url"); ok {
+			r.refPolicy = s
+		}
+		if v := c.Get(io, "signal"); !v.IsUndefined() {
+			if v.IsNull() {
+				fallbackSignal = nil
+			} else {
+				s, ok := v.Object().Host().(*AbortSignal)
+				if v.Object() == nil || !ok {
+					c.TypeError("Failed to construct 'Request': Failed to read the 'signal' property from 'RequestInit': Failed to convert value to 'AbortSignal'.")
+				}
+				fallbackSignal = s
+			}
+		}
+	}
+	if r.cache == "only-if-cached" && r.mode != "same-origin" {
+		c.TypeError("Failed to construct 'Request': 'only-if-cached' can be set only with 'same-origin' mode")
+	}
+	// signal following the input/init signal
+	sig := w.NewAbortSignal()
+	if fallbackSignal != nil {
+		if fallbackSignal.Aborted {
+			sig.Abort(fallbackSignal.Reason)
+		} else {
+			fs := fallbackSignal
+			fs.AddAlgorithm(func() { sig.Abort(fs.Reason) })
+		}
+	}
+	r.signal = sig
+	// headers
+	if r.mode == "no-cors" {
+		if !isSimpleMethod(r.method) {
+			c.TypeError("Failed to construct 'Request': '%s' is unsupported in no-cors mode.", r.method)
+		}
+	}
+	if hasInitHeaders || r.mode == "no-cors" {
+		old := r.headers
+		r.headers = &headers{guard: guardRequest}
+		if r.mode == "no-cors" {
+			r.headers.guard = guardRequestNoCORS
+		}
+		if hasInitHeaders {
+			c.fillHeaders(r.headers, initHeaders)
+		} else {
+			for _, kv := range old.list {
+				c.Check(r.headers.add(kv.name, kv.value))
+			}
+		}
+	} else {
+		r.headers.guard = guardRequest
+	}
+	// body
+	if src != nil && src.body.used {
+		c.TypeError("Failed to construct 'Request': Cannot construct a Request with a Request object that has already been used.")
+	}
+	inputBody := body{null: true}
+	if src != nil {
+		inputBody = body{data: src.body.data, null: src.body.null}
+	}
+	if (!initBody.IsNullish() || !inputBody.null) && (r.method == "GET" || r.method == "HEAD") {
+		c.TypeError("Failed to construct 'Request': Request with GET/HEAD method cannot have body.")
+	}
+	if !initBody.IsNullish() {
+		data, ct := c.extractBody(initBody)
+		r.body = body{data: data}
+		if ct != "" && !r.headers.has("content-type") {
+			c.Check(r.headers.add("Content-Type", ct))
+		}
+	} else {
+		r.body = inputBody
+		if src != nil && !src.body.null && initBody.IsUndefined() {
+			src.body.used = true
+		}
+	}
+	r.hobj = w.newHeadersObject(r.headers)
+	return r
+}
+
+// ---------------------------------------------------------------------------
+// Response
+
+type response struct {
+	nr   *netResponse
+	body body
+	hobj *js.Object
+}
+
+func (w *Window) newResponseObject(nr *netResponse, guard int) js.Value {
+	if nr.header == nil {
+		nr.header = &headers{}
+	}
+	nr.header.guard = guard
+	r := &response{nr: nr, body: body{data: nr.body, null: nr.nullBody}}
+	r.hobj = w.newHeadersObject(nr.header)
+	return w.rt.NewHostObject(w.classes["Response"].JS, r).Value()
+}
+
+func validReasonPhrase(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c == '\t' || c >= 0x20 && c != 0x7f) {
+			return false
+		}
+	}
+	return true
+}
+
+// initResponse implements "initialize a response".
+func (c *Call) initResponse(r *response, init js.Value, data []byte, ct string, hasBody bool) {
+	status, statusText := 200, ""
+	var hinit js.Value = js.Undefined
+	if !init.IsNullish() {
+		o := init.Object()
+		if o == nil {
+			c.TypeError("Failed to construct 'Response': The provided value is not of type 'ResponseInit'.")
+		}
+		if v := c.Get(o, "headers"); !v.IsUndefined() {
+			hinit = v
+		}
+		if v := c.Get(o, "status"); !v.IsUndefined() {
+			f := c.W.toNum(v)
+			status = int(toUint32(f) & 0xffff)
+		}
+		if v := c.Get(o, "statusText"); !v.IsUndefined() {
+			s, ok := byteString(c.W.toStr(v))
+			if !ok {
+				c.TypeError("Failed to construct 'Response': Invalid statusText")
+			}
+			statusText = s
+		}
+	}
+	if status < 200 || status > 599 {
+		c.RangeError("Failed to construct 'Response': The status provided (%d) is outside the range [200, 599].", status)
+	}
+	if !validReasonPhrase(statusText) {
+		c.TypeError("Failed to construct 'Response': Invalid statusText")
+	}
+	r.nr.status, r.nr.statusText = status, statusText
+	h := &headers{guard: guardResponse}
+	c.fillHeaders(h, hinit)
+	r.nr.header = h
+	if hasBody {
+		if isNullBodyStatus(status) {
+			c.TypeError("Failed to construct 'Response': Response with null body status cannot have body")
+		}
+		r.body = body{data: data}
+		if ct != "" && !h.has("content-type") {
+			h.list = append(h.list, kvPair{"content-type", ct})
+		}
+	} else {
+		r.body = body{null: true}
+	}
+	r.hobj = c.W.newHeadersObject(h)
+}
+
+func (w *Window) installFetch() {
+	// Request
+	rq := w.DefineClass("Request", "", func(c *Call) js.Value {
+		c.Need(1)
+		r := w.buildRequest(c, c.Arg(0), c.Arg(1))
+		c.This.Object().SetHost(r)
+		return js.Undefined
+	}, 1)
+	rh := func(c *Call) *request { return HostAs[*request](c) }
+	rstr := func(f func(r *request) string) Fn { return func(c *Call) js.Value { return Str(f(rh(c))) } }
+	rq.Getter("method", rstr(func(r *request) string { return r.method }))
+	rq.Getter("url", rstr(func(r *request) string { return r.url }))
+	rq.Getter("headers", func(c *Call) js.Value { return rh(c).hobj.Value() })
+	rq.Getter("destination", rstr(func(r *request) string { return "" }))
+	rq.Getter("referrer", rstr(func(r *request) string {
+		if r.referrer == "client" {
+			return "about:client"
+		}
+		return r.referrer
+	}))
+	rq.Getter("referrerPolicy", rstr(func(r *request) string { return r.refPolicy }))
+	rq.Getter("mode", rstr(func(r *request) string { return r.mode }))
+	rq.Getter("credentials", rstr(func(r *request) string { return r.credentials }))
+	rq.Getter("cache", rstr(func(r *request) string { return r.cache }))
+	rq.Getter("redirect", rstr(func(r *request) string { return r.redirect }))
+	rq.Getter("integrity", rstr(func(r *request) string { return r.integrity }))
+	rq.Getter("keepalive", func(c *Call) js.Value { return Bool(rh(c).keepalive) })
+	rq.Getter("isReloadNavigation", func(c *Call) js.Value { rh(c); return Bool(false) })
+	rq.Getter("isHistoryNavigation", func(c *Call) js.Value { rh(c); return Bool(false) })
+	rq.Getter("signal", func(c *Call) js.Value { return rh(c).signal.obj.Value() })
+	rq.Getter("duplex", rstr(func(r *request) string { return "half" }))
+	rq.Method("clone", 0, func(c *Call) js.Value {
+		r := rh(c)
+		if r.body.used {
+			c.TypeError("Failed to execute 'clone' on 'Request': Request body is already used")
+		}
+		cp := *r
+		cp.headers = r.headers.clone()
+		cp.hobj = w.newHeadersObject(cp.headers)
+		sig := w.NewAbortSignal()
+		if r.signal.Aborted {
+			sig.Abort(r.signal.Reason)
+		} else {
+			src := r.signal
+			src.AddAlgorithm(func() { sig.Abort(src.Reason) })
+		}
+		cp.signal = sig
+		return w.rt.NewHostObject(w.classes["Request"].JS, &cp).Value()
+	})
+	w.bodyMixin(rq, func(c *Call) (*body, *headers) { r := rh(c); return &r.body, r.headers })
+
+	// Response
+	rs := w.DefineClass("Response", "", func(c *Call) js.Value {
+		r := &response{nr: &netResponse{typ: "default"}}
+		var data []byte
+		ct := ""
+		hasBody := !c.Arg(0).IsNullish()
+		if hasBody {
+			data, ct = c.extractBody(c.Arg(0))
+		}
+		c.initResponse(r, c.Arg(1), data, ct, hasBody)
+		c.This.Object().SetHost(r)
+		return js.Undefined
+	}, 0)
+	sh := func(c *Call) *response { return HostAs[*response](c) }
+	rs.Getter("type", func(c *Call) js.Value { return Str(sh(c).nr.typ) })
+	rs.Getter("url", func(c *Call) js.Value { return Str(sh(c).nr.url) })
+	rs.Getter("redirected", func(c *Call) js.Value { return Bool(sh(c).nr.redirected) })
+	rs.Getter("status", func(c *Call) js.Value { return Int(sh(c).nr.status) })
+	rs.Getter("ok", func(c *Call) js.Value { s := sh(c).nr.status; return Bool(s >= 200 && s <= 299) })
+	rs.Getter("statusText", func(c *Call) js.Value { return Str(latin1([]byte(sh(c).nr.statusText))) })
+	rs.Getter("headers", func(c *Call) js.Value { return sh(c).hobj.Value() })
+	rs.Method("clone", 0, func(c *Call) js.Value {
+		r := sh(c)
+		if r.body.used {
+			c.TypeError("Failed to execute 'clone' on 'Response': Response body is already used")
+		}
+		nr := *r.nr
+		nr.header = r.nr.header.clone()
+		cp := &response{nr: &nr, body: r.body}
+		cp.hobj = w.newHeadersObject(nr.header)
+		return w.rt.NewHostObject(w.classes["Response"].JS, cp).Value()
+	})
+	w.bodyMixin(rs, func(c *Call) (*body, *headers) { r := sh(c); return &r.body, r.nr.header })
+	rs.Static("error", 0, func(c *Call) js.Value {
+		return w.newResponseObject(&netResponse{typ: "error", nullBody: true}, guardImmutable)
+	})
+	rs.Static("redirect", 1, func(c *Call) js.Value {
+		c.Need(1)
+		base, _ := parseURL(w.baseURL().String(), nil)
+		rec, ok := parseURL(c.Str(0), base)
+		if !ok {
+			c.TypeError("Failed to execute 'redirect' on 'Response': Invalid URL")
+		}
+		status := 302
+		if c.Has(1) {
+			status = int(c.ULong(1) & 0xffff)
+		}
+		if !isRedirectStatus(status) {
+			c.RangeError("Failed to execute 'redirect' on 'Response': Invalid status code")
+		}
+		h := &headers{list: []kvPair{{"location", rec.String()}}}
+		return w.newResponseObject(&netResponse{typ: "default", status: status, header: h, nullBody: true}, guardImmutable)
+	})
+	rs.Static("json", 1, func(c *Call) js.Value {
+		s, err := c.RT.JSONStringify(c.Arg(0))
+		c.Check(err)
+		if s == "" && (c.Arg(0).IsUndefined() || c.Arg(0).IsCallable() || c.Arg(0).IsSymbol()) {
+			c.TypeError("Failed to execute 'json' on 'Response': The data is not JSON serializable")
+		}
+		r := &response{nr: &netResponse{typ: "default"}}
+		c.initResponse(r, c.Arg(1), []byte(s), "application/json", true)
+		return w.rt.NewHostObject(w.classes["Response"].JS, r).Value()
+	})
+
+	// fetch()
+	w.classes["Window"].Method("fetch", 1, func(c *Call) js.Value {
+		// Argument errors reject the returned promise instead of throwing.
+		var r *request
+		var argErr error
+		func() {
+			defer func() {
+				if x := recover(); x != nil {
+					ts, ok := x.(throwSignal)
+					if !ok {
+						panic(x)
+					}
+					argErr = ts.err
+				}
+			}()
+			r = w.buildRequest(c, c.Arg(0), c.Arg(1))
+		}()
+		if argErr != nil {
+			return w.RejectedPromise(argErr)
+		}
+		return w.startFetch(r)
+	})
+}
+
+// startFetch runs the fetch of r and returns the response promise.
+func (w *Window) startFetch(r *request) js.Value {
+	p, resolve, reject := w.NewPromise()
+	if r.signal.Aborted {
+		reject(r.signal.Reason)
+		return p.Value()
+	}
+	u, err := netload.ParseURL(r.url)
+	if err != nil {
+		reject(w.ErrorValue(TypeErr("Failed to fetch")))
+		return p.Value()
+	}
+	docURL, origin := w.netContext()
+	nr := &netRequest{
+		url: u, method: r.method, header: r.headers.toHTTP(), mode: r.mode, credentials: r.credentials,
+		cache: r.cache, redirect: r.redirect, referrer: r.referrer, refPolicy: r.refPolicy,
+		docURL: docURL, origin: origin, loader: w.host.Loader(),
+	}
+	if !r.body.null {
+		nr.body = r.body.data
+		r.body.used = true
+	}
+	ctx, cancel := context.WithCancel(w.ctx)
+	done := false
+	sig := r.signal
+	sig.AddAlgorithm(func() {
+		if done {
+			return
+		}
+		done = true
+		cancel()
+		reject(sig.Reason)
+	})
+	go func() {
+		resp, err := doFetch(ctx, nr)
+		w.Post("networking", func() {
+			defer cancel()
+			if done {
+				return
+			}
+			done = true
+			if err != nil {
+				w.consoleOut("error", "fetch "+nr.url.String()+": "+err.Error())
+				reject(w.ErrorValue(TypeErr("Failed to fetch")))
+				return
+			}
+			resolve(w.newResponseObject(resp, guardImmutable))
+		})
+	}()
+	return p.Value()
+}

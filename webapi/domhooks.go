@@ -1,0 +1,256 @@
+package webapi
+
+import (
+	"context"
+	"strings"
+	"time"
+
+	"browser/dom"
+	"browser/netload"
+	"browser/style"
+)
+
+// attachDocument registers the window's DOM mutation observer on d (used
+// for content-attribute event handlers, dynamically inserted scripts,
+// MutationObserver records and CSSOM invalidation).
+func (w *Window) attachDocument(d *dom.Document) {
+	if d == nil || w.removeDomObs[d] != nil {
+		return
+	}
+	w.removeDomObs[d] = d.AddObserver(func(rec dom.MutationRecord) {
+		defer func() {
+			if r := recover(); r != nil {
+				w.consoleOut("error", "internal error in mutation observer hook")
+			}
+		}()
+		w.onMutation(d, rec)
+	})
+	if d == w.doc {
+		w.scanHandlers(&d.Node)
+	}
+}
+
+func (w *Window) onMutation(d *dom.Document, rec dom.MutationRecord) {
+	if w.closed {
+		return
+	}
+	if w.observers != nil {
+		w.observers.queue(w, rec)
+	}
+	if d != w.doc {
+		return
+	}
+	w.noteNamedMutation(rec)
+	switch rec.Type {
+	case dom.MutationChildList:
+		for _, n := range rec.AddedNodes {
+			w.scanHandlers(n)
+		}
+		if len(rec.AddedNodes) > 0 {
+			w.nodesInserted(rec.AddedNodes)
+		}
+		if t := rec.Target; t != nil && t.IsHTMLElement("script") && t.IsConnected() && !t.HasAttribute("src") {
+			w.maybeRunScript(t)
+		}
+		if t := rec.Target; t != nil && (t.IsHTMLElement("style") || (t.IsSVG() && t.LocalName == "style")) {
+			w.sheetsChanged()
+		}
+	case dom.MutationAttributes:
+		// dom delivers attribute records before the value changes; handle
+		// them once the mutation completed (see flushAttrs).
+		if len(w.pendingAttrs) < 100000 {
+			w.pendingAttrs = append(w.pendingAttrs, rec)
+		}
+	}
+}
+
+// flushAttrs processes attribute mutation records whose mutation has
+// completed. Called when a native binding returns, when a JS entry ends
+// and before trusted event dispatch.
+func (w *Window) flushAttrs() {
+	for len(w.pendingAttrs) > 0 {
+		rec := w.pendingAttrs[0]
+		w.pendingAttrs = w.pendingAttrs[1:]
+		w.attrChanged(rec)
+	}
+	w.pendingAttrs = nil
+}
+
+func (w *Window) attrChanged(rec dom.MutationRecord) {
+	{
+		el := rec.Target
+		name := rec.AttributeName
+		if rec.AttributeNamespace == "" && strings.HasPrefix(name, "on") {
+			w.contentAttrHandler(el, name)
+		}
+		if el.IsHTML() {
+			switch {
+			case el.LocalName == "script" && name == "src" && el.IsConnected() && !rec.HasOldValue:
+				w.maybeRunScript(el)
+			case el.LocalName == "img" && (name == "src" || name == "srcset" || name == "sizes" || name == "crossorigin"):
+				w.imageRequest(el)
+			case el.LocalName == "link" && (name == "href" || name == "rel" || name == "media") && el.IsConnected():
+				if style.IsStylesheetLink(el) && w.OnStylesheetChange != nil {
+					w.OnStylesheetChange(el)
+				}
+				w.sheetsChanged()
+			case el.LocalName == "style" && name == "media":
+				w.sheetsChanged()
+			}
+		}
+	}
+}
+
+// nodesInserted handles post-insertion steps for script, img and link
+// elements in the inserted subtrees.
+func (w *Window) nodesInserted(nodes []*dom.Node) {
+	var scripts []*dom.Node
+	for _, root := range nodes {
+		if !root.IsConnected() {
+			continue
+		}
+		root.Walk(func(n *dom.Node) bool {
+			if n.Type != dom.ElementNode {
+				return true
+			}
+			if n.IsHTML() {
+				switch n.LocalName {
+				case "script":
+					scripts = append(scripts, n)
+				case "link":
+					if style.IsStylesheetLink(n) {
+						if w.OnStylesheetChange != nil {
+							w.OnStylesheetChange(n)
+						}
+						w.sheetsChanged()
+					}
+				case "style":
+					w.sheetsChanged()
+				case "template":
+					return false
+				}
+			}
+			return true
+		})
+	}
+	for _, s := range scripts {
+		w.maybeRunScript(s)
+	}
+}
+
+func (w *Window) imageRequest(el *dom.Node) {
+	if w.OnImageRequest != nil {
+		w.OnImageRequest(el)
+	}
+}
+
+// maybeRunScript implements the parts of "prepare the script element"
+// relevant to script-inserted scripts.
+func (w *Window) maybeRunScript(el *dom.Node) {
+	if el.ScriptAlreadyStarted() || el.ParserInserted() || !el.IsConnected() {
+		return
+	}
+	if !el.HasAttribute("src") && el.ChildTextContent() == "" {
+		return
+	}
+	if scriptKind(el) == "" {
+		return
+	}
+	if w.OnScriptInserted != nil {
+		w.OnScriptInserted(el)
+		return
+	}
+	el.SetScriptAlreadyStarted(true)
+	w.runScriptElement(el)
+}
+
+// scriptKind returns "classic", "module" or "" (not executable).
+func scriptKind(el *dom.Node) string {
+	if t, ok := el.GetAttribute("type"); ok {
+		t = strings.ToLower(strings.TrimSpace(t))
+		switch {
+		case t == "" || isJSMIME(t):
+			return "classic"
+		case t == "module":
+			return "module"
+		}
+		return ""
+	}
+	if lang, ok := el.GetAttribute("language"); ok && lang != "" {
+		if isJSMIME("text/" + strings.ToLower(lang)) {
+			return "classic"
+		}
+		return ""
+	}
+	return "classic"
+}
+
+func isJSMIME(t string) bool {
+	if i := strings.IndexByte(t, ';'); i >= 0 {
+		t = strings.TrimSpace(t[:i])
+	}
+	switch t {
+	case "application/ecmascript", "application/javascript", "application/x-ecmascript", "application/x-javascript",
+		"text/ecmascript", "text/javascript", "text/javascript1.0", "text/javascript1.1", "text/javascript1.2",
+		"text/javascript1.3", "text/javascript1.4", "text/javascript1.5", "text/jscript", "text/livescript",
+		"text/x-ecmascript", "text/x-javascript":
+		return true
+	}
+	return false
+}
+
+// runScriptElement executes a script element (inline synchronously,
+// external after an asynchronous fetch). Used when the engine does not
+// install OnScriptInserted, and for document.open()ed parsers.
+func (w *Window) runScriptElement(el *dom.Node) {
+	kind := scriptKind(el)
+	if kind == "" {
+		return
+	}
+	if kind == "classic" && el.HasAttribute("nomodule") {
+		return
+	}
+	src, hasSrc := el.GetAttribute("src")
+	if !hasSrc {
+		if kind == "module" {
+			w.ExecuteModule(el, el.ChildTextContent(), w.docURL().String())
+		} else {
+			w.ExecuteScript(el, el.ChildTextContent(), w.docURL().String())
+		}
+		return
+	}
+	u, err := w.resolveURL(src)
+	ld := w.host.Loader()
+	if err != nil || src == "" || ld == nil {
+		w.Post("script", func() { w.FireEvent(el, "error", false, false) })
+		return
+	}
+	initiator := w.docURL()
+	go func() {
+		ctx, cancel := context.WithTimeout(w.ctx, 60*time.Second)
+		defer cancel()
+		resp, err := ld.Fetch(ctx, netload.Request{URL: u, Dest: netload.DestScript, Initiator: initiator})
+		var text string
+		if err == nil && resp.OK() {
+			text, err = resp.Text()
+		}
+		ok := err == nil && resp != nil && resp.OK()
+		w.Post("script", func() {
+			if !ok {
+				w.FireEvent(el, "error", false, false)
+				return
+			}
+			if kind == "module" {
+				w.ExecuteModule(el, text, u.String())
+			} else {
+				w.ExecuteScript(el, text, u.String())
+			}
+			w.FireEvent(el, "load", false, false)
+		})
+	}()
+}
+
+// sheetsChanged invalidates the cached CSSOM style sheet list.
+func (w *Window) sheetsChanged() {
+	w.sheetListDirty = true
+}

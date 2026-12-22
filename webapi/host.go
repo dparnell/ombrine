@@ -1,0 +1,124 @@
+// Package webapi implements the JavaScript bindings and Web platform APIs
+// of the browser: one js.Runtime per Window whose global object is the
+// window, wrappers for every dom.Node, events, timers, CSSOM, fetch/XHR,
+// storage, canvas, observers and the other globals scripts expect.
+//
+// Threading: a Window and everything reachable from it must only be used
+// on the page's event-loop goroutine. Work done on other goroutines
+// (network fetches) is posted back with Host.PostTask. The only methods
+// that may be called from another goroutine are Window.Interrupt and the
+// Storage implementations supplied by the host.
+package webapi
+
+import (
+	"image"
+	"net/url"
+	"time"
+
+	"browser/dom"
+	"browser/gfx/text"
+	"browser/layout"
+	"browser/netload"
+	"browser/style"
+)
+
+// Host is implemented by the engine (and by webapitest.FakeHost in tests).
+// All methods are called on the event-loop goroutine except PostTask,
+// which must be goroutine-safe.
+type Host interface {
+	// Document is the window's document.
+	Document() *dom.Document
+	// Resolver is the style resolver for the document.
+	Resolver() *style.Resolver
+	// Layout brings style and layout up to date synchronously and returns
+	// the layout tree (used for offsetTop, getBoundingClientRect, ...).
+	// It may return nil when no layout is available.
+	Layout() *layout.Tree
+	// Loader performs network loads (fetch, XHR, dynamic scripts).
+	Loader() *netload.Loader
+	// Fonts is the font database (canvas text).
+	Fonts() *text.FontDB
+	// BaseURL is the document base URL used to resolve relative URLs.
+	BaseURL() *url.URL
+	// Navigate starts a navigation of this browsing context
+	// (location.href = ..., link activation, GET form submission).
+	Navigate(url string, replace bool)
+	// HistoryGo traverses the session history by delta (back = -1).
+	HistoryGo(delta int)
+	// PushState adds (replace=false) or replaces the current session
+	// history entry without navigating. state is an opaque, runtime
+	// independent serialized value (see Window.PopState); url is absolute.
+	PushState(state any, title, url string, replace bool)
+	// PostTask queues fn on the event loop. Goroutine-safe.
+	PostTask(source string, fn func())
+	// RequestRender tells the engine something changed visually.
+	RequestRender()
+	// ImageFor returns the decoded image of an <img> element (nil if not
+	// loaded or broken).
+	ImageFor(n *dom.Node) image.Image
+	// Viewport is the layout viewport size in CSS px.
+	Viewport() (w, h float64)
+	// Scroll is the viewport scroll position in CSS px.
+	Scroll() (x, y float64)
+	// ScrollTo scrolls the viewport (the host clamps).
+	ScrollTo(x, y float64)
+	// Storage returns the per-origin localStorage (session=false) or
+	// sessionStorage (session=true) area; nil disables storage.
+	Storage(session bool) Storage
+	// Dialog shows alert ("alert"), confirm ("confirm") or prompt
+	// ("prompt") and returns the entered text / whether OK was chosen.
+	Dialog(kind, msg, def string) (string, bool)
+	// Console prints a console message. level is one of "log", "info",
+	// "warn", "error", "debug".
+	Console(level string, args string)
+	// Now is the current time (virtualizable in tests).
+	Now() time.Time
+}
+
+// Storage is a key/value storage area (Web Storage). Implementations may
+// be shared between windows of the same origin and must then be
+// goroutine-safe. The quota (about 5 MB) is enforced by webapi.
+type Storage interface {
+	Len() int
+	Key(i int) (string, bool)
+	Get(key string) (string, bool)
+	Set(key, value string) error
+	Remove(key string)
+	Clear()
+}
+
+// Optional host extensions (detected with type assertions).
+
+// HistoryLengther reports the session history length (history.length).
+type HistoryLengther interface {
+	HistoryLength() int
+}
+
+// FormSubmission describes a form submission that is not a plain GET
+// navigation.
+type FormSubmission struct {
+	Method  string // "post" (GET submissions use Host.Navigate)
+	Action  string // absolute URL
+	Enctype string // application/x-www-form-urlencoded, multipart/form-data or text/plain
+	Body    []byte
+	// ContentType is the Content-Type header value (includes the
+	// multipart boundary).
+	ContentType string
+	Target      string
+}
+
+// FormSubmitter is implemented by hosts that can submit POST forms.
+type FormSubmitter interface {
+	SubmitForm(s FormSubmission)
+}
+
+// DevicePixelRatioer reports the device pixel ratio (window.devicePixelRatio).
+type DevicePixelRatioer interface {
+	DevicePixelRatio() float64
+}
+
+// FocusHandler is notified when script moves the focus (element.focus(),
+// blur()) so the engine can update caret/scroll state.
+type FocusHandler interface {
+	FocusChanged(el *dom.Node)
+}

@@ -1,0 +1,241 @@
+package engine
+
+import (
+	"fmt"
+	"image"
+	"net/url"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"browser/dom"
+	"browser/gfx/text"
+	"browser/layout"
+	"browser/netload"
+	"browser/style"
+)
+
+// host implements webapi.Host for one document. All methods except
+// PostTask must be called on the page's loop goroutine.
+type host struct{ ds *docState }
+
+func (h *host) Document() *dom.Document          { return h.ds.doc }
+func (h *host) Resolver() *style.Resolver        { return h.ds.res }
+func (h *host) Layout() *layout.Tree             { return h.ds.layoutTree() }
+func (h *host) Loader() *netload.Loader          { return h.ds.p.loader }
+func (h *host) Fonts() *text.FontDB              { return h.ds.p.fonts }
+func (h *host) BaseURL() *url.URL                { return h.ds.baseURL() }
+func (h *host) URL() *url.URL                    { return h.ds.url }
+func (h *host) UserAgent() string                { return h.ds.p.loader.UserAgent }
+func (h *host) Now() time.Time                   { return time.Now() }
+func (h *host) ImageFor(n *dom.Node) image.Image { return h.ds.imageFor(n) }
+
+// Navigate implements location assignment and form-like navigations.
+func (h *host) Navigate(rawURL string, replace bool) {
+	ds := h.ds
+	if ds.unloaded {
+		return
+	}
+	if u, err := netload.Resolve(ds.baseURL(), rawURL); err == nil && strings.Contains(rawURL, "#") && sameDocURL(ds.url, u) {
+		// fragment navigations are synchronous
+		ds.p.fragmentNavigate(u, replace)
+		return
+	}
+	init := ds.url
+	ds.post("navigation", func() {
+		ds.p.navigate(navRequest{url: rawURL, replace: replace, initiator: init})
+	})
+}
+
+// NavigatePost submits a POST navigation (form submission from script).
+func (h *host) NavigatePost(rawURL string, body []byte, contentType string) {
+	ds := h.ds
+	init := ds.url
+	ds.post("navigation", func() {
+		ds.p.navigate(navRequest{url: rawURL, method: "POST", body: body, contentType: contentType, initiator: init})
+	})
+}
+
+// Reload implements location.reload().
+func (h *host) Reload() { h.ds.post("navigation", h.ds.p.reload) }
+
+func (h *host) HistoryGo(delta int) {
+	ds := h.ds
+	ds.post("navigation", func() { ds.p.historyGo(delta) })
+}
+
+func (h *host) HistoryLength() int { return len(h.ds.p.hist) }
+
+func (h *host) HistoryState() (any, bool) { return h.ds.p.historyState() }
+
+func (h *host) PushState(state any, title, rawURL string, replace bool) error {
+	return h.ds.p.pushState(state, title, rawURL, replace)
+}
+
+func (h *host) PostTask(source string, fn func()) { h.ds.post(source, fn) }
+
+func (h *host) RequestRender() { h.ds.p.dirty = true }
+
+func (h *host) Viewport() (w, hgt float64) {
+	vp := h.ds.viewport()
+	return vp.W, vp.H
+}
+
+func (h *host) DevicePixelRatio() float64 { return h.ds.p.dpr }
+
+func (h *host) Scroll() (x, y float64) { return h.ds.scrollX, h.ds.scrollY }
+
+func (h *host) ScrollTo(x, y float64) { h.ds.scrollTo(x, y) }
+
+// ElementScroll / SetElementScroll implement element.scrollTop/Left.
+func (h *host) ElementScroll(n *dom.Node) (x, y float64) {
+	if t := h.ds.layoutTree(); t != nil {
+		return t.ScrollPosition(n)
+	}
+	return 0, 0
+}
+
+func (h *host) SetElementScroll(n *dom.Node, x, y float64) { h.ds.setElementScroll(n, x, y) }
+
+// ScrollIntoView implements element.scrollIntoView().
+func (h *host) ScrollIntoView(n *dom.Node) { h.ds.scrollIntoView(n) }
+
+// Focus moves focus to n (nil blurs), firing focus events.
+func (h *host) Focus(n *dom.Node) { h.ds.focus(n, false) }
+
+// Blur removes focus from n if it is focused.
+func (h *host) Blur(n *dom.Node) {
+	if h.ds.doc.Focused() == n {
+		h.ds.focus(nil, false)
+	}
+}
+
+// DocumentWrite implements document.write(); false if ignored.
+func (h *host) DocumentWrite(s string) bool { return h.ds.documentWrite(s) }
+func (h *host) DocumentOpen()               { h.ds.documentOpen() }
+func (h *host) DocumentClose()              { h.ds.documentClose() }
+
+// SubmitForm submits form (form.submit() / requestSubmit()).
+func (h *host) SubmitForm(form, submitter *dom.Node) { h.ds.submitForm(form, submitter, false) }
+
+func (h *host) Storage(session bool) *memStorage {
+	p := h.ds.p
+	origin := netload.Origin(h.ds.url)
+	m := p.storage
+	if session {
+		m = p.session
+	}
+	s := m[origin]
+	if s == nil {
+		s = &memStorage{m: map[string]string{}}
+		m[origin] = s
+	}
+	return s
+}
+
+func (h *host) Dialog(kind, msg, def string) (string, bool) {
+	p := h.ds.p
+	if p.cfg.OnDialog != nil {
+		return p.cfg.OnDialog(kind, msg, def)
+	}
+	p.console("info", fmt.Sprintf("[%s] %s", kind, msg))
+	switch kind {
+	case "confirm":
+		return "", true
+	case "prompt":
+		return def, true
+	}
+	return "", true
+}
+
+func (h *host) Console(level, msg string) { h.ds.p.console(level, msg) }
+
+func (p *Page) console(level, msg string) {
+	if p.cfg.OnConsole != nil {
+		p.cfg.OnConsole(level, msg)
+		return
+	}
+	if Verbose {
+		fmt.Fprintf(os.Stderr, "console.%s: %s\n", level, msg)
+	}
+}
+
+// Verbose makes pages without OnConsole print console output to stderr.
+var Verbose = false
+
+// memStorage is an in-memory Web Storage area (per origin, per page).
+type memStorage struct {
+	mu   sync.Mutex
+	m    map[string]string
+	keys []string
+	size int
+}
+
+const maxStorageBytes = 5 << 20
+
+func (s *memStorage) Len() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.m)
+}
+
+func (s *memStorage) Key(i int) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.keys == nil {
+		for k := range s.m {
+			s.keys = append(s.keys, k)
+		}
+		sort.Strings(s.keys)
+	}
+	if i < 0 || i >= len(s.keys) {
+		return "", false
+	}
+	return s.keys[i], true
+}
+
+func (s *memStorage) Get(k string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.m[k]
+	return v, ok
+}
+
+func (s *memStorage) Set(k, v string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old, had := s.m[k]
+	ns := s.size + len(k) + len(v)
+	if had {
+		ns -= len(k) + len(old)
+	}
+	if ns > maxStorageBytes {
+		return &dom.DOMException{Name: "QuotaExceededError", Message: "storage quota exceeded"}
+	}
+	s.size = ns
+	s.m[k] = v
+	if !had {
+		s.keys = nil
+	}
+	return nil
+}
+
+func (s *memStorage) Remove(k string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if v, ok := s.m[k]; ok {
+		s.size -= len(k) + len(v)
+		delete(s.m, k)
+		s.keys = nil
+	}
+}
+
+func (s *memStorage) Clear() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.m = map[string]string{}
+	s.keys = nil
+	s.size = 0
+}

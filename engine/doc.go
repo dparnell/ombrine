@@ -1,0 +1,701 @@
+package engine
+
+import (
+	"context"
+	"html"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"browser/css"
+	"browser/dom"
+	htmlp "browser/html"
+	"browser/layout"
+	"browser/netload"
+	"browser/style"
+)
+
+// docState is everything the engine keeps for one loaded document.
+type docState struct {
+	p     *Page
+	gen   uint64
+	ctx   context.Context
+	stopC context.CancelFunc // cancels ctx
+	url   *url.URL
+	start time.Time
+
+	doc       *dom.Document
+	res       *style.Resolver
+	win       scriptWindow
+	h         *host
+	scripting bool
+	removeObs func()
+
+	// parsing
+	parser       *htmlp.Parser
+	parsing      bool // parser is active (not closed)
+	parseSrc     string
+	parsePos     int
+	parseDone    bool
+	aborted      bool
+	scriptDepth  int
+	deferred     []*pendingScript
+	asyncCount   int
+	viewSource   bool
+	scriptParser bool // parser created by document.open()
+	loadBlockers int
+	dclFired     bool
+	loadFired    bool
+	unloaded     bool
+
+	loadFiredAtomic atomic.Bool
+	intr            atomic.Value // interrupter of the script window
+
+	// subresources
+	preloads   map[string]*future
+	sheets     map[*dom.Node]*sheetLoad
+	imports    map[*css.ImportRule]*sheetLoad
+	importScan bool
+	fontsSeen  map[string]bool
+	fontScan   bool
+	images     map[string]*imgEntry
+	imgNodes   map[*dom.Node]string
+	resCount   int
+	resBytes   int64
+	resGen     uint64
+
+	// layout cache
+	tree       *layout.Tree
+	treeVer    uint64
+	treeRes    uint64
+	treeVP     layout.Viewport
+	layoutBusy bool
+	frameVer   uint64
+	frameRes   uint64
+
+	// viewport + scrolling
+	scrollX, scrollY float64
+	elemScroll       map[*dom.Node][2]float64
+	restoreScroll    *[2]float64
+	fragmentPending  bool
+
+	// input state
+	in inputState
+
+	refreshScheduled bool
+	titleVer         uint64
+}
+
+func (p *Page) newDoc(u *url.URL) *docState {
+	p.gen++
+	ctx, cancel := context.WithCancel(context.Background())
+	ds := &docState{
+		p: p, gen: p.gen, ctx: ctx, stopC: cancel, url: u, start: time.Now(),
+		scripting:  p.cfg.ScriptingEnabled && windowFactory != nil,
+		preloads:   map[string]*future{},
+		sheets:     map[*dom.Node]*sheetLoad{},
+		imports:    map[*css.ImportRule]*sheetLoad{},
+		fontsSeen:  map[string]bool{},
+		images:     map[string]*imgEntry{},
+		imgNodes:   map[*dom.Node]string{},
+		elemScroll: map[*dom.Node][2]float64{},
+	}
+	doc := dom.NewDocument()
+	doc.URL = u.String()
+	doc.ContentType = "text/html"
+	doc.ScriptingEnabled = ds.scripting
+	doc.ReadyState = "loading"
+	ds.doc = doc
+	ds.res = style.NewResolver(doc)
+	ds.res.SetMedia(ds.mediaEnv())
+	doc.ActivationHook = ds.activation
+	ds.removeObs = doc.AddObserver(ds.onMutation)
+	ds.h = &host{ds: ds}
+	ds.win = nullWindow{doc: doc}
+	if ds.scripting {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					p.console("error", "engine: script window creation failed")
+					ds.scripting = false
+					doc.ScriptingEnabled = false
+				}
+			}()
+			if w := windowFactory(ds.h); w != nil {
+				ds.win = w
+				if in, ok := w.(interrupter); ok {
+					ds.intr.Store(in)
+				}
+			} else {
+				ds.scripting = false
+				doc.ScriptingEnabled = false
+			}
+		}()
+	}
+	return ds
+}
+
+func (ds *docState) post(source string, fn func()) bool {
+	return ds.p.postGen(source, ds.gen, fn)
+}
+
+// onDone runs fn as a task of this document when f completes.
+func (ds *docState) onDone(f *future, source string, fn func()) {
+	if f.ready() {
+		ds.post(source, fn)
+		return
+	}
+	go func() {
+		select {
+		case <-f.done:
+			ds.post(source, fn)
+		case <-ds.ctx.Done():
+		}
+	}()
+}
+
+func (ds *docState) current() bool { return ds.p.cur == ds && !ds.unloaded }
+
+func (ds *docState) baseURL() *url.URL {
+	if ds.doc != nil {
+		if b := ds.doc.BaseURL(); b != nil {
+			return b
+		}
+	}
+	return ds.url
+}
+
+func (ds *docState) setURL(u *url.URL) {
+	ds.url = u
+	ds.doc.URL = u.String()
+	ds.p.setURL(u.String())
+}
+
+func (ds *docState) checkpoint() {
+	if ds.unloaded {
+		return
+	}
+	ds.win.PerformMicrotaskCheckpoint()
+}
+
+func (ds *docState) interrupt(reason any) {
+	if in, ok := ds.intr.Load().(interrupter); ok {
+		in.Interrupt(reason)
+	}
+}
+
+func (ds *docState) cancel() { ds.stopC() }
+
+// stopLoading cancels every pending fetch of the document (goroutine-safe).
+func (ds *docState) stopLoading() { ds.stopC() }
+
+// unload fires pagehide/unload, closes the script window and cancels
+// every fetch and timer of the document.
+func (ds *docState) unload() {
+	if ds.unloaded {
+		return
+	}
+	ds.p.safely("unload", func() {
+		ds.win.FireLifecycle("pagehide")
+		ds.win.FireLifecycle("unload")
+		ds.checkpoint()
+	})
+	ds.destroy()
+}
+
+func (ds *docState) destroy() {
+	if ds.unloaded {
+		return
+	}
+	ds.unloaded = true
+	ds.stopC()
+	if ds.parser != nil {
+		ds.parser.Stop()
+	}
+	if ds.removeObs != nil {
+		ds.removeObs()
+	}
+	ds.p.safely("window close", ds.win.Close)
+	ds.win = nullWindow{doc: ds.doc}
+	ds.tree = nil
+}
+
+func (ds *docState) fireBeforeUnload() {
+	ds.p.safely("beforeunload", func() {
+		ds.win.FireLifecycle("beforeunload")
+		ds.checkpoint()
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Loading
+
+// loadResponse turns a navigation response into a document.
+func (ds *docState) loadResponse(resp *netload.Response) {
+	ct := resp.ContentType
+	if ds.viewSource {
+		src, _ := resp.Text()
+		ds.loadString(plainTextPage("view-source:"+ds.url.String(), src), ds.url)
+		return
+	}
+	header := resp.Header.Get("Content-Type")
+	switch {
+	case ct == "" || ct == "text/html" || ct == "application/xhtml+xml" || ct == "image/svg+xml" && false:
+		src, err := netload.DecodeHTML(resp.Body, header)
+		if err != nil {
+			src = netload.DecodeUTF8(resp.Body)
+		}
+		ds.loadString(src, ds.url)
+	case strings.HasPrefix(ct, "image/"):
+		ds.loadString(`<!DOCTYPE html><html><head><title>`+html.EscapeString(lastPathSegment(ds.url))+
+			`</title><style>body{margin:0;background:#222;min-height:100vh;display:flex;align-items:center;justify-content:center}img{max-width:100%}</style></head><body><img src="`+
+			html.EscapeString(ds.url.String())+`"></body></html>`, ds.url)
+	case strings.HasPrefix(ct, "text/") || ct == "application/json" || ct == "application/javascript" ||
+		ct == "application/xml" || strings.HasSuffix(ct, "+json") || strings.HasSuffix(ct, "+xml"):
+		src, _ := resp.Text()
+		ds.loadString(plainTextPage(lastPathSegment(ds.url), src), ds.url)
+	default:
+		ds.loadString(`<!DOCTYPE html><title>Cannot display</title><body style="font-family:sans-serif;padding:2em"><h1>Cannot display this file</h1><p>`+
+			html.EscapeString(ct)+`, `+itoa(len(resp.Body))+` bytes.</p></body>`, ds.url)
+	}
+}
+
+func plainTextPage(title, src string) string {
+	return `<!DOCTYPE html><html><head><title>` + html.EscapeString(title) +
+		`</title></head><body style="margin:8px"><pre style="white-space:pre-wrap;word-wrap:break-word;font-family:monospace">` +
+		html.EscapeString(src) + `</pre></body></html>`
+}
+
+func lastPathSegment(u *url.URL) string {
+	p := u.Path
+	if i := strings.LastIndex(p, "/"); i >= 0 {
+		p = p[i+1:]
+	}
+	if p == "" {
+		return u.String()
+	}
+	return p
+}
+
+const parseChunk = 64 << 10
+
+// setParser tells the script window about the active parser
+// (document.write).
+func (ds *docState) setParser() {
+	if ps, ok := ds.win.(interface{ SetParser(*htmlp.Parser) }); ok {
+		ps.SetParser(ds.parser)
+	}
+}
+
+func newScriptParser(ds *docState) *htmlp.Parser {
+	return htmlp.NewParser(htmlp.ParseOptions{
+		URL:              ds.url.String(),
+		ScriptingEnabled: ds.scripting,
+		OnScript:         ds.onScript,
+		Document:         ds.doc,
+	})
+}
+
+// loadString parses src (UTF-8 HTML) into the document, in chunks posted as
+// tasks so timers, input and rendering interleave with parsing.
+func (ds *docState) loadString(src string, u *url.URL) {
+	ds.parser = htmlp.NewParser(htmlp.ParseOptions{
+		URL:              u.String(),
+		ScriptingEnabled: ds.scripting,
+		OnScript:         ds.onScript,
+		Document:         ds.doc,
+	})
+	ds.parsing = true
+	ds.parseSrc = src
+	ds.setParser()
+	ds.preloadScan(src)
+	ds.post("networking", ds.parseStep)
+}
+
+func (ds *docState) parseStep() {
+	if ds.unloaded || ds.aborted || ds.parseDone {
+		return
+	}
+	end := ds.parsePos + parseChunk
+	if end >= len(ds.parseSrc) {
+		end = len(ds.parseSrc)
+	} else {
+		// do not split a UTF-8 sequence
+		for end > ds.parsePos && end < len(ds.parseSrc) && ds.parseSrc[end]&0xC0 == 0x80 {
+			end--
+		}
+	}
+	chunk := ds.parseSrc[ds.parsePos:end]
+	ds.parsePos = end
+	ds.p.safely("parser", func() { ds.parser.Write(chunk) })
+	if ds.unloaded || ds.aborted {
+		return
+	}
+	if ds.parsePos < len(ds.parseSrc) {
+		ds.post("networking", ds.parseStep)
+		return
+	}
+	ds.p.safely("parser close", func() { ds.parser.Close() })
+	ds.parseSrc = ""
+	ds.finishParsing()
+}
+
+// abortParsing implements Stop during parsing.
+func (ds *docState) abortParsing() {
+	if ds.parseDone || ds.parser == nil {
+		return
+	}
+	ds.aborted = true
+	ds.parser.Stop()
+	ds.parsing = false
+	ds.parseDone = true
+	ds.parseSrc = ""
+	ds.doc.SetReadyState("complete")
+	ds.loadFired = true
+	ds.loadFiredAtomic.Store(true)
+}
+
+// finishParsing runs "the end": readyState=interactive, deferred scripts,
+// DOMContentLoaded, then the load event once all blockers finished.
+func (ds *docState) finishParsing() {
+	if ds.parseDone {
+		return
+	}
+	ds.parseDone = true
+	ds.parsing = false
+	ds.setReadyState("interactive")
+	ds.runDeferred()
+}
+
+func (ds *docState) setReadyState(s string) {
+	ds.doc.SetReadyState(s)
+	ev := dom.NewEvent("readystatechange", false, false)
+	ev.IsTrusted = true
+	ds.win.DispatchEvent(&ds.doc.Node, ev)
+}
+
+func (ds *docState) afterDeferred() {
+	if ds.dclFired || ds.unloaded {
+		return
+	}
+	ds.dclFired = true
+	ds.win.FireLifecycle("DOMContentLoaded")
+	ds.checkpoint()
+	if ds.fragmentPending || ds.url.Fragment != "" {
+		ds.scrollToFragment()
+	}
+	ds.checkLoad()
+}
+
+func (ds *docState) addBlocker() {
+	if !ds.loadFired {
+		ds.loadBlockers++
+	}
+}
+
+func (ds *docState) removeBlocker() {
+	if ds.loadFired {
+		return
+	}
+	if ds.loadBlockers > 0 {
+		ds.loadBlockers--
+	}
+	ds.checkLoad()
+}
+
+func (ds *docState) checkLoad() {
+	if ds.loadFired || !ds.dclFired || ds.loadBlockers > 0 || ds.asyncCount > 0 || ds.unloaded {
+		return
+	}
+	ds.loadFired = true
+	ds.loadFiredAtomic.Store(true)
+	ds.setReadyState("complete")
+	ds.win.FireLifecycle("load")
+	ds.checkpoint()
+	ds.win.FireLifecycle("pageshow")
+	ds.checkpoint()
+	if ds.restoreScroll != nil {
+		ds.scrollTo(ds.restoreScroll[0], ds.restoreScroll[1])
+		ds.restoreScroll = nil
+	} else if ds.url.Fragment != "" {
+		ds.scrollToFragment()
+	}
+	if ds.current() {
+		ds.p.setLoading(false)
+	}
+	ds.p.invalidate()
+}
+
+// nextWake reports when the document needs the loop to wake up without
+// an external event (none currently; timers come from the window).
+func (ds *docState) nextWake() (time.Duration, bool) {
+	if ds.in.caretVisible() {
+		return caretBlink - time.Since(ds.in.blinkStart)%caretBlink, true
+	}
+	return 0, false
+}
+
+// ---------------------------------------------------------------------------
+// Fragments, hashchange, popstate
+
+func (ds *docState) fragmentTarget() *dom.Node {
+	frag := ds.url.Fragment
+	if frag == "" {
+		return nil
+	}
+	if n := ds.doc.GetElementByID(frag); n != nil {
+		return n
+	}
+	var found *dom.Node
+	ds.doc.Walk(func(n *dom.Node) bool {
+		if found != nil {
+			return false
+		}
+		if n.IsHTMLElement("a") {
+			if v, ok := n.GetAttribute("name"); ok && v == frag {
+				found = n
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func (ds *docState) scrollToFragment() {
+	frag := ds.url.Fragment
+	if frag == "" || strings.EqualFold(frag, "top") {
+		ds.doc.SetTarget(nil)
+		if frag != "" {
+			ds.scrollTo(0, 0)
+		}
+		return
+	}
+	n := ds.fragmentTarget()
+	ds.doc.SetTarget(n)
+	if n == nil {
+		ds.fragmentPending = !ds.parseDone
+		return
+	}
+	ds.fragmentPending = false
+	ds.scrollIntoView(n)
+}
+
+func (ds *docState) fireHashChange(oldURL, newURL string) {
+	ds.post("dom-manipulation", func() {
+		if hc, ok := ds.win.(interface{ FireHashChange(oldURL, newURL string) }); ok {
+			hc.FireHashChange(oldURL, newURL)
+			return
+		}
+		ev := dom.NewEvent("hashchange", false, false)
+		ev.Interface = "HashChangeEvent"
+		ev.Detail = &HashDetail{OldURL: oldURL, NewURL: newURL}
+		ds.dispatch(nil, ev)
+	})
+}
+
+// fireTraversal handles a same-document history traversal.
+func (ds *docState) fireTraversal(e *histEntry, oldURL *url.URL) {
+	if ps, ok := ds.win.(interface{ FirePopStateURL(state any, url string) }); ok {
+		ps.FirePopStateURL(e.state, e.url.String())
+		if e.url.Fragment == "" || !sameDocURL(oldURL, e.url) {
+			ds.scrollTo(e.scrollX, e.scrollY)
+		}
+		return
+	}
+	{
+		ev := dom.NewEvent("popstate", true, false)
+		ev.IsTrusted = true
+		ev.Interface = "PopStateEvent"
+		ev.Detail = e.state
+		ds.win.DispatchEvent(nil, ev)
+	}
+	if oldURL.Fragment != e.url.Fragment && sameDocURL(oldURL, e.url) {
+		ds.fireHashChange(oldURL.String(), e.url.String())
+	}
+	ds.scrollTo(e.scrollX, e.scrollY)
+}
+
+// ---------------------------------------------------------------------------
+// Mutations
+
+// onMutation is the document observer: it starts loads for dynamically
+// inserted scripts, stylesheets, images and <style> elements and marks the
+// frame dirty.
+func (ds *docState) onMutation(m dom.MutationRecord) {
+	if ds.unloaded {
+		return
+	}
+	ds.p.dirty = true
+	switch m.Type {
+	case dom.MutationChildList:
+		for _, n := range m.AddedNodes {
+			ds.nodeInserted(n)
+		}
+		for _, n := range m.RemovedNodes {
+			ds.nodeRemoved(n)
+		}
+		if t := m.Target; t != nil && t.Type == dom.ElementNode {
+			ds.childrenChanged(t)
+		}
+	case dom.MutationCharacterData:
+		if t := m.Target; t != nil && t.Parent != nil {
+			ds.childrenChanged(t.Parent)
+		}
+	case dom.MutationAttributes:
+		ds.attrChanged(m.Target, m.AttributeName)
+	}
+}
+
+func (ds *docState) nodeInserted(root *dom.Node) {
+	if root == nil || !root.IsConnected() {
+		return
+	}
+	count := 0
+	root.Walk(func(n *dom.Node) bool {
+		count++
+		if count > 200000 || n.Type != dom.ElementNode {
+			return n.Type == dom.DocumentFragmentNode
+		}
+		if n.Namespace == dom.NamespaceHTML {
+			switch n.LocalName {
+			case "script":
+				if !n.ParserInserted() {
+					ds.prepareScript(n, false)
+				}
+			case "link":
+				ds.linkChanged(n)
+			case "img":
+				ds.updateImage(n)
+			case "style":
+				ds.styleChanged()
+			case "meta":
+				if v, _ := n.GetAttribute("http-equiv"); strings.EqualFold(v, "refresh") {
+					ds.metaRefresh(n)
+				}
+			case "template":
+				return false
+			}
+		} else if n.Namespace == dom.NamespaceSVG {
+			switch n.LocalName {
+			case "style":
+				ds.styleChanged()
+			case "script":
+				if !n.ParserInserted() {
+					ds.prepareScript(n, false)
+				}
+			}
+		}
+		return true
+	})
+	if ds.fragmentPending && ds.url.Fragment != "" {
+		if t := ds.fragmentTarget(); t != nil {
+			ds.post("rendering", ds.scrollToFragment)
+			ds.fragmentPending = false
+		}
+	}
+}
+
+func (ds *docState) nodeRemoved(root *dom.Node) {
+	if root == nil {
+		return
+	}
+	root.Walk(func(n *dom.Node) bool {
+		if n.Type != dom.ElementNode {
+			return false
+		}
+		switch {
+		case n.IsHTMLElement("link"):
+			if sl := ds.sheets[n]; sl != nil {
+				delete(ds.sheets, n)
+				ds.res.SetLinkedSheet(n, nil)
+				if !sl.applied {
+					sl.applied = true
+					ds.removeBlocker()
+				}
+			}
+		case n.IsHTMLElement("style"):
+			ds.styleChanged()
+		case n.IsHTMLElement("img"):
+			delete(ds.imgNodes, n)
+		}
+		delete(ds.elemScroll, n)
+		return true
+	})
+	ds.in.nodeRemoved(ds, root)
+}
+
+func (ds *docState) childrenChanged(t *dom.Node) {
+	switch {
+	case t.IsHTMLElement("style") || t.Namespace == dom.NamespaceSVG && t.LocalName == "style":
+		ds.styleChanged()
+	case t.IsHTMLElement("script") && !t.ParserInserted() && !t.ScriptAlreadyStarted() && t.IsConnected():
+		ds.prepareScript(t, false)
+	}
+}
+
+func (ds *docState) attrChanged(n *dom.Node, name string) {
+	if n == nil || !n.IsConnected() {
+		return
+	}
+	switch {
+	case n.IsHTMLElement("img") && (name == "src" || name == "srcset" || name == "sizes"):
+		ds.updateImage(n)
+	case n.IsHTMLElement("link") && (name == "href" || name == "rel" || name == "media" || name == "disabled"):
+		ds.linkChanged(n)
+	case n.IsHTMLElement("script") && name == "src" && !n.ParserInserted() && !n.ScriptAlreadyStarted():
+		ds.prepareScript(n, false)
+	case n.IsHTMLElement("style") && (name == "media" || name == "type"):
+		ds.styleChanged()
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Viewport
+
+// viewport returns the CSS viewport.
+func (ds *docState) viewport() layout.Viewport {
+	p := ds.p
+	return layout.Viewport{W: float64(p.devW) / p.dpr, H: float64(p.devH) / p.dpr, DPR: p.dpr}
+}
+
+func (ds *docState) mediaEnv() css.MediaEnv {
+	vp := ds.viewport()
+	return css.MediaEnv{Width: vp.W, Height: vp.H, DPR: vp.DPR, NoScripting: !ds.scripting}
+}
+
+func (ds *docState) viewportChanged() {
+	ds.res.SetMedia(ds.mediaEnv())
+	ds.tree = nil
+	for n := range ds.imgNodes {
+		if n.HasAttribute("srcset") {
+			ds.updateImage(n)
+		}
+	}
+	ev := dom.NewEvent("resize", false, false)
+	ev.IsTrusted = true
+	ds.post("rendering", func() { ds.win.DispatchEvent(nil, ev) })
+}
+
+func itoa(i int) string {
+	if i == 0 {
+		return "0"
+	}
+	neg := i < 0
+	if neg {
+		i = -i
+	}
+	var b [24]byte
+	pos := len(b)
+	for i > 0 {
+		pos--
+		b[pos] = byte('0' + i%10)
+		i /= 10
+	}
+	if neg {
+		pos--
+		b[pos] = '-'
+	}
+	return string(b[pos:])
+}

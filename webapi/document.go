@@ -1,0 +1,585 @@
+package webapi
+
+import (
+	"math"
+	"net/url"
+	"strings"
+	"time"
+
+	"browser/css"
+	"browser/dom"
+	"browser/html"
+	"browser/js"
+	"browser/netload"
+)
+
+// Referrerer is an optional Host extension supplying document.referrer.
+type Referrerer interface {
+	Referrer() string
+}
+
+func (w *Window) installDocument() {
+	d := w.DefineClass("Document", "Node", func(c *Call) js.Value {
+		nd := dom.NewXMLDocument()
+		nd.URL = w.doc.URL
+		w.setWrapper(&nd.Node, c.This.Object())
+		return js.Undefined
+	}, 0)
+	doc := func(c *Call) *dom.Document { return c.Doc() }
+	d.Getter("implementation", func(c *Call) js.Value { return w.implementation(doc(c)) })
+	d.Getter("URL", func(c *Call) js.Value { return Str(doc(c).URL) })
+	d.Getter("documentURI", func(c *Call) js.Value { return Str(doc(c).URL) })
+	d.Getter("compatMode", func(c *Call) js.Value {
+		if doc(c).Mode == dom.Quirks {
+			return Str("BackCompat")
+		}
+		return Str("CSS1Compat")
+	})
+	cs := func(c *Call) js.Value {
+		s := doc(c).CharacterSet
+		if s == "" {
+			s = "UTF-8"
+		}
+		return Str(s)
+	}
+	d.Getter("characterSet", cs)
+	d.Getter("charset", cs)
+	d.Getter("inputEncoding", cs)
+	d.Getter("contentType", func(c *Call) js.Value { return Str(doc(c).ContentType) })
+	d.Getter("doctype", func(c *Call) js.Value { return w.Wrap(doc(c).Doctype()) })
+	d.Getter("documentElement", func(c *Call) js.Value { return w.Wrap(doc(c).DocumentElement()) })
+	d.Method("getElementById", 1, func(c *Call) js.Value { c.Need(1); return w.Wrap(doc(c).GetElementByID(c.Str(0))) })
+	d.Method("createElement", 1, func(c *Call) js.Value {
+		c.Need(1)
+		n, err := doc(c).CreateElementChecked(c.Str(0))
+		c.Check(err)
+		if o := c.Arg(1).Object(); o != nil {
+			if is := c.Get(o, "is"); !is.IsNullish() {
+				n.SetAttribute("is", w.toStr(is))
+			}
+		}
+		return w.Wrap(n)
+	})
+	d.Method("createElementNS", 2, func(c *Call) js.Value {
+		c.Need(2)
+		ns, _ := c.NullableStr(0)
+		n, err := doc(c).CreateElementNS(ns, c.Str(1))
+		c.Check(err)
+		return w.Wrap(n)
+	})
+	d.Method("createDocumentFragment", 0, func(c *Call) js.Value { return w.Wrap(doc(c).CreateDocumentFragment()) })
+	d.Method("createTextNode", 1, func(c *Call) js.Value { c.Need(1); return w.Wrap(doc(c).CreateTextNode(c.Str(0))) })
+	d.Method("createComment", 1, func(c *Call) js.Value { c.Need(1); return w.Wrap(doc(c).CreateComment(c.Str(0))) })
+	d.Method("createCDATASection", 1, func(c *Call) js.Value {
+		c.Need(1)
+		n, err := doc(c).CreateCDATASection(c.Str(0))
+		c.Check(err)
+		return w.Wrap(n)
+	})
+	d.Method("createProcessingInstruction", 2, func(c *Call) js.Value {
+		c.Need(2)
+		n, err := doc(c).CreateProcessingInstruction(c.Str(0), c.Str(1))
+		c.Check(err)
+		return w.Wrap(n)
+	})
+	d.Method("createAttribute", 1, func(c *Call) js.Value {
+		c.Need(1)
+		name := c.Str(0)
+		if !dom.IsValidAttributeLocalName(name) {
+			c.DOMError("InvalidCharacterError", "The attribute name is not valid.")
+		}
+		dd := doc(c)
+		if dd.IsHTML {
+			name = strings.ToLower(name)
+		}
+		return w.newDetachedAttr(dd, "", "", name)
+	})
+	d.Method("createAttributeNS", 2, func(c *Call) js.Value {
+		c.Need(2)
+		ns, _ := c.NullableStr(0)
+		ns, prefix, local, err := dom.ValidateAndExtract(ns, c.Str(1), false)
+		c.Check(err)
+		return w.newDetachedAttr(doc(c), ns, prefix, local)
+	})
+	d.Method("importNode", 1, func(c *Call) js.Value {
+		c.Need(1)
+		deep := false
+		if o := c.Arg(1).Object(); o != nil {
+			deep = c.RT.ToBoolean(c.Get(o, "deep"))
+		} else {
+			deep = c.Bool(1)
+		}
+		n, err := doc(c).ImportNode(c.NodeArg(0), deep)
+		c.Check(err)
+		return w.Wrap(n)
+	})
+	d.Method("adoptNode", 1, func(c *Call) js.Value {
+		c.Need(1)
+		n, err := doc(c).AdoptNode(c.NodeArg(0))
+		c.Check(err)
+		return w.Wrap(n)
+	})
+	d.Method("createEvent", 1, func(c *Call) js.Value {
+		c.Need(1)
+		iface, ok := legacyEventInterfaces[strings.ToLower(c.Str(0))]
+		if !ok {
+			c.DOMError("NotSupportedError", "The provided event type ('"+c.Str(0)+"') is invalid.")
+		}
+		ev := &dom.Event{Interface: iface, Detail: &EventData{}}
+		ev.TimeStamp = w.nowMS()
+		return w.wrapEvent(ev)
+	})
+	d.Method("createRange", 0, func(c *Call) js.Value { return w.wrapRange(doc(c).CreateRange()) })
+	d.Method("createNodeIterator", 1, func(c *Call) js.Value {
+		c.Need(1)
+		return w.newNodeIterator(c, doc(c))
+	})
+	d.Method("createTreeWalker", 1, func(c *Call) js.Value {
+		c.Need(1)
+		return w.newTreeWalker(c, doc(c))
+	})
+	w.parentNodeMixin(d)
+
+	// HTML document extensions (on Document per the HTML spec).
+	d.Prop("location", func(c *Call) js.Value {
+		if doc(c) == w.doc {
+			return w.locationObj.Value()
+		}
+		return js.Null
+	}, func(c *Call, v js.Value) {
+		if doc(c) == w.doc {
+			w.locationObj.Set(c.RT, "href", v)
+		}
+	})
+	d.Prop("domain", func(c *Call) js.Value {
+		u, err := url.Parse(doc(c).URL)
+		if err != nil {
+			return Str("")
+		}
+		return Str(u.Hostname())
+	}, func(c *Call, v js.Value) {
+		c.DOMError("SecurityError", "Setting document.domain is not supported.")
+	})
+	d.Getter("referrer", func(c *Call) js.Value {
+		if r, ok := w.host.(Referrerer); ok && doc(c) == w.doc {
+			return Str(r.Referrer())
+		}
+		return Str("")
+	})
+	d.Prop("cookie", func(c *Call) js.Value { return Str(w.getCookie(doc(c))) }, func(c *Call, v js.Value) {
+		w.setCookie(doc(c), w.toStr(v))
+	})
+	d.Getter("lastModified", func(c *Call) js.Value { return Str(w.host.Now().Format("01/02/2006 15:04:05")) })
+	d.Getter("readyState", func(c *Call) js.Value {
+		s := doc(c).ReadyState
+		if s == "" {
+			s = "complete"
+		}
+		return Str(s)
+	})
+	d.Prop("title", func(c *Call) js.Value { return Str(doc(c).Title()) }, func(c *Call, v js.Value) { doc(c).SetTitle(w.toStr(v)) })
+	d.Prop("dir", func(c *Call) js.Value {
+		if de := doc(c).DocumentElement(); de != nil {
+			v := strings.ToLower(de.GetAttr("dir"))
+			if v == "ltr" || v == "rtl" || v == "auto" {
+				return Str(v)
+			}
+		}
+		return Str("")
+	}, func(c *Call, v js.Value) {
+		if de := doc(c).DocumentElement(); de != nil {
+			de.SetAttribute("dir", w.toStr(v))
+		}
+	})
+	d.Prop("body", func(c *Call) js.Value { return w.Wrap(doc(c).Body()) }, func(c *Call, v js.Value) {
+		n := w.nodeOf(v)
+		if n == nil {
+			c.TypeError("The provided value is not of type 'HTMLElement'.")
+		}
+		c.Check(doc(c).SetBody(n))
+	})
+	d.Getter("head", func(c *Call) js.Value { return w.Wrap(doc(c).Head()) })
+	coll := func(name string, filter func(*dom.Node) bool) {
+		d.Getter(name, func(c *Call) js.Value {
+			dd := doc(c)
+			return w.CachedCollection(&dd.Node, name, "HTMLCollection", func() *dom.Collection {
+				return dom.NewCollection(&dd.Node, filter)
+			})
+		})
+	}
+	coll("images", func(n *dom.Node) bool { return n.IsHTMLElement("img") })
+	coll("embeds", func(n *dom.Node) bool { return n.IsHTMLElement("embed") })
+	coll("plugins", func(n *dom.Node) bool { return n.IsHTMLElement("embed") })
+	coll("links", func(n *dom.Node) bool {
+		return (n.IsHTMLElement("a") || n.IsHTMLElement("area")) && n.HasAttribute("href")
+	})
+	coll("forms", func(n *dom.Node) bool { return n.IsHTMLElement("form") })
+	coll("scripts", func(n *dom.Node) bool { return n.IsHTMLElement("script") })
+	coll("anchors", func(n *dom.Node) bool { return n.IsHTMLElement("a") && n.HasAttribute("name") })
+	coll("applets", func(n *dom.Node) bool { return false })
+	d.Method("getElementsByName", 1, func(c *Call) js.Value {
+		name := c.Str(0)
+		return w.staticNodeListLive(doc(c), func(n *dom.Node) bool { return n.IsHTML() && n.GetAttr("name") == name })
+	})
+	d.Getter("currentScript", func(c *Call) js.Value {
+		if doc(c) != w.doc {
+			return js.Null
+		}
+		return w.Wrap(w.currentScript)
+	})
+	d.Method("open", 0, func(c *Call) js.Value {
+		if len(c.Args) >= 3 {
+			return w.global.Value() // window.open-style call
+		}
+		dd := doc(c)
+		if !dd.IsHTML {
+			c.DOMError("InvalidStateError", "Only HTML documents support open().")
+		}
+		if dd == w.doc && w.parser == nil {
+			w.documentOpen(dd)
+		}
+		return c.This
+	})
+	d.Method("close", 0, func(c *Call) js.Value {
+		dd := doc(c)
+		if !dd.IsHTML {
+			c.DOMError("InvalidStateError", "Only HTML documents support close().")
+		}
+		if dd == w.doc && w.openParser != nil {
+			p := w.openParser
+			w.openParser = nil
+			p.Close()
+			dd.ReadyState = "complete"
+		}
+		return js.Undefined
+	})
+	write := func(nl bool) Fn {
+		return func(c *Call) js.Value {
+			var b strings.Builder
+			for i := range c.Args {
+				b.WriteString(c.Str(i))
+			}
+			if nl {
+				b.WriteByte('\n')
+			}
+			c.Check(w.documentWrite(doc(c), b.String()))
+			return js.Undefined
+		}
+	}
+	d.Method("write", 0, write(false))
+	d.Method("writeln", 0, write(true))
+	d.Getter("defaultView", func(c *Call) js.Value {
+		if doc(c) == w.doc && !w.closed {
+			return w.global.Value()
+		}
+		return js.Null
+	})
+	d.Method("hasFocus", 0, func(c *Call) js.Value { return Bool(doc(c) == w.doc) })
+	d.Getter("activeElement", func(c *Call) js.Value { return w.Wrap(doc(c).ActiveElement()) })
+	d.Prop("designMode", func(c *Call) js.Value { return Str("off") }, func(c *Call, v js.Value) {})
+	d.Method("execCommand", 1, func(c *Call) js.Value { return Bool(false) })
+	d.Method("queryCommandEnabled", 1, func(c *Call) js.Value { return Bool(false) })
+	d.Method("queryCommandSupported", 1, func(c *Call) js.Value { return Bool(false) })
+	d.Method("queryCommandState", 1, func(c *Call) js.Value { return Bool(false) })
+	d.Method("queryCommandValue", 1, func(c *Call) js.Value { return Str("") })
+	d.Getter("visibilityState", func(c *Call) js.Value {
+		if w.hidden {
+			return Str("hidden")
+		}
+		return Str("visible")
+	})
+	d.Getter("hidden", func(c *Call) js.Value { return Bool(w.hidden) })
+	d.Method("elementFromPoint", 2, func(c *Call) js.Value {
+		c.Need(2)
+		return w.Wrap(w.elementFromPoint(c.Num(0), c.Num(1)))
+	})
+	d.Method("elementsFromPoint", 2, func(c *Call) js.Value {
+		c.Need(2)
+		var out []*dom.Node
+		for n := w.elementFromPoint(c.Num(0), c.Num(1)); n != nil; n = n.ParentElement() {
+			out = append(out, n)
+		}
+		return w.NodeArray(out)
+	})
+	d.Getter("scrollingElement", func(c *Call) js.Value {
+		dd := doc(c)
+		if dd.Mode == dom.Quirks {
+			return w.Wrap(dd.Body())
+		}
+		return w.Wrap(dd.DocumentElement())
+	})
+	d.Getter("fullscreenEnabled", func(c *Call) js.Value { return Bool(false) })
+	d.Getter("fullscreenElement", func(c *Call) js.Value { return js.Null })
+	d.Getter("fullscreen", func(c *Call) js.Value { return Bool(false) })
+	d.Getter("pictureInPictureEnabled", func(c *Call) js.Value { return Bool(false) })
+	d.Getter("pointerLockElement", func(c *Call) js.Value { return js.Null })
+	d.Method("exitFullscreen", 0, func(c *Call) js.Value { return w.ResolvedPromise(js.Undefined) })
+	d.Method("getSelection", 0, func(c *Call) js.Value { return w.getSelection() })
+	d.Getter("fonts", func(c *Call) js.Value { return w.fontFaceSet() })
+	d.Getter("all", func(c *Call) js.Value { return js.Undefined })
+	d.Prop("adoptedStyleSheets", func(c *Call) js.Value {
+		if w.adoptedSheets.IsUndefined() || w.adoptedSheets.Object() == nil {
+			w.adoptedSheets = w.NewArray()
+		}
+		return w.adoptedSheets
+	}, func(c *Call, v js.Value) {
+		var sheets []*css.Stylesheet
+		for _, x := range c.Sequence(v) {
+			var h *sheetHost
+			if o := x.Object(); o != nil {
+				h, _ = o.Host().(*sheetHost)
+			}
+			if h == nil || !h.constructed {
+				c.DOMError("NotAllowedError", "Can't adopt non-constructed stylesheets.")
+			}
+			sheets = append(sheets, h.sheet)
+		}
+		w.adoptedSheets = w.NewArray(c.Sequence(v)...)
+		if r := w.host.Resolver(); r != nil {
+			r.SetExtraSheets(sheets)
+		}
+		w.cssomChanged()
+	})
+	d.Getter("timeline", func(c *Call) js.Value {
+		o := w.rt.NewObject()
+		o.DefineDataProperty("currentTime", Num(w.nowMS()), false, true, true)
+		return o.Value()
+	})
+	d.Handlers(globalHandlerNames...)
+	d.Handlers("readystatechange", "visibilitychange")
+
+	w.DefineClass("HTMLDocument", "Document", nil, 0)
+	w.DefineClass("XMLDocument", "Document", nil, 0)
+}
+
+var legacyEventInterfaces = map[string]string{
+	"event": "Event", "events": "Event", "htmlevents": "Event", "svgevents": "Event",
+	"uievent": "UIEvent", "uievents": "UIEvent", "mouseevent": "MouseEvent", "mouseevents": "MouseEvent",
+	"keyboardevent": "KeyboardEvent", "customevent": "CustomEvent", "focusevent": "FocusEvent",
+	"messageevent": "MessageEvent", "compositionevent": "CompositionEvent", "hashchangeevent": "HashChangeEvent",
+	"storageevent": "StorageEvent", "dragevent": "DragEvent", "beforeunloadevent": "BeforeUnloadEvent",
+	"textevent": "CompositionEvent", "errorevent": "ErrorEvent", "progressevent": "ProgressEvent",
+	"popstateevent": "PopStateEvent", "pagetransitionevent": "PageTransitionEvent", "wheelevent": "WheelEvent",
+	"pointerevent": "PointerEvent", "inputevent": "InputEvent",
+}
+
+// staticNodeListLive returns a NodeList computed when called.
+func (w *Window) staticNodeListLive(d *dom.Document, pred func(*dom.Node) bool) js.Value {
+	return w.newNodeList(w.classes["NodeList"], &nodeList{live: dom.NewCollection(&d.Node, pred)}, false)
+}
+
+func (w *Window) elementFromPoint(x, y float64) *dom.Node {
+	vw, vh := w.host.Viewport()
+	if x < 0 || y < 0 || x > vw || y > vh || math.IsNaN(x) || math.IsNaN(y) {
+		return nil
+	}
+	t := w.layoutTree()
+	if t == nil {
+		return nil
+	}
+	sx, sy := w.host.Scroll()
+	n, _ := t.HitTest(x+sx, y+sy)
+	for n != nil && n.Type != dom.ElementNode {
+		n = n.Parent
+	}
+	return n
+}
+
+// ---------------------------------------------------------------------------
+// Cookies
+
+func cookieURL(d *dom.Document) *url.URL {
+	u, err := url.Parse(d.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return nil
+	}
+	return u
+}
+
+func (w *Window) getCookie(d *dom.Document) string {
+	u := cookieURL(d)
+	ld := w.host.Loader()
+	if u == nil || ld == nil || ld.Jar == nil || d != w.doc {
+		return ""
+	}
+	if j, ok := ld.Jar.(*netload.CookieJar); ok {
+		return j.DocumentCookie(u, u)
+	}
+	var parts []string
+	for _, c := range ld.Jar.Cookies(u) {
+		if c.HttpOnly {
+			continue
+		}
+		parts = append(parts, c.Name+"="+c.Value)
+	}
+	return strings.Join(parts, "; ")
+}
+
+func (w *Window) setCookie(d *dom.Document, line string) {
+	u := cookieURL(d)
+	ld := w.host.Loader()
+	if u == nil || ld == nil || ld.Jar == nil || d != w.doc {
+		return
+	}
+	if j, ok := ld.Jar.(*netload.CookieJar); ok {
+		j.SetDocumentCookie(u, u, line)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// document.write / open
+
+func (w *Window) documentWrite(d *dom.Document, s string) error {
+	if !d.IsHTML {
+		return DOMErr("InvalidStateError", "Only HTML documents support write().")
+	}
+	if d != w.doc {
+		return nil
+	}
+	if w.parser != nil {
+		if w.parser.DocumentWrite(s) {
+			return nil
+		}
+		if d.ReadyState == "loading" {
+			w.consoleOut("warn", "A call to document.write() from an asynchronously-loaded script was ignored.")
+			return nil
+		}
+	}
+	if w.openParser == nil {
+		w.documentOpen(d)
+	}
+	w.openParser.Write(s)
+	return nil
+}
+
+// documentOpen implements a simplified document.open(): the document is
+// emptied and a new parser receives subsequent writes.
+func (w *Window) documentOpen(d *dom.Document) {
+	if w.openParser != nil {
+		return
+	}
+	for d.FirstChild != nil {
+		d.RemoveChild(d.FirstChild)
+	}
+	w.openParser = html.NewParser(html.ParseOptions{
+		Document:         d,
+		URL:              d.URL,
+		ScriptingEnabled: true,
+		OnScript: func(el *dom.Node) {
+			el.SetScriptAlreadyStarted(true)
+			w.runScriptElement(el)
+		},
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle
+
+// FireLifecycle fires document/window lifecycle events: "DOMContentLoaded"
+// (readyState → interactive), "load" (readyState → complete, load at the
+// window), "pageshow", "pagehide", "beforeunload", "unload",
+// "visibilitychange" (toggles document.hidden).
+func (w *Window) FireLifecycle(name string) {
+	defer w.guard("FireLifecycle", w.depth)
+	if w.closed || w.doc == nil {
+		return
+	}
+	d := w.doc
+	switch name {
+	case "DOMContentLoaded":
+		if d.ReadyState != "interactive" {
+			d.ReadyState = "interactive"
+			w.FireEvent(d, "readystatechange", false, false)
+		}
+		w.FireEvent(d, "DOMContentLoaded", true, false)
+	case "load":
+		if d.ReadyState != "complete" {
+			d.ReadyState = "complete"
+			w.FireEvent(d, "readystatechange", false, false)
+		}
+		ev := dom.NewEvent("load", false, false)
+		w.DispatchTo(w, ev)
+	case "pageshow", "pagehide":
+		w.FireEventData(w, name, "PageTransitionEvent", false, false, &EventData{})
+	case "beforeunload":
+		w.FireBeforeUnload()
+	case "unload":
+		w.FireEvent(w, "unload", false, false)
+	case "visibilitychange":
+		w.hidden = !w.hidden
+		w.FireEvent(d, "visibilitychange", true, false)
+	default:
+		w.FireEvent(w, name, false, false)
+	}
+}
+
+// SetHidden sets document.visibilityState and fires visibilitychange if it
+// changed.
+func (w *Window) SetHidden(hidden bool) {
+	if w.hidden == hidden || w.doc == nil {
+		return
+	}
+	w.hidden = hidden
+	w.FireEvent(w.doc, "visibilitychange", true, false)
+}
+
+// FireBeforeUnload fires beforeunload; it returns false if the page asked
+// to confirm leaving (preventDefault or returnValue set).
+func (w *Window) FireBeforeUnload() bool {
+	return w.FireEventData(w, "beforeunload", "BeforeUnloadEvent", false, true, &EventData{})
+}
+
+// ---------------------------------------------------------------------------
+// DOMImplementation
+
+type implHost struct{ doc *dom.Document }
+
+func (w *Window) implementation(d *dom.Document) js.Value {
+	return w.cachedObject(&d.Node, "webapi.implementation", func() js.Value {
+		return w.rt.NewHostObject(w.classes["DOMImplementation"].JS, &implHost{d}).Value()
+	})
+}
+
+func (w *Window) installImplementation() {
+	im := w.DefineClass("DOMImplementation", "", nil, 0)
+	im.Method("createDocumentType", 3, func(c *Call) js.Value {
+		c.Need(3)
+		h := HostAs[*implHost](c)
+		n, err := h.doc.CreateDocumentTypeChecked(c.Str(0), c.Str(1), c.Str(2))
+		c.Check(err)
+		return w.Wrap(n)
+	})
+	im.Method("createDocument", 2, func(c *Call) js.Value {
+		c.Need(2)
+		ns, _ := c.NullableStr(0)
+		qn := ""
+		if !c.Arg(1).IsNull() {
+			qn = c.Str(1)
+		}
+		dt := c.NullableNode(2)
+		nd, err := dom.CreateXMLDocument(ns, qn, dt)
+		c.Check(err)
+		switch ns {
+		case dom.NamespaceHTML:
+			nd.ContentType = "application/xhtml+xml"
+		case dom.NamespaceSVG:
+			nd.ContentType = "image/svg+xml"
+		default:
+			nd.ContentType = "application/xml"
+		}
+		return w.Wrap(&nd.Node)
+	})
+	im.Method("createHTMLDocument", 0, func(c *Call) js.Value {
+		var title *string
+		if c.Has(0) {
+			s := c.Str(0)
+			title = &s
+		}
+		nd := dom.CreateHTMLDocument(title)
+		nd.URL = "about:blank"
+		return w.Wrap(&nd.Node)
+	})
+	im.Method("hasFeature", 0, func(c *Call) js.Value { return Bool(true) })
+}
+
+var _ = time.Second

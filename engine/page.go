@@ -1,0 +1,476 @@
+// Package engine is the page pipeline of the browser: it loads documents
+// (fetch → decode → incremental parse → scripts → style → layout → paint),
+// runs the per-page event loop, implements session history, and turns
+// platform input into DOM events and default actions.
+//
+// Threading: every Page owns one goroutine (the event loop) that runs all
+// DOM, JS, style, layout and paint work. Fetches and image decodes run on
+// worker goroutines and post their results back as tasks. The public
+// methods of Page are goroutine-safe: they queue tasks. Callbacks in Config
+// are invoked on the page's loop goroutine.
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"image"
+	"os"
+	"runtime/debug"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"browser/gfx/text"
+	"browser/netload"
+	"browser/platform"
+)
+
+// Config configures a Page. All callbacks are optional and run on the
+// page's event-loop goroutine; they must not block for long and must not
+// call back into the Page synchronously (posting is fine).
+type Config struct {
+	// Width and Height are the viewport size in device pixels.
+	Width, Height int
+	// DPR is the device pixel ratio / zoom factor (default 1).
+	DPR float64
+
+	Loader           *netload.Loader // default netload.NewLoader()
+	Fonts            *text.FontDB    // default text.NewFontDB()
+	ScriptingEnabled bool
+	UserAgent        string
+	// ScriptTimeLimit bounds every task's JS run time (default 5s).
+	ScriptTimeLimit time.Duration
+	// Clipboard is used for Ctrl+C/X/V in text fields (optional).
+	Clipboard platform.Clipboard
+
+	// OnFrame receives a finished frame in device pixels. img is only
+	// valid during the call (copy what you need); dirty is the changed
+	// region.
+	OnFrame   func(img *image.RGBA, dirty image.Rectangle)
+	OnTitle   func(title string)
+	OnURL     func(url string)
+	OnCursor  func(c platform.Cursor)
+	OnStatus  func(status string) // link URL under the pointer ("" clears)
+	OnLoading func(loading bool)
+	// OnHistory reports whether Back/Forward are possible.
+	OnHistory func(canBack, canForward bool)
+	// OnOpenTab handles target=_blank links and middle clicks. nil opens
+	// the link in this page.
+	OnOpenTab func(url string)
+	// OnConsole receives console messages (default: stderr when Verbose).
+	OnConsole func(level, msg string)
+	// OnDialog answers alert/confirm/prompt. nil auto-answers (alert ok,
+	// confirm true, prompt default).
+	OnDialog func(kind, msg, def string) (string, bool)
+}
+
+type task struct {
+	source string
+	gen    uint64 // document generation; 0 = page-level task
+	fn     func()
+}
+
+// Page is one browsing context (a tab).
+type Page struct {
+	cfg    Config
+	loader *netload.Loader
+	fonts  *text.FontDB
+	fetch  *fetcher
+
+	mu     sync.Mutex
+	queue  []task
+	wake   chan struct{}
+	closed bool
+	quit   chan struct{}
+	done   chan struct{}
+
+	running atomic.Pointer[docState] // for cross-goroutine Stop/interrupt
+
+	// loop-goroutine state
+	cur       *docState
+	gen       uint64
+	hist      []*histEntry
+	histIdx   int
+	nav       *pendingNav
+	devW      int
+	devH      int
+	dpr       float64
+	frame     *image.RGBA
+	dirty     bool // something changed visually
+	lastFrame time.Time
+	loading   bool
+	title     string
+	urlStr    string
+	cursor    platform.Cursor
+	status    string
+	frames    uint64
+	panics    int
+	busyUntil time.Time // last time a task ran (idle detection)
+
+	storage map[string]*memStorage // per-origin localStorage (page lifetime)
+	session map[string]*memStorage
+}
+
+// NewPage creates a page showing about:blank and starts its event loop.
+func NewPage(cfg Config) *Page {
+	if cfg.DPR <= 0 {
+		cfg.DPR = 1
+	}
+	if cfg.Width <= 0 {
+		cfg.Width = 1024
+	}
+	if cfg.Height <= 0 {
+		cfg.Height = 768
+	}
+	if cfg.ScriptTimeLimit <= 0 {
+		cfg.ScriptTimeLimit = 5 * time.Second
+	}
+	if cfg.Loader == nil {
+		cfg.Loader = netload.NewLoader()
+	}
+	if cfg.UserAgent != "" && cfg.Loader.UserAgent == "" {
+		cfg.Loader.UserAgent = cfg.UserAgent
+	}
+	if cfg.Fonts == nil {
+		cfg.Fonts = sharedFonts()
+	}
+	p := &Page{
+		cfg:     cfg,
+		loader:  cfg.Loader,
+		fonts:   cfg.Fonts,
+		fetch:   newFetcher(cfg.Loader),
+		wake:    make(chan struct{}, 1),
+		quit:    make(chan struct{}),
+		done:    make(chan struct{}),
+		devW:    cfg.Width,
+		devH:    cfg.Height,
+		dpr:     cfg.DPR,
+		histIdx: -1,
+		storage: map[string]*memStorage{},
+		session: map[string]*memStorage{},
+	}
+	go p.loop()
+	p.post("navigation", func() { p.loadBlank() })
+	return p
+}
+
+var (
+	fontsOnce sync.Once
+	fontsDB   *text.FontDB
+)
+
+func sharedFonts() *text.FontDB {
+	fontsOnce.Do(func() { fontsDB = text.NewFontDB() })
+	return fontsDB
+}
+
+// post queues a page-level task. Goroutine-safe.
+func (p *Page) post(source string, fn func()) bool { return p.postGen(source, 0, fn) }
+
+func (p *Page) postGen(source string, gen uint64, fn func()) bool {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return false
+	}
+	if len(p.queue) > 100000 {
+		// A runaway producer; drop rather than exhaust memory.
+		p.mu.Unlock()
+		return false
+	}
+	p.queue = append(p.queue, task{source: source, gen: gen, fn: fn})
+	p.mu.Unlock()
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+func (p *Page) pop() (task, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.queue) == 0 {
+		return task{}, false
+	}
+	// user-interaction tasks first, to stay responsive under load
+	idx := 0
+	for i, t := range p.queue {
+		if t.source == "user-interaction" {
+			idx = i
+			break
+		}
+		if i > 64 {
+			break
+		}
+	}
+	t := p.queue[idx]
+	copy(p.queue[idx:], p.queue[idx+1:])
+	p.queue[len(p.queue)-1] = task{}
+	p.queue = p.queue[:len(p.queue)-1]
+	return t, true
+}
+
+func (p *Page) queueLen() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.queue)
+}
+
+// Navigate loads url (absolute URL, local path, or search-free text that
+// the UI already turned into a URL).
+func (p *Page) Navigate(u string) {
+	p.post("navigation", func() { p.navigate(navRequest{url: u, userTyped: true}) })
+}
+
+// Back goes one step back in session history.
+func (p *Page) Back() { p.post("navigation", func() { p.historyGo(-1) }) }
+
+// Forward goes one step forward in session history.
+func (p *Page) Forward() { p.post("navigation", func() { p.historyGo(1) }) }
+
+// Reload reloads the current entry.
+func (p *Page) Reload() { p.post("navigation", func() { p.reload() }) }
+
+// Stop aborts loading: pending fetches are cancelled and parser-blocking
+// waits return immediately.
+func (p *Page) Stop() {
+	p.mu.Lock()
+	nav := p.nav
+	p.mu.Unlock()
+	if nav != nil {
+		nav.cancel()
+	}
+	if ds := p.running.Load(); ds != nil && !ds.loadFiredAtomic.Load() {
+		ds.stopLoading()
+	}
+	p.post("navigation", func() { p.stop() })
+}
+
+// SetZoom changes the device pixel ratio (zoom factor).
+func (p *Page) SetZoom(dpr float64) {
+	if dpr < 0.25 {
+		dpr = 0.25
+	}
+	if dpr > 5 {
+		dpr = 5
+	}
+	p.post("rendering", func() {
+		p.dpr = dpr
+		if p.cur != nil {
+			p.cur.viewportChanged()
+		}
+		p.invalidate()
+	})
+}
+
+// SendInput delivers a platform event (mouse, wheel, key, resize, focus).
+func (p *Page) SendInput(ev platform.Event) {
+	p.post("user-interaction", func() { p.handleInput(ev) })
+}
+
+// Eval runs JavaScript in the current document (for tests and tooling).
+func (p *Page) Eval(src string) {
+	p.post("dom-manipulation", func() {
+		if ds := p.cur; ds != nil && ds.scripting {
+			ds.runScript(nil, src, "eval", false)
+		}
+	})
+}
+
+// Do runs fn on the event loop with the current document state and
+// waits for it to finish (tests, tooling). It returns false if the page is
+// closed or ctx expires first.
+func (p *Page) Do(ctx context.Context, fn func(d *Doc)) bool {
+	return p.do(ctx, "dom-manipulation", fn)
+}
+
+func (p *Page) do(ctx context.Context, source string, fn func(d *Doc)) bool {
+	ch := make(chan struct{})
+	if !p.post(source, func() {
+		defer close(ch)
+		fn(&Doc{ds: p.cur})
+	}) {
+		return false
+	}
+	select {
+	case <-ch:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-p.done:
+		return false
+	}
+}
+
+// Close stops the event loop, cancels every fetch and timer, and waits for
+// the loop goroutine to exit. JS that is running is interrupted.
+func (p *Page) Close() {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		<-p.done
+		return
+	}
+	p.closed = true
+	nav := p.nav
+	p.mu.Unlock()
+	if nav != nil {
+		nav.cancel()
+	}
+	if ds := p.running.Load(); ds != nil {
+		ds.interrupt("page closed")
+		ds.cancel()
+	}
+	close(p.quit)
+	<-p.done
+}
+
+// loop is the page's event loop.
+func (p *Page) loop() {
+	defer close(p.done)
+	defer p.shutdown()
+	timer := time.NewTimer(time.Hour)
+	defer timer.Stop()
+	for {
+		quit := true
+		p.safely("event loop", func() { quit = p.iterate(timer) })
+		if quit {
+			return
+		}
+	}
+}
+
+// iterate runs one event-loop iteration; it returns true when the page is
+// closing.
+func (p *Page) iterate(timer *time.Timer) bool {
+	select {
+	case <-p.quit:
+		return true
+	default:
+	}
+	if t, ok := p.pop(); ok {
+		p.runTask(t)
+		p.maybeRender(false)
+		return false
+	}
+	now := time.Now()
+	if p.runTimers(now) {
+		p.maybeRender(false)
+		return false
+	}
+	if p.maybeRender(false) {
+		return false
+	}
+	// sleep until the next timer, the next frame or new work
+	wait := time.Hour
+	if ds := p.cur; ds != nil {
+		if dl, ok := ds.win.NextTimerDeadline(); ok {
+			if d := time.Until(dl); d < wait {
+				wait = d
+			}
+		}
+		if d, ok := ds.nextWake(); ok && d < wait {
+			wait = d
+		}
+	}
+	if p.wantsFrame() {
+		if d := frameInterval - time.Since(p.lastFrame); d < wait {
+			wait = d
+		}
+	}
+	if wait < time.Millisecond {
+		wait = time.Millisecond
+	}
+	timer.Reset(wait)
+	select {
+	case <-p.quit:
+		return true
+	case <-p.wake:
+	case <-timer.C:
+	}
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	return false
+}
+
+const frameInterval = 16 * time.Millisecond
+
+// runTask runs one task followed by a microtask checkpoint. Stale tasks of
+// an unloaded document are dropped. A panic is contained: the page keeps
+// running.
+func (p *Page) runTask(t task) {
+	if t.gen != 0 && (p.cur == nil || p.cur.gen != t.gen) {
+		return
+	}
+	if t.source != "probe" {
+		p.busyUntil = time.Now()
+	}
+	p.safely("task "+t.source, func() {
+		t.fn()
+	})
+	if ds := p.cur; ds != nil {
+		p.safely("microtasks", ds.checkpoint)
+	}
+}
+
+func (p *Page) runTimers(now time.Time) bool {
+	ds := p.cur
+	if ds == nil {
+		return false
+	}
+	dl, ok := ds.win.NextTimerDeadline()
+	if !ok || dl.After(now) {
+		return false
+	}
+	p.safely("timers", func() { ds.win.RunDueTimers(now) })
+	if p.cur == ds {
+		p.safely("microtasks", ds.checkpoint)
+	}
+	return true
+}
+
+// safely runs fn, converting a panic into a logged error.
+func (p *Page) safely(what string, fn func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			p.panics++
+			if p.panics <= 20 {
+				fmt.Fprintf(os.Stderr, "engine: panic in %s: %v\n%s\n", what, r, trimStack(debug.Stack()))
+			}
+		}
+	}()
+	fn()
+}
+
+func trimStack(b []byte) string {
+	if len(b) > 4000 {
+		b = b[:4000]
+	}
+	return string(b)
+}
+
+// shutdown runs on the loop goroutine when the page closes.
+func (p *Page) shutdown() {
+	if ds := p.cur; ds != nil {
+		p.safely("close", func() { ds.destroy() })
+		p.cur = nil
+	}
+	p.running.Store(nil)
+	p.mu.Lock()
+	p.queue = nil
+	p.mu.Unlock()
+}
+
+// invalidate marks the frame dirty so the next rendering step repaints.
+func (p *Page) invalidate() { p.dirty = true }
+
+// Errors returned by Screenshot.
+var (
+	ErrClosed = errors.New("engine: page closed")
+)

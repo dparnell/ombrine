@@ -1,0 +1,253 @@
+package engine
+
+import (
+	"strings"
+
+	"browser/css"
+	"browser/dom"
+	"browser/gfx/text"
+	"browser/netload"
+	"browser/style"
+)
+
+const maxImportDepth = 5
+
+// sheetLoad is a <link rel=stylesheet> or @import fetch.
+type sheetLoad struct {
+	link    *dom.Node       // for <link>
+	imp     *css.ImportRule // for @import
+	href    string
+	fut     *future
+	applied bool
+	depth   int
+}
+
+// linkChanged (re)starts loading a <link> element's stylesheet.
+func (ds *docState) linkChanged(n *dom.Node) {
+	if !n.IsConnected() {
+		return
+	}
+	rel, _ := n.GetAttribute("rel")
+	relL := strings.ToLower(rel)
+	if hasToken(relL, "icon") || hasToken(relL, "shortcut") {
+		return // favicons are not shown
+	}
+	if !style.IsStylesheetLink(n) || n.HasAttribute("disabled") {
+		if sl := ds.sheets[n]; sl != nil {
+			delete(ds.sheets, n)
+			ds.res.SetLinkedSheet(n, nil)
+			if !sl.applied {
+				sl.applied = true
+				ds.removeBlocker()
+			}
+		}
+		return
+	}
+	href := strings.TrimSpace(n.GetAttr("href"))
+	if href == "" {
+		return
+	}
+	u, err := netload.Resolve(ds.baseURL(), href)
+	if err != nil {
+		ds.post("networking", func() { ds.fireSimple(n, "error") })
+		return
+	}
+	if old := ds.sheets[n]; old != nil {
+		if old.href == u.String() {
+			if old.applied && n.HasAttribute("media") {
+				ds.post("networking", func() { ds.reapplyMedia(old) })
+			}
+			return
+		}
+		if !old.applied {
+			old.applied = true
+			ds.removeBlocker()
+		}
+	}
+	sl := &sheetLoad{link: n, href: u.String()}
+	sl.fut = ds.fetchSub(u, netload.DestStyle)
+	ds.sheets[n] = sl
+	ds.addBlocker()
+	ds.onDone(sl.fut, "networking", func() { ds.applySheet(sl) })
+}
+
+func (ds *docState) reapplyMedia(sl *sheetLoad) {
+	if sl.link == nil || sl.fut == nil || sl.fut.resp == nil {
+		return
+	}
+	sl.applied = false
+	ds.addBlocker()
+	ds.applySheet(sl)
+}
+
+// applySheet parses a fetched sheet and hands it to the resolver. It is
+// idempotent (the parser-blocking path may apply it before the task).
+func (ds *docState) applySheet(sl *sheetLoad) {
+	if sl.applied || ds.unloaded {
+		return
+	}
+	sl.applied = true
+	defer ds.removeBlocker()
+	resp, err := sl.fut.resp, sl.fut.err
+	var sheet *css.Stylesheet
+	if err == nil && resp != nil && resp.OK() {
+		ds.accountBytes(resp)
+		src, derr := netload.DecodeCSS(resp.Body, resp.Charset, "utf-8")
+		if derr != nil {
+			src = netload.DecodeUTF8(resp.Body)
+		}
+		sheet = css.ParseStylesheet(src, resp.URL.String(), css.OriginAuthor)
+	}
+	if sl.link != nil {
+		if ds.sheets[sl.link] != sl {
+			return // superseded
+		}
+		if sheet == nil {
+			ds.res.SetLinkedSheet(sl.link, nil)
+			ds.fireSimple(sl.link, "error")
+			return
+		}
+		if m, ok := sl.link.GetAttribute("media"); ok && strings.TrimSpace(m) != "" {
+			sheet.Media = css.ParseMediaQueryList(m)
+		}
+		ds.res.SetLinkedSheet(sl.link, sheet)
+		ds.loadImports(sheet, sl.depth+1)
+		ds.fireSimple(sl.link, "load")
+	} else if sl.imp != nil {
+		if sheet == nil {
+			sheet = css.ParseStylesheet("", sl.href, css.OriginAuthor)
+		}
+		sl.imp.Sheet = sheet
+		ds.loadImports(sheet, sl.depth+1)
+		ds.res.Engine.Invalidate()
+		ds.res.Invalidate()
+	}
+	ds.sheetsChanged()
+}
+
+// loadImports starts fetches for a sheet's @import rules.
+func (ds *docState) loadImports(sheet *css.Stylesheet, depth int) {
+	if sheet == nil || depth > maxImportDepth {
+		return
+	}
+	for _, imp := range sheet.Imports {
+		if imp == nil || imp.Sheet != nil || ds.imports[imp] != nil || imp.URL == "" {
+			continue
+		}
+		u, err := netload.Resolve(ds.baseURL(), imp.URL)
+		if err != nil {
+			continue
+		}
+		sl := &sheetLoad{imp: imp, href: u.String(), depth: depth}
+		sl.fut = ds.fetchSub(u, netload.DestStyle)
+		ds.imports[imp] = sl
+		ds.addBlocker()
+		ds.onDone(sl.fut, "networking", func() { ds.applySheet(sl) })
+	}
+}
+
+// styleChanged schedules a scan of <style> sheets for @import and
+// @font-face rules.
+func (ds *docState) styleChanged() {
+	if ds.importScan {
+		return
+	}
+	ds.importScan = true
+	ds.post("dom-manipulation", func() {
+		ds.importScan = false
+		for _, s := range ds.res.Sheets() {
+			ds.loadImports(s, 1)
+		}
+		ds.sheetsChanged()
+	})
+}
+
+// sheetsChanged is called whenever the set of sheets changed.
+func (ds *docState) sheetsChanged() {
+	ds.p.dirty = true
+	ds.tree = nil
+	if ds.fontScan {
+		return
+	}
+	ds.fontScan = true
+	ds.post("rendering", func() {
+		ds.fontScan = false
+		ds.loadFonts()
+	})
+}
+
+// loadFonts fetches @font-face sources that were not requested yet.
+func (ds *docState) loadFonts() {
+	ds.res.Sheets() // syncs the engine's sheets
+	for _, ff := range ds.res.Engine.FontFaces() {
+		if ff == nil || ff.Family == "" || len(ff.Sources) == 0 {
+			continue
+		}
+		key := ff.Family + "|" + ff.Sources[0].URL + "|" + ff.Sources[0].Local
+		if ds.fontsSeen[key] {
+			continue
+		}
+		ds.fontsSeen[key] = true
+		if len(ds.fontsSeen) > 200 {
+			return
+		}
+		ds.addBlocker()
+		ds.loadFontSource(ff, 0)
+	}
+}
+
+func fontFormatOK(f string) bool {
+	switch f {
+	case "", "woff", "woff2", "truetype", "opentype", "ttf", "otf", "collection":
+		return true
+	}
+	return false
+}
+
+func (ds *docState) loadFontSource(ff *css.FontFaceRule, i int) {
+	for ; i < len(ff.Sources); i++ {
+		s := ff.Sources[i]
+		if s.URL == "" || !fontFormatOK(s.Format) {
+			continue
+		}
+		u, err := netload.Resolve(ds.baseURL(), s.URL)
+		if err != nil {
+			continue
+		}
+		fut := ds.fetchSub(u, netload.DestFont)
+		next := i + 1
+		ds.onDone(fut, "networking", func() {
+			r := fut.resp
+			if fut.err != nil || r == nil || !r.OK() || len(r.Body) == 0 {
+				ds.loadFontSource(ff, next)
+				return
+			}
+			ds.accountBytes(r)
+			desc := text.WebFontDescriptor{
+				Weight:  [2]int{int(ff.WeightMin), int(ff.WeightMax)},
+				Stretch: [2]int{int(ff.StretchMin), int(ff.StretchMax)},
+			}
+			switch ff.Style.Kind {
+			case css.FontStyleKindItalic:
+				desc.Style = text.StyleItalic
+			case css.FontStyleKindOblique:
+				desc.Style = text.StyleOblique
+			}
+			for _, ur := range ff.UnicodeRange {
+				desc.UnicodeRanges = append(desc.UnicodeRanges, [2]rune{ur.Lo, ur.Hi})
+			}
+			var aerr error
+			ds.p.safely("font", func() { _, aerr = ds.p.fonts.AddWebFont(ff.Family, r.Body, desc) })
+			if aerr != nil {
+				ds.loadFontSource(ff, next)
+				return
+			}
+			ds.resGen++
+			ds.tree = nil
+			ds.p.dirty = true
+			ds.removeBlocker()
+		})
+		return
+	}
+	ds.removeBlocker() // no usable source
+}

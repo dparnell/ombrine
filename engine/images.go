@@ -1,0 +1,464 @@
+package engine
+
+import (
+	"bytes"
+	"image"
+	"math"
+	"strconv"
+	"strings"
+
+	"browser/css"
+	"browser/dom"
+	"browser/gfx/text"
+	"browser/imagecodec"
+	"browser/netload"
+	"browser/svg"
+	"browser/xml"
+)
+
+// Web content image limits.
+const (
+	maxImagePixels = 24_000_000
+	maxImageDim    = 32768
+)
+
+type imgState int
+
+const (
+	imgLoading imgState = iota
+	imgOK
+	imgBroken
+)
+
+type imgEntry struct {
+	url    string
+	state  imgState
+	img    image.Image
+	svg    *dom.Document
+	raster image.Image // rasterized SVG for ImageFor
+	nodes  []*dom.Node // <img> elements waiting for load/error
+}
+
+// decodeImage decodes image bytes on a worker goroutine.
+func decodeImage(resp *netload.Response) (image.Image, *dom.Document, bool) {
+	if resp == nil || !resp.OK() || len(resp.Body) == 0 {
+		return nil, nil, false
+	}
+	b := resp.Body
+	head := b
+	if len(head) > 1024 {
+		head = head[:1024]
+	}
+	isSVG := resp.ContentType == "image/svg+xml" || bytes.Contains(head, []byte("<svg")) && imagecodec.Sniff(head) == ""
+	if isSVG {
+		doc, err := xml.ParseBytes(b, xml.Options{URL: resp.URL.String(), ContentType: "image/svg+xml"})
+		if err != nil || doc == nil || doc.DocumentElement() == nil {
+			return nil, nil, false
+		}
+		return nil, doc, true
+	}
+	img, _, err := imagecodec.DecodeBytes(b, imagecodec.Options{Limits: imagecodec.Limits{
+		MaxPixels: maxImagePixels, MaxWidth: maxImageDim, MaxHeight: maxImageDim, MaxInputBytes: 64 << 20,
+		MaxFrames: 1, MaxTotalFramePixels: maxImagePixels,
+	}})
+	if err != nil || img == nil {
+		return nil, nil, false
+	}
+	return img, nil, true
+}
+
+// startImage starts loading url (absolute) if it is not known yet.
+func (ds *docState) startImage(u string) *imgEntry {
+	if e := ds.images[u]; e != nil {
+		return e
+	}
+	e := &imgEntry{url: u}
+	ds.images[u] = e
+	pu, err := netload.ParseURL(u)
+	if err != nil {
+		e.state = imgBroken
+		return e
+	}
+	if len(ds.images) > maxResourcesPerDoc {
+		e.state = imgBroken
+		return e
+	}
+	ds.addBlocker()
+	var img image.Image
+	var sdoc *dom.Document
+	var ok bool
+	fut := ds.fetchSubWith(pu, netload.DestImage, func(f *future) {
+		// worker goroutine: decode off the loop
+		defer func() {
+			if r := recover(); r != nil {
+				img, sdoc, ok = nil, nil, false
+			}
+		}()
+		img, sdoc, ok = decodeImage(f.resp)
+	})
+	ds.onDone(fut, "networking", func() {
+		ds.accountBytes(fut.resp)
+		if ok {
+			e.state = imgOK
+			e.img, e.svg = img, sdoc
+		} else {
+			e.state = imgBroken
+		}
+		ds.resGen++
+		ds.p.dirty = true
+		nodes := e.nodes
+		e.nodes = nil
+		for _, n := range nodes {
+			if ds.imgNodes[n] == u {
+				if ok {
+					ds.fireSimple(n, "load")
+				} else {
+					ds.fireSimple(n, "error")
+				}
+			}
+		}
+		ds.removeBlocker()
+	})
+	return e
+}
+
+// fetchSubWith is fetchSub with a completion hook that runs on the worker
+// goroutine before the future is observed by onDone.
+func (ds *docState) fetchSubWith(u interface{ String() string }, dest netload.Destination, hook func(*future)) *future {
+	pu, _ := netload.ParseURL(u.String())
+	inner := ds.fetchSub(pu, dest)
+	out := newFuture(inner.url)
+	go func() {
+		select {
+		case <-inner.done:
+		case <-ds.ctx.Done():
+			out.resolve(nil, ds.ctx.Err())
+			return
+		}
+		f := &future{resp: inner.resp, err: inner.err}
+		if hook != nil {
+			hook(f)
+		}
+		out.resolve(inner.resp, inner.err)
+	}()
+	return out
+}
+
+// updateImage (re)selects an <img> element's source and starts loading it.
+func (ds *docState) updateImage(n *dom.Node) {
+	u := ds.selectImageSource(n)
+	old, had := ds.imgNodes[n]
+	if had && old == u {
+		return
+	}
+	ds.imgNodes[n] = u
+	if u == "" {
+		if n.HasAttribute("src") || n.HasAttribute("srcset") {
+			ds.post("dom-manipulation", func() {
+				if ds.imgNodes[n] == "" {
+					ds.fireSimple(n, "error")
+				}
+			})
+		}
+		return
+	}
+	e := ds.startImage(u)
+	switch e.state {
+	case imgLoading:
+		e.nodes = append(e.nodes, n)
+	default:
+		ok := e.state == imgOK
+		ds.addBlocker()
+		ds.post("dom-manipulation", func() {
+			if ds.imgNodes[n] == u {
+				if ok {
+					ds.fireSimple(n, "load")
+				} else {
+					ds.fireSimple(n, "error")
+				}
+			}
+			ds.removeBlocker()
+		})
+	}
+	ds.resGen++
+}
+
+type srcCandidate struct {
+	url     string
+	density float64
+	width   float64
+}
+
+func parseSrcset(s string) []srcCandidate {
+	var out []srcCandidate
+	for len(s) > 0 && len(out) < 64 {
+		s = strings.TrimLeft(s, " \t\n\r\f,")
+		if s == "" {
+			break
+		}
+		end := strings.IndexAny(s, " \t\n\r\f")
+		var u, desc string
+		if end < 0 {
+			u, s = s, ""
+		} else {
+			u, s = s[:end], s[end:]
+		}
+		trailingComma := strings.HasSuffix(u, ",")
+		u = strings.TrimRight(u, ",")
+		if !trailingComma {
+			if c := strings.IndexByte(s, ','); c >= 0 {
+				desc, s = s[:c], s[c+1:]
+			} else {
+				desc, s = s, ""
+			}
+		}
+		c := srcCandidate{url: u, density: 1}
+		for _, d := range strings.Fields(desc) {
+			if len(d) < 2 {
+				continue
+			}
+			v, err := strconv.ParseFloat(d[:len(d)-1], 64)
+			if err != nil || v <= 0 || math.IsInf(v, 0) {
+				continue
+			}
+			switch d[len(d)-1] {
+			case 'x':
+				c.density = v
+			case 'w':
+				c.width = v
+			}
+		}
+		if u != "" {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// sizesWidth evaluates a (basic) sizes attribute in CSS px.
+func (ds *docState) sizesWidth(sizes string) float64 {
+	vp := ds.viewport()
+	env := ds.mediaEnv()
+	for _, part := range strings.Split(sizes, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		cond, length := "", part
+		if i := strings.LastIndexAny(part, " )"); i >= 0 && strings.HasPrefix(part, "(") {
+			cond, length = strings.TrimSpace(part[:i+1]), strings.TrimSpace(part[i+1:])
+		}
+		if cond != "" && !css.ParseMediaQueryList(cond).Matches(&env) {
+			continue
+		}
+		if w, ok := parseLengthPx(length, vp.W); ok {
+			return w
+		}
+	}
+	return vp.W
+}
+
+func parseLengthPx(s string, vw float64) (float64, bool) {
+	s = strings.TrimSpace(strings.ToLower(s))
+	units := []struct {
+		u string
+		f float64
+	}{{"px", 1}, {"vw", vw / 100}, {"em", 16}, {"rem", 16}}
+	for _, un := range units {
+		if strings.HasSuffix(s, un.u) {
+			v, err := strconv.ParseFloat(strings.TrimSpace(s[:len(s)-len(un.u)]), 64)
+			if err == nil && v >= 0 {
+				return v * un.f, true
+			}
+		}
+	}
+	if strings.HasPrefix(s, "calc(") || strings.HasPrefix(s, "min(") || strings.HasPrefix(s, "max(") {
+		return vw, true
+	}
+	return 0, false
+}
+
+func imageTypeSupported(t string) bool {
+	t = strings.ToLower(strings.TrimSpace(t))
+	switch t {
+	case "", "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp", "image/bmp", "image/x-icon",
+		"image/vnd.microsoft.icon", "image/svg+xml", "image/apng":
+		return true
+	}
+	return false
+}
+
+// selectImageSource picks the URL for an <img> (srcset/sizes by DPR,
+// <picture><source>), resolved to an absolute URL.
+func (ds *docState) selectImageSource(n *dom.Node) string {
+	dpr := ds.p.dpr
+	var cands []srcCandidate
+	sizes, _ := n.GetAttribute("sizes")
+	if par := n.Parent; par != nil && par.IsHTMLElement("picture") {
+		env := ds.mediaEnv()
+		for c := par.FirstChild; c != nil && c != n; c = c.NextSibling {
+			if !c.IsHTMLElement("source") {
+				continue
+			}
+			ss, ok := c.GetAttribute("srcset")
+			if !ok || strings.TrimSpace(ss) == "" {
+				continue
+			}
+			if m, ok := c.GetAttribute("media"); ok && strings.TrimSpace(m) != "" && !css.ParseMediaQueryList(m).Matches(&env) {
+				continue
+			}
+			if t, ok := c.GetAttribute("type"); ok && !imageTypeSupported(t) {
+				continue
+			}
+			cands = parseSrcset(ss)
+			if s, ok := c.GetAttribute("sizes"); ok {
+				sizes = s
+			}
+			break
+		}
+	}
+	if len(cands) == 0 {
+		if ss, ok := n.GetAttribute("srcset"); ok {
+			cands = parseSrcset(ss)
+		}
+		if src, ok := n.GetAttribute("src"); ok && strings.TrimSpace(src) != "" {
+			hasOne := false
+			for _, c := range cands {
+				if c.width == 0 && c.density == 1 {
+					hasOne = true
+				}
+			}
+			if !hasOne {
+				cands = append(cands, srcCandidate{url: strings.TrimSpace(src), density: 1})
+			}
+		}
+	}
+	if len(cands) == 0 {
+		return ""
+	}
+	// width descriptors -> densities
+	sw := 0.0
+	for i := range cands {
+		if cands[i].width > 0 {
+			if sw == 0 {
+				sw = ds.sizesWidth(sizes)
+				if sw <= 0 {
+					sw = 1
+				}
+			}
+			cands[i].density = cands[i].width / sw
+		}
+	}
+	best := -1
+	for i, c := range cands {
+		if c.density >= dpr && (best < 0 || c.density < cands[best].density || cands[best].density < dpr) {
+			best = i
+		}
+	}
+	if best < 0 {
+		for i, c := range cands {
+			if best < 0 || c.density > cands[best].density {
+				best = i
+			}
+		}
+	}
+	u, err := netload.Resolve(ds.baseURL(), cands[best].url)
+	if err != nil {
+		return ""
+	}
+	return u.String()
+}
+
+// ---------------------------------------------------------------------------
+// resource.Provider (layout/svg call these on the loop goroutine)
+
+type provider struct{ ds *docState }
+
+func (pr provider) Image(n *dom.Node, u string) (image.Image, bool) {
+	ds := pr.ds
+	if n != nil && n.IsHTMLElement("img") {
+		sel, ok := ds.imgNodes[n]
+		if !ok {
+			ds.updateImage(n)
+			sel = ds.imgNodes[n]
+		}
+		if e := ds.images[sel]; e != nil && e.state == imgOK && e.img != nil {
+			return e.img, true
+		}
+		return nil, false
+	}
+	if u == "" {
+		return nil, false
+	}
+	abs := u
+	if !strings.Contains(u, ":") {
+		if r, err := netload.Resolve(ds.baseURL(), u); err == nil {
+			abs = r.String()
+		}
+	}
+	e := ds.startImage(abs)
+	if e.state == imgOK && e.img != nil {
+		return e.img, true
+	}
+	return nil, false
+}
+
+func (pr provider) SVGImage(u string) (*dom.Document, bool) {
+	ds := pr.ds
+	if u == "" {
+		return nil, false
+	}
+	if e := ds.images[u]; e != nil {
+		return e.svg, e.state == imgOK && e.svg != nil
+	}
+	if r, err := netload.Resolve(ds.baseURL(), u); err == nil {
+		if e := ds.images[r.String()]; e != nil {
+			return e.svg, e.state == imgOK && e.svg != nil
+		}
+		e := ds.startImage(r.String())
+		return e.svg, e.state == imgOK && e.svg != nil
+	}
+	return nil, false
+}
+
+func (pr provider) Canvas(n *dom.Node) *image.RGBA {
+	if pr.ds.unloaded {
+		return nil
+	}
+	return pr.ds.win.CanvasBitmap(n)
+}
+
+func (pr provider) Fonts() *text.FontDB { return pr.ds.p.fonts }
+
+// imageFor returns the decoded image of an <img> (for canvas drawImage).
+func (ds *docState) imageFor(n *dom.Node) image.Image {
+	if n == nil {
+		return nil
+	}
+	u, ok := ds.imgNodes[n]
+	if !ok {
+		return nil
+	}
+	e := ds.images[u]
+	if e == nil || e.state != imgOK {
+		return nil
+	}
+	if e.img != nil {
+		return e.img
+	}
+	if e.svg != nil {
+		if e.raster == nil {
+			w, h := 300, 150
+			if root := e.svg.DocumentElement(); root != nil {
+				if iw, ih, _, ok := svg.IntrinsicSize(root, nil); ok && iw > 0 && ih > 0 {
+					w, h = int(math.Min(iw, 4096)), int(math.Min(ih, 4096))
+				}
+			}
+			ds.p.safely("svg raster", func() { e.raster = svg.RenderDocument(e.svg, w, h, provider{ds}) })
+		}
+		if e.raster != nil {
+			return e.raster
+		}
+	}
+	return nil
+}

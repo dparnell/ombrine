@@ -1,0 +1,1488 @@
+package webapi
+
+import (
+	"math"
+	"strconv"
+	"strings"
+	"unicode"
+
+	"browser/css"
+	"browser/dom"
+	"browser/js"
+	"browser/netload"
+	"browser/style"
+)
+
+// ---------------------------------------------------------------------------
+// CSSStyleDeclaration
+
+// styleDecl hosts a CSSStyleDeclaration: an element's inline style, a
+// rule's style, or a (read-only, live) computed style.
+type styleDecl struct {
+	w        *Window
+	el       *dom.Node // inline style owner, or computed style element
+	block    *css.DeclarationBlock
+	attrText string // style attribute text the block was parsed from
+	updating bool
+
+	computed bool
+	pseudo   css.PseudoElement
+
+	rule *ruleHost // CSSRule.style
+}
+
+func (s *styleDecl) readOnly() bool { return s.computed }
+
+// sync returns the block, reparsing the style attribute if it changed.
+func (s *styleDecl) sync() *css.DeclarationBlock {
+	if s.computed {
+		return nil
+	}
+	if s.rule != nil {
+		if s.block == nil {
+			s.block = css.ParseDeclarationBlock(declsText(ruleDecls(s.rule.rule)))
+			s.block.OnChange = func() { s.rule.setDecls(s.block) }
+		}
+		return s.block
+	}
+	cur := s.el.GetAttr("style")
+	if s.block == nil || (!s.updating && cur != s.attrText) {
+		s.block = css.ParseDeclarationBlock(cur)
+		if strings.Contains(cur, "url(") {
+			s.block.BaseURL = s.w.nodeBaseURL(s.el)
+		}
+		s.attrText = cur
+		b := s.block
+		s.block.OnChange = func() {
+			if s.block != b {
+				return
+			}
+			text := b.CssText()
+			s.attrText = text
+			s.updating = true
+			s.el.SetAttribute("style", text)
+			s.updating = false
+		}
+	}
+	return s.block
+}
+
+func declsText(ds []css.Declaration) string {
+	var parts []string
+	for i := range ds {
+		parts = append(parts, ds[i].String())
+	}
+	return strings.Join(parts, "; ")
+}
+
+func ruleDecls(r css.Rule) []css.Declaration {
+	switch r := r.(type) {
+	case *css.StyleRule:
+		return r.Decls
+	case *css.FontFaceRule:
+		return r.Decls
+	case *css.PageRule:
+		return r.Decls
+	case *css.Keyframe:
+		return r.Decls
+	}
+	return nil
+}
+
+func (s *styleDecl) computedStyle() *css.ComputedStyle {
+	r := s.w.host.Resolver()
+	if r == nil || s.el == nil || !s.el.IsConnected() {
+		return nil
+	}
+	if s.pseudo != css.PseudoNone {
+		return r.PseudoStyle(s.el, s.pseudo)
+	}
+	return r.Style(s.el)
+}
+
+var computedProps []string
+
+func allComputedProps() []string {
+	if computedProps == nil {
+		for _, p := range css.AllProperties() {
+			if !css.IsShorthand(p) && !strings.HasPrefix(p, "--") {
+				computedProps = append(computedProps, p)
+			}
+		}
+	}
+	return computedProps
+}
+
+func (s *styleDecl) length() int {
+	if s.computed {
+		if s.computedStyle() == nil {
+			return 0
+		}
+		return len(allComputedProps())
+	}
+	return s.sync().Length()
+}
+
+func (s *styleDecl) item(i int) string {
+	if s.computed {
+		ps := allComputedProps()
+		if i < 0 || i >= len(ps) || s.computedStyle() == nil {
+			return ""
+		}
+		return ps[i]
+	}
+	return s.sync().Item(i)
+}
+
+func (s *styleDecl) get(name string) string {
+	if s.computed {
+		cs := s.computedStyle()
+		if cs == nil {
+			return ""
+		}
+		if v, ok := s.usedValue(name); ok {
+			return v
+		}
+		return cs.GetPropertyValue(name)
+	}
+	return s.sync().GetPropertyValue(name)
+}
+
+// usedValue returns layout-dependent resolved values (width, height,
+// margins, insets) as getComputedStyle reports them.
+func (s *styleDecl) usedValue(name string) (string, bool) {
+	switch name {
+	case "width", "height":
+	default:
+		return "", false
+	}
+	if s.pseudo != css.PseudoNone {
+		return "", false
+	}
+	t := s.w.layoutTree()
+	if t == nil {
+		return "", false
+	}
+	r, ok := t.BorderBox(s.el)
+	if !ok {
+		return "", false
+	}
+	cs := s.computedStyle()
+	if cs.GetPropertyValue("display") == "inline" {
+		return "auto", true
+	}
+	px := func(p string) float64 {
+		v := cs.GetPropertyValue(p)
+		f, _ := strconv.ParseFloat(strings.TrimSuffix(v, "px"), 64)
+		return f
+	}
+	borderBox := cs.GetPropertyValue("box-sizing") == "border-box"
+	var v float64
+	if name == "width" {
+		v = r.W()
+		if !borderBox {
+			v -= px("padding-left") + px("padding-right") + px("border-left-width") + px("border-right-width")
+		}
+	} else {
+		v = r.H()
+		if !borderBox {
+			v -= px("padding-top") + px("padding-bottom") + px("border-top-width") + px("border-bottom-width")
+		}
+	}
+	if v < 0 {
+		v = 0
+	}
+	return css.FormatNumber(math.Round(v*1000)/1000) + "px", true
+}
+
+func (s *styleDecl) priority(name string) string {
+	if s.computed {
+		return ""
+	}
+	return s.sync().GetPropertyPriority(name)
+}
+
+func (s *styleDecl) checkWritable(c *Call) {
+	if s.readOnly() {
+		c.DOMError("NoModificationAllowedError", "These styles are computed, and therefore read-only.")
+	}
+}
+
+// cssPropertyName maps a camelCase / webkit-cased IDL attribute name to a
+// CSS property name; "" if it does not name a supported property.
+func cssPropertyName(attr string) string {
+	if attr == "" || strings.HasPrefix(attr, "--") {
+		return ""
+	}
+	if v, ok := propNameCache[attr]; ok {
+		return v
+	}
+	var name string
+	switch {
+	case attr == "cssFloat":
+		name = "float"
+	case strings.Contains(attr, "-"):
+		if attr == strings.ToLower(attr) && css.IsKnownProperty(attr) {
+			name = attr
+		}
+	default:
+		var b strings.Builder
+		for i, r := range attr {
+			if unicode.IsUpper(r) {
+				b.WriteByte('-')
+				b.WriteRune(unicode.ToLower(r))
+			} else {
+				if i == 0 && strings.HasPrefix(attr, "webkit") {
+					b.WriteByte('-')
+				}
+				b.WriteRune(r)
+			}
+		}
+		name = b.String()
+		if strings.HasPrefix(name, "-webkit") && !strings.HasPrefix(attr, "webkit") && !strings.HasPrefix(attr, "Webkit") {
+			name = ""
+		}
+		if name != "" && !css.IsKnownProperty(name) {
+			name = ""
+		}
+	}
+	if len(propNameCache) < 10000 {
+		propNameCache[attr] = name
+	}
+	return name
+}
+
+var propNameCache = map[string]string{}
+
+// styleHooks exposes indices and CSS property attributes.
+type styleHooks struct {
+	s *styleDecl
+}
+
+func (h *styleHooks) GetOwn(rt *js.Runtime, key js.PropertyKey) (js.Value, bool, error) {
+	if key.IsSymbol() {
+		return js.Undefined, false, nil
+	}
+	if i, ok := key.Index(); ok {
+		if int(i) < h.s.length() {
+			return js.String(h.s.item(int(i))), true, nil
+		}
+		return js.Undefined, false, nil
+	}
+	if name := cssPropertyName(key.String()); name != "" {
+		return js.String(h.s.get(name)), true, nil
+	}
+	return js.Undefined, false, nil
+}
+
+func (h *styleHooks) SetOwn(rt *js.Runtime, key js.PropertyKey, v js.Value) (bool, error) {
+	if key.IsSymbol() {
+		return false, nil
+	}
+	if _, ok := key.Index(); ok {
+		return true, nil
+	}
+	name := cssPropertyName(key.String())
+	if name == "" {
+		return false, nil
+	}
+	if h.s.readOnly() {
+		return true, h.s.w.toJSError(DOMErr("NoModificationAllowedError", "Failed to set the '"+key.String()+"' property on 'CSSStyleDeclaration': These styles are computed, and therefore read-only."))
+	}
+	val := ""
+	if !v.IsNull() {
+		str, err := rt.ToString(v)
+		if err != nil {
+			return true, err
+		}
+		val = str
+	}
+	h.s.setProperty(name, val, "")
+	return true, nil
+}
+
+func (h *styleHooks) Delete(rt *js.Runtime, key js.PropertyKey) (bool, error) {
+	if key.IsSymbol() {
+		return false, nil
+	}
+	if cssPropertyName(key.String()) != "" {
+		return true, nil
+	}
+	return false, nil
+}
+
+func (h *styleHooks) OwnKeys(rt *js.Runtime) []js.PropertyKey {
+	n := h.s.length()
+	if n > 100000 {
+		n = 100000
+	}
+	keys := make([]js.PropertyKey, n)
+	for i := range keys {
+		keys[i] = js.StrKey(strconv.Itoa(i))
+	}
+	return keys
+}
+
+func (s *styleDecl) setProperty(name, value, prio string) {
+	b := s.sync()
+	if s.el != nil && b.BaseURL == "" && strings.Contains(value, "url(") {
+		b.BaseURL = s.w.nodeBaseURL(s.el)
+	}
+	if strings.TrimSpace(value) == "" {
+		b.RemoveProperty(name)
+		return
+	}
+	b.SetProperty(name, value, prio)
+}
+
+func (w *Window) newStyleDecl(s *styleDecl) *js.Object {
+	return w.rt.NewExoticObject(w.classes["CSSStyleDeclaration"].JS, s, &styleHooks{s})
+}
+
+// inlineStyle returns the element's style object (cached).
+func (w *Window) inlineStyle(el *dom.Node) js.Value {
+	return w.cachedObject(el, "webapi.style", func() js.Value {
+		return w.newStyleDecl(&styleDecl{w: w, el: el}).Value()
+	})
+}
+
+// inlineStyleMixin adds ElementCSSInlineStyle.style.
+func (w *Window) inlineStyleMixin(cl *Class) {
+	cl.Prop("style", func(c *Call) js.Value { return w.inlineStyle(c.Node()) }, func(c *Call, v js.Value) {
+		el := c.Node()
+		el.SetAttribute("style", w.toStr(v))
+	})
+	cl.Getter("attributeStyleMap", func(c *Call) js.Value { return js.Undefined })
+}
+
+// ComputedStyle returns window.getComputedStyle(el) as a Go value for tests.
+func (w *Window) computedDecl(el *dom.Node, pseudo css.PseudoElement) js.Value {
+	return w.newStyleDecl(&styleDecl{w: w, el: el, computed: true, pseudo: pseudo}).Value()
+}
+
+func parsePseudo(s string) (css.PseudoElement, bool) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" {
+		return css.PseudoNone, true
+	}
+	switch s {
+	case "::before", ":before":
+		return css.PseudoBefore, true
+	case "::after", ":after":
+		return css.PseudoAfter, true
+	case "::first-line", ":first-line":
+		return css.PseudoFirstLine, true
+	case "::first-letter", ":first-letter":
+		return css.PseudoFirstLetter, true
+	case "::marker":
+		return css.PseudoMarker, true
+	case "::placeholder":
+		return css.PseudoPlaceholder, true
+	case "::selection":
+		return css.PseudoSelection, true
+	case "::backdrop":
+		return css.PseudoBackdrop, true
+	case "::file-selector-button":
+		return css.PseudoFileSelectorButton, true
+	}
+	return css.PseudoNone, false
+}
+
+func (w *Window) installCSSOM() {
+	sd := w.DefineClass("CSSStyleDeclaration", "", nil, 0)
+	sh := func(c *Call) *styleDecl { return HostAs[*styleDecl](c) }
+	sd.Prop("cssText", func(c *Call) js.Value {
+		s := sh(c)
+		if s.computed {
+			return Str("")
+		}
+		return Str(s.sync().CssText())
+	}, func(c *Call, v js.Value) {
+		s := sh(c)
+		s.checkWritable(c)
+		s.sync().SetCssText(w.toStr(v))
+	})
+	sd.Getter("length", func(c *Call) js.Value { return Int(sh(c).length()) })
+	sd.Method("item", 1, func(c *Call) js.Value { c.Need(1); return Str(sh(c).item(int(c.ULong(0)))) })
+	sd.Method("getPropertyValue", 1, func(c *Call) js.Value {
+		c.Need(1)
+		name := c.Str(0)
+		if !strings.HasPrefix(name, "--") {
+			name = strings.ToLower(name)
+		}
+		return Str(sh(c).get(name))
+	})
+	sd.Method("getPropertyPriority", 1, func(c *Call) js.Value {
+		c.Need(1)
+		name := c.Str(0)
+		if !strings.HasPrefix(name, "--") {
+			name = strings.ToLower(name)
+		}
+		return Str(sh(c).priority(name))
+	})
+	sd.Method("setProperty", 2, func(c *Call) js.Value {
+		c.Need(2)
+		s := sh(c)
+		s.checkWritable(c)
+		name := c.Str(0)
+		if !strings.HasPrefix(name, "--") {
+			name = strings.ToLower(name)
+			if !css.IsKnownProperty(name) {
+				return js.Undefined
+			}
+		}
+		val := ""
+		if !c.Arg(1).IsNull() {
+			val = c.Str(1)
+		}
+		prio := strings.ToLower(c.StrOr(2, ""))
+		if prio != "" && prio != "important" {
+			return js.Undefined
+		}
+		s.setProperty(name, val, prio)
+		return js.Undefined
+	})
+	sd.Method("removeProperty", 1, func(c *Call) js.Value {
+		c.Need(1)
+		s := sh(c)
+		s.checkWritable(c)
+		name := c.Str(0)
+		if !strings.HasPrefix(name, "--") {
+			name = strings.ToLower(name)
+		}
+		return Str(s.sync().RemoveProperty(name))
+	})
+	sd.Getter("parentRule", func(c *Call) js.Value {
+		if r := sh(c).rule; r != nil {
+			return w.ruleObject(r.rule, r.sheet, r.parent)
+		}
+		return js.Null
+	})
+	// CSS2Properties: cssFloat as an accessor too (it is not hyphenated)
+	sd.Prop("cssFloat", func(c *Call) js.Value { return Str(sh(c).get("float")) }, func(c *Call, v js.Value) {
+		s := sh(c)
+		s.checkWritable(c)
+		s.setProperty("float", w.toStr(v), "")
+	})
+
+	w.classes["Window"].Method("getComputedStyle", 1, func(c *Call) js.Value {
+		c.Need(1)
+		el := c.ElementArg(0)
+		p, ok := parsePseudo(c.StrOr(1, ""))
+		if !ok {
+			p = css.PseudoUnsupported
+		}
+		return w.computedDecl(el, p)
+	})
+
+	w.installStyleSheets()
+
+	// CSS namespace
+	cssNS := w.rt.NewObject()
+	def := func(name string, n int, fn Fn) {
+		cssNS.DefineDataProperty(name, w.Func(name, n, fn).Value(), true, false, true)
+	}
+	def("supports", 1, func(c *Call) js.Value {
+		c.Need(1)
+		if len(c.Args) >= 2 {
+			return Bool(css.SupportsDeclarationText(strings.TrimSpace(c.Str(0)), c.Str(1)))
+		}
+		cond := c.Str(0)
+		if sc, ok := css.ParseSupportsCondition(cond); ok {
+			return Bool(sc.Eval())
+		}
+		if sc, ok := css.ParseSupportsCondition("(" + cond + ")"); ok {
+			return Bool(sc.Eval())
+		}
+		return Bool(false)
+	})
+	def("escape", 1, func(c *Call) js.Value { c.Need(1); return Str(cssEscape(c.Str(0))) })
+	def("registerProperty", 1, func(c *Call) js.Value { return js.Undefined })
+	w.global.DefineDataProperty("CSS", cssNS.Value(), true, false, true)
+	w.setToStringTag(cssNS, "CSS")
+
+	// MediaQueryList / matchMedia
+	w.installMatchMedia()
+}
+
+// cssEscape implements CSS.escape.
+func cssEscape(s string) string {
+	var b strings.Builder
+	r := []rune(s)
+	for i, ch := range r {
+		switch {
+		case ch == 0:
+			b.WriteRune('\uFFFD')
+		case (ch >= 1 && ch <= 0x1f) || ch == 0x7f,
+			i == 0 && ch >= '0' && ch <= '9',
+			i == 1 && ch >= '0' && ch <= '9' && r[0] == '-':
+			b.WriteString("\\" + strconv.FormatInt(int64(ch), 16) + " ")
+		case i == 0 && ch == '-' && len(r) == 1:
+			b.WriteString("\\-")
+		case ch >= 0x80 || ch == '-' || ch == '_' || (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'):
+			b.WriteRune(ch)
+		default:
+			b.WriteByte('\\')
+			b.WriteRune(ch)
+		}
+	}
+	return b.String()
+}
+
+// ---------------------------------------------------------------------------
+// Style sheets and rules
+
+type sheetHost struct {
+	w           *Window
+	sheet       *css.Stylesheet
+	owner       *dom.Node // <style>/<link> (nil for constructed sheets)
+	rulesObj    *js.Object
+	ownerRule   *ruleHost // @import
+	constructed bool
+	title       string
+}
+
+type ruleHost struct {
+	w        *Window
+	rule     css.Rule
+	sheet    *sheetHost
+	parent   *ruleHost
+	style    *js.Object
+	rulesObj *js.Object
+}
+
+// container returns the rule list containing h.rule.
+func (h *ruleHost) container() *[]css.Rule {
+	if h.parent != nil {
+		return childRules(h.parent.rule)
+	}
+	if h.sheet != nil {
+		return &h.sheet.sheet.Rules
+	}
+	return nil
+}
+
+func childRules(r css.Rule) *[]css.Rule {
+	switch r := r.(type) {
+	case *css.MediaRule:
+		return &r.Rules
+	case *css.SupportsRule:
+		return &r.Rules
+	case *css.LayerBlockRule:
+		return &r.Rules
+	case *css.ContainerRule:
+		return &r.Rules
+	case *css.StyleRule:
+		return &r.Rules
+	}
+	return nil
+}
+
+// setDecls replaces the rule with one re-parsed with the block's
+// declarations (the css package keeps compiled declarations private).
+func (h *ruleHost) setDecls(b *css.DeclarationBlock) {
+	var src string
+	switch r := h.rule.(type) {
+	case *css.StyleRule:
+		inner := ""
+		for _, c := range r.Rules {
+			inner += " " + c.CSSText()
+		}
+		src = r.SelectorText + " { " + b.CssText() + inner + " }"
+	case *css.PageRule:
+		src = "@page " + r.Selector + " { " + b.CssText() + " }"
+	case *css.FontFaceRule:
+		src = "@font-face { " + b.CssText() + " }"
+	case *css.Keyframe:
+		h.replaceKeyframe(r.KeyText, b.CssText())
+		return
+	default:
+		return
+	}
+	h.replaceWith(src)
+}
+
+func (h *ruleHost) replaceWith(src string) bool {
+	var sheet *css.Stylesheet
+	if h.sheet != nil {
+		sheet = h.sheet.sheet
+	}
+	nr, ok := css.ParseRule(src, sheet)
+	if !ok || nr.Type() != h.rule.Type() {
+		return false
+	}
+	list := h.container()
+	if list == nil {
+		return false
+	}
+	for i, r := range *list {
+		if r == h.rule {
+			(*list)[i] = nr
+			if sr, ok := nr.(*css.StyleRule); ok && h.parent != nil {
+				if pr, ok := h.parent.rule.(*css.StyleRule); ok {
+					sr.Parent = pr
+				}
+			}
+			w := h.w
+			if o := w.ruleObjs[h.rule]; o != nil {
+				delete(w.ruleObjs, h.rule)
+				w.ruleObjs[nr] = o
+			}
+			h.rule = nr
+			w.cssomChanged()
+			return true
+		}
+	}
+	return false
+}
+
+func (h *ruleHost) replaceKeyframe(keyText, decls string) {
+	if h.parent == nil {
+		return
+	}
+	kr, ok := h.parent.rule.(*css.KeyframesRule)
+	if !ok {
+		return
+	}
+	nr, ok := css.ParseRule("@keyframes x { "+keyText+" { "+decls+" } }", nil)
+	if !ok {
+		return
+	}
+	nk, ok := nr.(*css.KeyframesRule)
+	if !ok || len(nk.Keyframes) != 1 {
+		return
+	}
+	for i, k := range kr.Keyframes {
+		if css.Rule(k) == h.rule {
+			kr.Keyframes[i] = nk.Keyframes[0]
+			if o := h.w.ruleObjs[h.rule]; o != nil {
+				delete(h.w.ruleObjs, h.rule)
+				h.w.ruleObjs[nk.Keyframes[0]] = o
+			}
+			h.rule = nk.Keyframes[0]
+			h.w.cssomChanged()
+			return
+		}
+	}
+}
+
+// cssomChanged makes style resolution pick up CSSOM mutations.
+func (w *Window) cssomChanged() {
+	if w.doc != nil {
+		w.doc.BumpVersion()
+	}
+	if r := w.host.Resolver(); r != nil {
+		r.Invalidate()
+	}
+	w.host.RequestRender()
+}
+
+func (w *Window) sheetObject(s *css.Stylesheet, owner *dom.Node, ownerRule *ruleHost) js.Value {
+	if s == nil {
+		return js.Null
+	}
+	if o := w.sheetObjs[s]; o != nil {
+		if h, ok := o.Host().(*sheetHost); ok && owner != nil {
+			h.owner = owner
+		}
+		return o.Value()
+	}
+	h := &sheetHost{w: w, sheet: s, owner: owner, ownerRule: ownerRule}
+	o := w.rt.NewHostObject(w.classes["CSSStyleSheet"].JS, h)
+	w.sheetObjs[s] = o
+	return o.Value()
+}
+
+var ruleClassNames = map[css.RuleType]string{
+	css.StyleRuleType: "CSSStyleRule", css.ImportRuleType: "CSSImportRule", css.MediaRuleType: "CSSMediaRule",
+	css.FontFaceRuleType: "CSSFontFaceRule", css.PageRuleType: "CSSPageRule", css.KeyframesRuleType: "CSSKeyframesRule",
+	css.KeyframeRuleType: "CSSKeyframeRule", css.NamespaceRuleType: "CSSNamespaceRule",
+}
+
+func (w *Window) ruleObject(r css.Rule, sheet *sheetHost, parent *ruleHost) js.Value {
+	if r == nil {
+		return js.Null
+	}
+	if o := w.ruleObjs[r]; o != nil {
+		return o.Value()
+	}
+	name := ruleClassNames[r.Type()]
+	switch r.(type) {
+	case *css.SupportsRule:
+		name = "CSSSupportsRule"
+	case *css.LayerBlockRule:
+		name = "CSSLayerBlockRule"
+	case *css.ContainerRule:
+		name = "CSSContainerRule"
+	case *css.LayerStatementRule:
+		name = "CSSLayerStatementRule"
+	}
+	if name == "" {
+		name = "CSSRule"
+	}
+	h := &ruleHost{w: w, rule: r, sheet: sheet, parent: parent}
+	o := w.rt.NewHostObject(w.classes[name].JS, h)
+	if len(w.ruleObjs) > 100000 {
+		w.ruleObjs = map[css.Rule]*js.Object{}
+	}
+	w.ruleObjs[r] = o
+	return o.Value()
+}
+
+// ruleList creates a live CSSRuleList over list().
+func (w *Window) ruleList(sheet *sheetHost, parent *ruleHost, list func() []css.Rule) js.Value {
+	return w.NewList(w.classes["CSSRuleList"], &lenHost{func() int { return len(list()) }}, &ListHooks{
+		Length: func() int { return len(list()) },
+		Item: func(i int) js.Value {
+			l := list()
+			if i < 0 || i >= len(l) {
+				return js.Null
+			}
+			return w.ruleObject(l[i], sheet, parent)
+		},
+	}).Value()
+}
+
+// insertRule parses rule and inserts it into list at index.
+func (w *Window) insertRule(c *Call, sheet *sheetHost, list *[]css.Rule, src string, index int) int {
+	if index < 0 || index > len(*list) {
+		c.DOMError("IndexSizeError", "The index provided ("+strconv.Itoa(index)+") is larger than the maximum index ("+strconv.Itoa(len(*list))+").")
+	}
+	var s *css.Stylesheet
+	if sheet != nil {
+		s = sheet.sheet
+	}
+	r, ok := css.ParseRule(src, s)
+	if !ok {
+		c.DOMError("SyntaxError", "Failed to parse the rule '"+src+"'.")
+	}
+	if r.Type() == css.ImportRuleType && sheet != nil && sheet.constructed {
+		c.DOMError("SyntaxError", "Can't insert @import rules into a constructed stylesheet.")
+	}
+	*list = append(*list, nil)
+	copy((*list)[index+1:], (*list)[index:])
+	(*list)[index] = r
+	w.cssomChanged()
+	return index
+}
+
+func (w *Window) deleteRule(c *Call, list *[]css.Rule, index int) {
+	if index < 0 || index >= len(*list) {
+		c.DOMError("IndexSizeError", "The index provided ("+strconv.Itoa(index)+") is outside the range [0, "+strconv.Itoa(len(*list))+").")
+	}
+	*list = append((*list)[:index], (*list)[index+1:]...)
+	w.cssomChanged()
+}
+
+// documentSheets maps the resolver's author sheets to their owner nodes.
+func (w *Window) documentSheets() ([]*css.Stylesheet, []*dom.Node) {
+	r := w.host.Resolver()
+	if r == nil || w.doc == nil {
+		return nil, nil
+	}
+	sheets := r.Sheets()
+	nodes := style.StyleSheetNodes(w.doc)
+	var cand []*dom.Node
+	for _, n := range nodes {
+		if n.LocalName == "style" {
+			if t, ok := n.GetAttribute("type"); ok && t != "" && !strings.EqualFold(strings.TrimSpace(t), "text/css") {
+				continue
+			}
+		}
+		cand = append(cand, n)
+	}
+	var outS []*css.Stylesheet
+	var outN []*dom.Node
+	si := 0
+	for ci, n := range cand {
+		if si >= len(sheets) {
+			break
+		}
+		if n.LocalName == "link" {
+			remainingNodes := len(cand) - ci
+			remainingSheets := len(sheets) - si
+			href := n.ResolveURLAttr("href")
+			if remainingSheets < remainingNodes && sheets[si].BaseURL != href {
+				continue // link not loaded
+			}
+		}
+		outS = append(outS, sheets[si])
+		outN = append(outN, n)
+		si++
+	}
+	return outS, outN
+}
+
+func (w *Window) sheetForNode(n *dom.Node) js.Value {
+	if !n.IsConnected() {
+		return js.Null
+	}
+	sheets, nodes := w.documentSheets()
+	for i, x := range nodes {
+		if x == n {
+			return w.sheetObject(sheets[i], n, nil)
+		}
+	}
+	return js.Null
+}
+
+func (h *sheetHost) originClean() bool {
+	if h.owner == nil || h.owner.LocalName != "link" {
+		return true
+	}
+	if h.owner.HasAttribute("crossorigin") {
+		return true
+	}
+	u, err := netload.ParseURL(h.owner.ResolveURLAttr("href"))
+	if err != nil {
+		return true
+	}
+	if u.Scheme == "data" || u.Scheme == "blob" {
+		return true
+	}
+	return netload.Origin(u) == h.w.origin()
+}
+
+func (w *Window) installStyleSheets() {
+	w.sheetObjs = map[*css.Stylesheet]*js.Object{}
+	w.ruleObjs = map[css.Rule]*js.Object{}
+
+	ss := w.DefineClass("StyleSheet", "", nil, 0)
+	shh := func(c *Call) *sheetHost { return HostAs[*sheetHost](c) }
+	ss.Getter("type", func(c *Call) js.Value { return Str("text/css") })
+	ss.Getter("href", func(c *Call) js.Value {
+		h := shh(c)
+		if h.owner != nil && h.owner.LocalName == "link" {
+			return Str(h.owner.ResolveURLAttr("href"))
+		}
+		if h.ownerRule != nil {
+			if ir, ok := h.ownerRule.rule.(*css.ImportRule); ok {
+				return Str(ir.URL)
+			}
+		}
+		return js.Null
+	})
+	ss.Getter("ownerNode", func(c *Call) js.Value {
+		if n := shh(c).owner; n != nil {
+			return w.Wrap(n)
+		}
+		return js.Null
+	})
+	ss.Getter("parentStyleSheet", func(c *Call) js.Value {
+		if r := shh(c).ownerRule; r != nil && r.sheet != nil {
+			return w.sheetObject(r.sheet.sheet, r.sheet.owner, r.sheet.ownerRule)
+		}
+		return js.Null
+	})
+	ss.Getter("title", func(c *Call) js.Value {
+		h := shh(c)
+		if h.owner != nil {
+			if t, ok := h.owner.GetAttribute("title"); ok && t != "" {
+				return Str(t)
+			}
+		}
+		return js.Null
+	})
+	ss.Getter("media", func(c *Call) js.Value {
+		h := shh(c)
+		return w.mediaList(&h.sheet.Media, func(text string) {
+			if h.owner != nil {
+				h.owner.SetAttribute("media", text)
+			}
+			w.cssomChanged()
+		})
+	})
+	ss.Prop("disabled", func(c *Call) js.Value { return Bool(shh(c).sheet.Disabled) }, func(c *Call, v js.Value) {
+		shh(c).sheet.Disabled = w.toBool(v)
+		w.cssomChanged()
+	})
+
+	cs := w.DefineClass("CSSStyleSheet", "StyleSheet", func(c *Call) js.Value {
+		h := &sheetHost{w: w, sheet: &css.Stylesheet{BaseURL: w.baseURL().String(), Origin: css.OriginAuthor}, constructed: true}
+		if o := c.Obj(0); o != nil {
+			if m := c.Get(o, "media"); !m.IsUndefined() {
+				h.sheet.Media = css.ParseMediaQueryList(w.toStr(m))
+			}
+			if d := c.Get(o, "disabled"); !d.IsUndefined() {
+				h.sheet.Disabled = w.toBool(d)
+			}
+		}
+		c.This.Object().SetHost(h)
+		w.sheetObjs[h.sheet] = c.This.Object()
+		return js.Undefined
+	}, 0)
+	checkOrigin := func(c *Call, h *sheetHost) {
+		if !h.originClean() {
+			c.DOMError("SecurityError", "Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules")
+		}
+	}
+	rules := func(c *Call) js.Value {
+		h := shh(c)
+		checkOrigin(c, h)
+		return w.cachedSheetRules(h)
+	}
+	cs.Getter("cssRules", rules)
+	cs.Getter("rules", rules)
+	cs.Getter("ownerRule", func(c *Call) js.Value {
+		if r := shh(c).ownerRule; r != nil {
+			return w.ruleObject(r.rule, r.sheet, r.parent)
+		}
+		return js.Null
+	})
+	cs.Method("insertRule", 1, func(c *Call) js.Value {
+		c.Need(1)
+		h := shh(c)
+		checkOrigin(c, h)
+		return Int(w.insertRule(c, h, &h.sheet.Rules, c.Str(0), int(c.ULong(1))))
+	})
+	cs.Method("deleteRule", 1, func(c *Call) js.Value {
+		c.Need(1)
+		h := shh(c)
+		checkOrigin(c, h)
+		w.deleteRule(c, &h.sheet.Rules, int(c.ULong(0)))
+		return js.Undefined
+	})
+	cs.Method("addRule", 0, func(c *Call) js.Value {
+		h := shh(c)
+		checkOrigin(c, h)
+		sel := c.StrOr(0, "undefined")
+		block := c.StrOr(1, "undefined")
+		idx := len(h.sheet.Rules)
+		if c.Has(2) {
+			idx = int(c.ULong(2))
+		}
+		w.insertRule(c, h, &h.sheet.Rules, sel+" { "+block+" }", idx)
+		return Int(-1)
+	})
+	cs.Method("removeRule", 0, func(c *Call) js.Value {
+		h := shh(c)
+		checkOrigin(c, h)
+		w.deleteRule(c, &h.sheet.Rules, int(c.ULongOr(0, 0)))
+		return js.Undefined
+	})
+	replace := func(c *Call, text string) {
+		h := shh(c)
+		if !h.constructed {
+			c.DOMError("NotAllowedError", "Can't call replace on non-constructed CSSStyleSheets.")
+		}
+		ns := css.ParseStylesheet(text, h.sheet.BaseURL, css.OriginAuthor)
+		var kept []css.Rule
+		for _, r := range ns.Rules {
+			if r.Type() != css.ImportRuleType {
+				kept = append(kept, r)
+			}
+		}
+		h.sheet.Rules = kept
+		w.cssomChanged()
+	}
+	cs.Method("replaceSync", 1, func(c *Call) js.Value { c.Need(1); replace(c, c.Str(0)); return js.Undefined })
+	cs.Method("replace", 1, func(c *Call) js.Value {
+		c.Need(1)
+		replace(c, c.Str(0))
+		return w.ResolvedPromise(c.This)
+	})
+
+	ssl := w.DefineClass("StyleSheetList", "", nil, 0)
+	ssl.Getter("length", func(c *Call) js.Value { return Int(HostAs[*lenHost](c).n()) })
+	w.copyArrayMethods(ssl)
+	ssl.Method("item", 1, func(c *Call) js.Value {
+		c.Need(1)
+		sheets, nodes := w.documentSheets()
+		i := int(c.ULong(0))
+		if i >= len(sheets) {
+			return js.Null
+		}
+		return w.sheetObject(sheets[i], nodes[i], nil)
+	})
+	w.classes["Document"].Getter("styleSheets", func(c *Call) js.Value {
+		if w.styleSheetList == nil {
+			w.styleSheetList = w.NewList(ssl, &lenHost{func() int { s, _ := w.documentSheets(); return len(s) }}, &ListHooks{
+				Length: func() int { s, _ := w.documentSheets(); return len(s) },
+				Item: func(i int) js.Value {
+					sheets, nodes := w.documentSheets()
+					if i < 0 || i >= len(sheets) {
+						return js.Null
+					}
+					return w.sheetObject(sheets[i], nodes[i], nil)
+				},
+			})
+		}
+		return w.styleSheetList.Value()
+	})
+	sheetGetter := func(cl *Class) {
+		cl.Getter("sheet", func(c *Call) js.Value { return w.sheetForNode(c.Node()) })
+	}
+	sheetGetter(w.classes["HTMLStyleElement"])
+	sheetGetter(w.classes["HTMLLinkElement"])
+	if cl := w.classes["SVGStyleElement"]; cl != nil {
+		sheetGetter(cl)
+	}
+
+	crl := w.DefineClass("CSSRuleList", "", nil, 0)
+	crl.Getter("length", func(c *Call) js.Value { return Int(HostAs[*lenHost](c).n()) })
+	w.copyArrayMethods(crl)
+	crl.Method("item", 1, func(c *Call) js.Value {
+		c.Need(1)
+		v, err := c.This.Object().GetKey(c.RT, js.StrKey(strconv.Itoa(int(c.ULong(0)))))
+		c.Check(err)
+		if v.IsUndefined() {
+			return js.Null
+		}
+		return v
+	})
+
+	// CSSRule hierarchy
+	rule := w.DefineClass("CSSRule", "", nil, 0)
+	rh := func(c *Call) *ruleHost { return HostAs[*ruleHost](c) }
+	for k, v := range map[string]float64{"STYLE_RULE": 1, "CHARSET_RULE": 2, "IMPORT_RULE": 3, "MEDIA_RULE": 4,
+		"FONT_FACE_RULE": 5, "PAGE_RULE": 6, "KEYFRAMES_RULE": 7, "KEYFRAME_RULE": 8, "MARGIN_RULE": 9,
+		"NAMESPACE_RULE": 10, "COUNTER_STYLE_RULE": 11, "SUPPORTS_RULE": 12, "FONT_FEATURE_VALUES_RULE": 14} {
+		rule.Const(k, v)
+	}
+	rule.Prop("cssText", func(c *Call) js.Value { return Str(rh(c).rule.CSSText()) }, func(c *Call, v js.Value) {})
+	rule.Getter("type", func(c *Call) js.Value {
+		t := int(rh(c).rule.Type())
+		if _, ok := rh(c).rule.(*css.SupportsRule); ok {
+			t = 12
+		}
+		if t > 14 {
+			t = 0
+		}
+		return Int(t)
+	})
+	rule.Getter("parentRule", func(c *Call) js.Value {
+		if p := rh(c).parent; p != nil {
+			return w.ruleObject(p.rule, p.sheet, p.parent)
+		}
+		return js.Null
+	})
+	rule.Getter("parentStyleSheet", func(c *Call) js.Value {
+		if s := rh(c).sheet; s != nil {
+			return w.sheetObject(s.sheet, s.owner, s.ownerRule)
+		}
+		return js.Null
+	})
+	styleOf := func(c *Call) js.Value {
+		h := rh(c)
+		if h.style == nil {
+			h.style = w.newStyleDecl(&styleDecl{w: w, rule: h})
+		}
+		return h.style.Value()
+	}
+	grouping := w.DefineClass("CSSGroupingRule", "CSSRule", nil, 0)
+	grouping.Getter("cssRules", func(c *Call) js.Value {
+		h := rh(c)
+		return w.cachedRuleList(h)
+	})
+	grouping.Method("insertRule", 1, func(c *Call) js.Value {
+		c.Need(1)
+		h := rh(c)
+		list := childRules(h.rule)
+		if list == nil {
+			c.DOMError("HierarchyRequestError", "This rule cannot contain rules.")
+		}
+		return Int(w.insertRule(c, h.sheet, list, c.Str(0), int(c.ULongOr(1, 0))))
+	})
+	grouping.Method("deleteRule", 1, func(c *Call) js.Value {
+		c.Need(1)
+		h := rh(c)
+		list := childRules(h.rule)
+		if list == nil {
+			c.DOMError("HierarchyRequestError", "This rule cannot contain rules.")
+		}
+		w.deleteRule(c, list, int(c.ULong(0)))
+		return js.Undefined
+	})
+	sr := w.DefineClass("CSSStyleRule", "CSSGroupingRule", nil, 0)
+	sr.Prop("selectorText", func(c *Call) js.Value {
+		if r, ok := rh(c).rule.(*css.StyleRule); ok {
+			return Str(r.SelectorText)
+		}
+		return Str("")
+	}, func(c *Call, v js.Value) {
+		h := rh(c)
+		r, ok := h.rule.(*css.StyleRule)
+		if !ok {
+			return
+		}
+		sel := w.toStr(v)
+		if _, err := css.ParseSelector(sel); err != nil {
+			return
+		}
+		body := declsText(r.Decls)
+		for _, cr := range r.Rules {
+			body += " " + cr.CSSText()
+		}
+		h.replaceWith(sel + " { " + body + " }")
+	})
+	sr.Getter("style", styleOf)
+	sr.Prop("styleMap", func(c *Call) js.Value { return js.Undefined }, nil)
+
+	cond := w.DefineClass("CSSConditionRule", "CSSGroupingRule", nil, 0)
+	cond.Getter("conditionText", func(c *Call) js.Value {
+		switch r := rh(c).rule.(type) {
+		case *css.MediaRule:
+			return Str(r.Media.String())
+		case *css.SupportsRule:
+			return Str(r.ConditionText)
+		case *css.ContainerRule:
+			return Str(r.ConditionText)
+		}
+		return Str("")
+	})
+	mr := w.DefineClass("CSSMediaRule", "CSSConditionRule", nil, 0)
+	mr.Getter("media", func(c *Call) js.Value {
+		if r, ok := rh(c).rule.(*css.MediaRule); ok {
+			return w.mediaList(&r.Media, func(string) { w.cssomChanged() })
+		}
+		return js.Null
+	})
+	mr.Getter("matches", func(c *Call) js.Value {
+		if r, ok := rh(c).rule.(*css.MediaRule); ok {
+			return Bool(r.Media.Matches(w.mediaEnv()))
+		}
+		return Bool(false)
+	})
+	w.DefineClass("CSSSupportsRule", "CSSConditionRule", nil, 0)
+	cr := w.DefineClass("CSSContainerRule", "CSSConditionRule", nil, 0)
+	cr.Getter("containerName", func(c *Call) js.Value {
+		if r, ok := rh(c).rule.(*css.ContainerRule); ok {
+			return Str(r.Name)
+		}
+		return Str("")
+	})
+	lb := w.DefineClass("CSSLayerBlockRule", "CSSGroupingRule", nil, 0)
+	lb.Getter("name", func(c *Call) js.Value {
+		if r, ok := rh(c).rule.(*css.LayerBlockRule); ok {
+			return Str(strings.Join(r.Name, "."))
+		}
+		return Str("")
+	})
+	w.DefineClass("CSSLayerStatementRule", "CSSRule", nil, 0)
+	ir := w.DefineClass("CSSImportRule", "CSSRule", nil, 0)
+	ir.Getter("href", func(c *Call) js.Value {
+		if r, ok := rh(c).rule.(*css.ImportRule); ok {
+			return Str(r.Href)
+		}
+		return Str("")
+	})
+	ir.Getter("media", func(c *Call) js.Value {
+		if r, ok := rh(c).rule.(*css.ImportRule); ok {
+			return w.mediaList(&r.Media, func(string) { w.cssomChanged() })
+		}
+		return js.Null
+	})
+	ir.Getter("styleSheet", func(c *Call) js.Value {
+		h := rh(c)
+		if r, ok := h.rule.(*css.ImportRule); ok && r.Sheet != nil {
+			return w.sheetObject(r.Sheet, nil, h)
+		}
+		return js.Null
+	})
+	ir.Getter("layerName", func(c *Call) js.Value {
+		if r, ok := rh(c).rule.(*css.ImportRule); ok && r.HasLayer {
+			return Str(strings.Join(r.Layer, "."))
+		}
+		return js.Null
+	})
+	ir.Getter("supportsText", func(c *Call) js.Value {
+		if r, ok := rh(c).rule.(*css.ImportRule); ok && r.SupportsText != "" {
+			return Str(r.SupportsText)
+		}
+		return js.Null
+	})
+	w.DefineClass("CSSFontFaceRule", "CSSRule", nil, 0).Getter("style", styleOf)
+	pr := w.DefineClass("CSSPageRule", "CSSGroupingRule", nil, 0)
+	pr.Getter("style", styleOf)
+	pr.Prop("selectorText", func(c *Call) js.Value {
+		if r, ok := rh(c).rule.(*css.PageRule); ok {
+			return Str(r.Selector)
+		}
+		return Str("")
+	}, func(c *Call, v js.Value) {})
+	kr := w.DefineClass("CSSKeyframesRule", "CSSRule", nil, 0)
+	kfs := func(h *ruleHost) []css.Rule {
+		r, ok := h.rule.(*css.KeyframesRule)
+		if !ok {
+			return nil
+		}
+		out := make([]css.Rule, len(r.Keyframes))
+		for i, k := range r.Keyframes {
+			out[i] = k
+		}
+		return out
+	}
+	kr.Prop("name", func(c *Call) js.Value {
+		if r, ok := rh(c).rule.(*css.KeyframesRule); ok {
+			return Str(r.Name)
+		}
+		return Str("")
+	}, func(c *Call, v js.Value) {
+		if r, ok := rh(c).rule.(*css.KeyframesRule); ok {
+			r.Name = w.toStr(v)
+			w.cssomChanged()
+		}
+	})
+	kr.Getter("cssRules", func(c *Call) js.Value {
+		h := rh(c)
+		return w.ruleList(h.sheet, h, func() []css.Rule { return kfs(h) })
+	})
+	kr.Getter("length", func(c *Call) js.Value { return Int(len(kfs(rh(c)))) })
+	kr.Method("findRule", 1, func(c *Call) js.Value {
+		h := rh(c)
+		key := normalizeKeyText(c.Str(0))
+		l := kfs(h)
+		for i := len(l) - 1; i >= 0; i-- {
+			if normalizeKeyText(l[i].(*css.Keyframe).KeyText) == key {
+				return w.ruleObject(l[i], h.sheet, h)
+			}
+		}
+		return js.Null
+	})
+	kr.Method("appendRule", 1, func(c *Call) js.Value {
+		c.Need(1)
+		h := rh(c)
+		r, ok := h.rule.(*css.KeyframesRule)
+		if !ok {
+			return js.Undefined
+		}
+		nr, ok := css.ParseRule("@keyframes x { "+c.Str(0)+" }", nil)
+		if ok {
+			if nk, ok := nr.(*css.KeyframesRule); ok && len(nk.Keyframes) == 1 {
+				r.Keyframes = append(r.Keyframes, nk.Keyframes[0])
+				w.cssomChanged()
+			}
+		}
+		return js.Undefined
+	})
+	kr.Method("deleteRule", 1, func(c *Call) js.Value {
+		c.Need(1)
+		h := rh(c)
+		r, ok := h.rule.(*css.KeyframesRule)
+		if !ok {
+			return js.Undefined
+		}
+		key := normalizeKeyText(c.Str(0))
+		for i := len(r.Keyframes) - 1; i >= 0; i-- {
+			if normalizeKeyText(r.Keyframes[i].KeyText) == key {
+				r.Keyframes = append(r.Keyframes[:i], r.Keyframes[i+1:]...)
+				w.cssomChanged()
+				break
+			}
+		}
+		return js.Undefined
+	})
+	kf := w.DefineClass("CSSKeyframeRule", "CSSRule", nil, 0)
+	kf.Prop("keyText", func(c *Call) js.Value {
+		if r, ok := rh(c).rule.(*css.Keyframe); ok {
+			return Str(r.KeyText)
+		}
+		return Str("")
+	}, func(c *Call, v js.Value) {
+		h := rh(c)
+		if r, ok := h.rule.(*css.Keyframe); ok {
+			h.replaceKeyframe(w.toStr(v), declsText(r.Decls))
+		}
+	})
+	kf.Getter("style", styleOf)
+	nr := w.DefineClass("CSSNamespaceRule", "CSSRule", nil, 0)
+	nr.Getter("namespaceURI", func(c *Call) js.Value {
+		if r, ok := rh(c).rule.(*css.NamespaceRule); ok {
+			return Str(r.URI)
+		}
+		return Str("")
+	})
+	nr.Getter("prefix", func(c *Call) js.Value {
+		if r, ok := rh(c).rule.(*css.NamespaceRule); ok {
+			return Str(r.Prefix)
+		}
+		return Str("")
+	})
+
+	// MediaList
+	ml := w.DefineClass("MediaList", "", nil, 0)
+	mlh := func(c *Call) *mediaListHost { return HostAs[*mediaListHost](c) }
+	ml.Prop("mediaText", func(c *Call) js.Value { return Str(mlh(c).list.String()) }, func(c *Call, v js.Value) {
+		h := mlh(c)
+		s := ""
+		if !v.IsNull() {
+			s = w.toStr(v)
+		}
+		*h.list = css.ParseMediaQueryList(s)
+		h.changed(h.list.String())
+	})
+	ml.Getter("length", func(c *Call) js.Value { return Int(len(*mlh(c).list)) })
+	ml.Method("item", 1, func(c *Call) js.Value {
+		h := mlh(c)
+		i := int(c.ULong(0))
+		if i >= len(*h.list) {
+			return js.Null
+		}
+		return Str(css.MediaQueryList{(*h.list)[i]}.String())
+	})
+	ml.Method("appendMedium", 1, func(c *Call) js.Value {
+		c.Need(1)
+		h := mlh(c)
+		m := css.ParseMediaQueryList(c.Str(0))
+		if len(m) != 1 {
+			return js.Undefined
+		}
+		ms := m.String()
+		for _, q := range *h.list {
+			if (css.MediaQueryList{q}).String() == ms {
+				return js.Undefined
+			}
+		}
+		*h.list = append(*h.list, m[0])
+		h.changed(h.list.String())
+		return js.Undefined
+	})
+	ml.Method("deleteMedium", 1, func(c *Call) js.Value {
+		c.Need(1)
+		h := mlh(c)
+		ms := css.ParseMediaQueryList(c.Str(0)).String()
+		out := (*h.list)[:0]
+		found := false
+		for _, q := range *h.list {
+			if (css.MediaQueryList{q}).String() == ms {
+				found = true
+				continue
+			}
+			out = append(out, q)
+		}
+		if !found {
+			c.DOMError("NotFoundError", "Failed to delete '"+c.Str(0)+"'.")
+		}
+		*h.list = out
+		h.changed(h.list.String())
+		return js.Undefined
+	})
+	ml.Method("toString", 0, func(c *Call) js.Value { return Str(mlh(c).list.String()) })
+	w.copyArrayMethods(ml)
+}
+
+func normalizeKeyText(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	switch s {
+	case "from":
+		return "0%"
+	case "to":
+		return "100%"
+	}
+	return s
+}
+
+type mediaListHost struct {
+	list    *css.MediaQueryList
+	changed func(text string)
+}
+
+func (w *Window) mediaList(l *css.MediaQueryList, changed func(string)) js.Value {
+	h := &mediaListHost{list: l, changed: changed}
+	return w.NewList(w.classes["MediaList"], h, &ListHooks{
+		Length: func() int { return len(*l) },
+		Item: func(i int) js.Value {
+			if i < 0 || i >= len(*l) {
+				return js.Undefined
+			}
+			return Str(css.MediaQueryList{(*l)[i]}.String())
+		},
+	}).Value()
+}
+
+func (w *Window) cachedSheetRules(h *sheetHost) js.Value {
+	if h.rulesObj == nil {
+		h.rulesObj = w.ruleList(h, nil, func() []css.Rule { return h.sheet.Rules }).Object()
+	}
+	return h.rulesObj.Value()
+}
+
+func (w *Window) cachedRuleList(h *ruleHost) js.Value {
+	if h.rulesObj == nil {
+		h.rulesObj = w.ruleList(h.sheet, h, func() []css.Rule {
+			if l := childRules(h.rule); l != nil {
+				return *l
+			}
+			return nil
+		}).Object()
+	}
+	return h.rulesObj.Value()
+}
+
+// mediaEnv returns the media environment for matchMedia and rules.
+func (w *Window) mediaEnv() *css.MediaEnv {
+	vw, vh := w.host.Viewport()
+	sw, sh := float64(w.opts.ScreenWidth), float64(w.opts.ScreenHeight)
+	if sw <= 0 || sh <= 0 {
+		sw, sh = 1920, 1080
+	}
+	return &css.MediaEnv{Width: vw, Height: vh, DPR: w.dpr(), ScreenWidth: sw, ScreenHeight: sh}
+}
+
+// ---------------------------------------------------------------------------
+// matchMedia
+
+type mediaQueryList struct {
+	Target
+	query   string
+	list    css.MediaQueryList
+	matches bool
+}
+
+func (w *Window) installMatchMedia() {
+	mq := w.DefineClass("MediaQueryList", "EventTarget", nil, 0)
+	mh := func(c *Call) *mediaQueryList { return HostAs[*mediaQueryList](c) }
+	mq.Getter("media", func(c *Call) js.Value { return Str(mh(c).list.String()) })
+	mq.Getter("matches", func(c *Call) js.Value {
+		m := mh(c)
+		return Bool(m.list.Matches(w.mediaEnv()))
+	})
+	mq.Method("addListener", 1, func(c *Call) js.Value {
+		if fn := c.Arg(0); fn.IsCallable() {
+			m := mh(c)
+			m.Listeners().Add(&dom.Listener{Type: "change", Callback: fn.Object()})
+		}
+		return js.Undefined
+	})
+	mq.Method("removeListener", 1, func(c *Call) js.Value {
+		if fn := c.Arg(0); fn.IsCallable() {
+			m := mh(c)
+			m.Listeners().Remove("change", fn.Object(), false)
+		}
+		return js.Undefined
+	})
+	mq.Handlers("change")
+	w.classes["Window"].Method("matchMedia", 1, func(c *Call) js.Value {
+		c.Need(1)
+		q := c.Str(0)
+		m := &mediaQueryList{query: q, list: css.ParseMediaQueryList(q)}
+		m.matches = m.list.Matches(w.mediaEnv())
+		o := w.rt.NewHostObject(mq.JS, m)
+		m.SetJSObject(o)
+		if len(w.mediaLists) < 10000 {
+			w.mediaLists = append(w.mediaLists, m)
+		}
+		return o.Value()
+	})
+}
+
+// EvaluateMediaQueries re-evaluates matchMedia() lists (call after a
+// viewport or DPR change, e.g. at each rendering update) and fires change
+// events for lists whose result changed.
+func (w *Window) EvaluateMediaQueries() {
+	env := w.mediaEnv()
+	for _, m := range w.mediaLists {
+		now := m.list.Matches(env)
+		if now == m.matches {
+			continue
+		}
+		m.matches = now
+		if m.Listeners().Len() == 0 && m.handlers == nil {
+			continue
+		}
+		w.FireEventData(m, "change", "MediaQueryListEvent", false, false, &EventData{Media: m.list.String(), Matches: now})
+	}
+}
+
+// lenHost is the host of simple list objects exposing a length.
+type lenHost struct{ n func() int }

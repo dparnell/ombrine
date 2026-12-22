@@ -1,0 +1,953 @@
+package webapi
+
+import (
+	"math"
+	"strconv"
+	"strings"
+
+	"browser/css"
+	"browser/dom"
+	"browser/html"
+	"browser/internal/geom"
+	"browser/js"
+	"browser/svg"
+)
+
+func (w *Window) installElement() {
+	e := w.DefineClass("Element", "Node", nil, 0)
+	el := func(c *Call) *dom.Node {
+		n := c.Node()
+		if n.Type != dom.ElementNode {
+			c.TypeError("Illegal invocation")
+		}
+		return n
+	}
+	e.Getter("namespaceURI", func(c *Call) js.Value { n := el(c); return StrOrNull(n.Namespace, n.Namespace != "") })
+	e.Getter("prefix", func(c *Call) js.Value { n := el(c); return StrOrNull(n.Prefix, n.Prefix != "") })
+	e.Getter("localName", func(c *Call) js.Value { return Str(el(c).LocalName) })
+	e.Getter("tagName", func(c *Call) js.Value { return Str(el(c).TagName()) })
+	e.Prop("id", func(c *Call) js.Value { return Str(el(c).ID()) }, func(c *Call, v js.Value) { el(c).SetAttribute("id", w.toStr(v)) })
+	e.Prop("className", func(c *Call) js.Value { return Str(el(c).GetAttr("class")) },
+		func(c *Call, v js.Value) { el(c).SetAttribute("class", w.toStr(v)) })
+	e.Prop("classList", func(c *Call) js.Value { return w.tokenList(el(c), "class") },
+		func(c *Call, v js.Value) { el(c).SetAttribute("class", w.toStr(v)) })
+	e.Prop("slot", func(c *Call) js.Value { return Str(el(c).GetAttr("slot")) },
+		func(c *Call, v js.Value) { el(c).SetAttribute("slot", w.toStr(v)) })
+	e.Method("hasAttributes", 0, func(c *Call) js.Value { return Bool(el(c).HasAttributes()) })
+	e.Getter("attributes", func(c *Call) js.Value { return w.attributes(el(c)) })
+	e.Method("getAttributeNames", 0, func(c *Call) js.Value { return w.StrArray(el(c).GetAttributeNames()) })
+	e.Method("getAttribute", 1, func(c *Call) js.Value {
+		c.Need(1)
+		v, ok := el(c).GetAttribute(c.Str(0))
+		return StrOrNull(v, ok)
+	})
+	e.Method("getAttributeNS", 2, func(c *Call) js.Value {
+		c.Need(2)
+		ns, _ := c.NullableStr(0)
+		v, ok := el(c).GetAttributeNS(ns, c.Str(1))
+		return StrOrNull(v, ok)
+	})
+	e.Method("setAttribute", 2, func(c *Call) js.Value {
+		c.Need(2)
+		c.Check(el(c).SetAttributeChecked(c.Str(0), c.Str(1)))
+		return js.Undefined
+	})
+	e.Method("setAttributeNS", 3, func(c *Call) js.Value {
+		c.Need(3)
+		ns, _ := c.NullableStr(0)
+		c.Check(el(c).SetAttributeNS(ns, c.Str(1), c.Str(2)))
+		return js.Undefined
+	})
+	e.Method("removeAttribute", 1, func(c *Call) js.Value { c.Need(1); el(c).RemoveAttribute(c.Str(0)); return js.Undefined })
+	e.Method("removeAttributeNS", 2, func(c *Call) js.Value {
+		c.Need(2)
+		ns, _ := c.NullableStr(0)
+		el(c).RemoveAttributeNS(ns, c.Str(1))
+		return js.Undefined
+	})
+	e.Method("toggleAttribute", 1, func(c *Call) js.Value {
+		c.Need(1)
+		var force *bool
+		if c.Has(1) {
+			b := c.Bool(1)
+			force = &b
+		}
+		r, err := el(c).ToggleAttribute(c.Str(0), force)
+		c.Check(err)
+		return Bool(r)
+	})
+	e.Method("hasAttribute", 1, func(c *Call) js.Value { c.Need(1); return Bool(el(c).HasAttribute(c.Str(0))) })
+	e.Method("hasAttributeNS", 2, func(c *Call) js.Value {
+		c.Need(2)
+		ns, _ := c.NullableStr(0)
+		return Bool(el(c).HasAttributeNS(ns, c.Str(1)))
+	})
+	e.Method("getAttributeNode", 1, func(c *Call) js.Value {
+		n := el(c)
+		name := lowerIfHTML(n, c.Str(0))
+		for _, a := range n.Attrs {
+			if a.QualifiedName() == name {
+				return w.attrObject(n, a)
+			}
+		}
+		return js.Null
+	})
+	e.Method("getAttributeNodeNS", 2, func(c *Call) js.Value {
+		n := el(c)
+		ns, _ := c.NullableStr(0)
+		local := c.Str(1)
+		for _, a := range n.Attrs {
+			if a.Namespace == ns && a.Name == local {
+				return w.attrObject(n, a)
+			}
+		}
+		return js.Null
+	})
+	e.Method("setAttributeNode", 1, func(c *Call) js.Value { return w.setAttrNode(c, el(c)) })
+	e.Method("setAttributeNodeNS", 1, func(c *Call) js.Value { return w.setAttrNode(c, el(c)) })
+	e.Method("removeAttributeNode", 1, func(c *Call) js.Value {
+		n := el(c)
+		h, ok := ArgHost[*attrHost](c, 0)
+		if !ok {
+			c.TypeError("parameter 1 is not of type 'Attr'.")
+		}
+		h.get()
+		if h.el != n {
+			c.DOMError("NotFoundError", "The attribute is not owned by this element.")
+		}
+		n.RemoveAttributeNS(h.ns, h.local)
+		h.el = nil
+		return c.Arg(0)
+	})
+	e.Getter("shadowRoot", func(c *Call) js.Value { return js.Null })
+	e.Getter("assignedSlot", func(c *Call) js.Value { return js.Null })
+	e.Method("closest", 1, func(c *Call) js.Value {
+		c.Need(1)
+		r, err := el(c).Closest(c.Str(0))
+		c.Check(err)
+		return w.Wrap(r)
+	})
+	matches := func(c *Call) js.Value {
+		c.Need(1)
+		r, err := el(c).Matches(c.Str(0))
+		c.Check(err)
+		return Bool(r)
+	}
+	e.Method("matches", 1, matches)
+	e.Method("webkitMatchesSelector", 1, matches)
+	e.Method("insertAdjacentElement", 2, func(c *Call) js.Value {
+		c.Need(2)
+		node := c.ElementArg(1)
+		ok, err := el(c).InsertAdjacent(c.Str(0), node)
+		c.Check(err)
+		if !ok {
+			return js.Null
+		}
+		return c.Arg(1)
+	})
+	e.Method("insertAdjacentText", 2, func(c *Call) js.Value {
+		c.Need(2)
+		n := el(c)
+		t := n.OwnerDocument.CreateTextNode(c.Str(1))
+		_, err := n.InsertAdjacent(c.Str(0), t)
+		c.Check(err)
+		return js.Undefined
+	})
+	e.Method("insertAdjacentHTML", 2, func(c *Call) js.Value {
+		c.Need(2)
+		c.Check(html.InsertAdjacentHTML(el(c), c.Str(0), c.Str(1)))
+		return js.Undefined
+	})
+	e.Prop("innerHTML", func(c *Call) js.Value { return Str(w.serializeChildren(el(c))) }, func(c *Call, v js.Value) {
+		s := ""
+		if !v.IsNull() {
+			s = w.toStr(v)
+		}
+		n := el(c)
+		if n.OwnerDocument != nil && !n.OwnerDocument.IsHTML {
+			c.Check(w.setInnerXML(n, s))
+			return
+		}
+		c.Check(html.SetInnerHTML(n, s))
+	})
+	e.Prop("outerHTML", func(c *Call) js.Value { return Str(w.serializeNode(el(c))) }, func(c *Call, v js.Value) {
+		s := ""
+		if !v.IsNull() {
+			s = w.toStr(v)
+		}
+		c.Check(html.SetOuterHTML(el(c), s))
+	})
+	e.Method("getClientRects", 0, func(c *Call) js.Value {
+		var vals []js.Value
+		for _, r := range w.clientRects(el(c)) {
+			vals = append(vals, w.newDOMRect(r, true))
+		}
+		return w.newRectList(vals)
+	})
+	e.Method("getBoundingClientRect", 0, func(c *Call) js.Value {
+		r, _ := w.clientRect(el(c))
+		return w.newDOMRect(r, true)
+	})
+	e.Method("scrollIntoView", 0, func(c *Call) js.Value {
+		w.scrollIntoView(el(c), c.Arg(0))
+		return js.Undefined
+	})
+	e.Method("scrollIntoViewIfNeeded", 0, func(c *Call) js.Value {
+		w.scrollIntoView(el(c), js.Undefined)
+		return js.Undefined
+	})
+	scrollTo := func(c *Call, rel bool) {
+		n := el(c)
+		x, y := w.elementScroll(n)
+		nx, ny := x, y
+		if o := c.Arg(0).Object(); o != nil {
+			if v := c.Get(o, "left"); !v.IsUndefined() {
+				nx = w.toNum(v)
+				if rel {
+					nx += x
+				}
+			}
+			if v := c.Get(o, "top"); !v.IsUndefined() {
+				ny = w.toNum(v)
+				if rel {
+					ny += y
+				}
+			}
+		} else if len(c.Args) >= 2 {
+			nx, ny = c.Num(0), c.Num(1)
+			if rel {
+				nx, ny = nx+x, ny+y
+			}
+		}
+		w.setElementScroll(n, finiteOr(nx, x), finiteOr(ny, y))
+	}
+	e.Method("scroll", 0, func(c *Call) js.Value { scrollTo(c, false); return js.Undefined })
+	e.Method("scrollTo", 0, func(c *Call) js.Value { scrollTo(c, false); return js.Undefined })
+	e.Method("scrollBy", 0, func(c *Call) js.Value { scrollTo(c, true); return js.Undefined })
+	e.Prop("scrollTop", func(c *Call) js.Value { _, y := w.elementScroll(el(c)); return Num(y) }, func(c *Call, v js.Value) {
+		n := el(c)
+		x, _ := w.elementScroll(n)
+		w.setElementScroll(n, x, finiteOr(w.toNum(v), 0))
+	})
+	e.Prop("scrollLeft", func(c *Call) js.Value { x, _ := w.elementScroll(el(c)); return Num(x) }, func(c *Call, v js.Value) {
+		n := el(c)
+		_, y := w.elementScroll(n)
+		w.setElementScroll(n, finiteOr(w.toNum(v), 0), y)
+	})
+	e.Getter("scrollWidth", func(c *Call) js.Value { sw, _, _, _ := w.scrollInfo(el(c)); return Num(math.Round(sw)) })
+	e.Getter("scrollHeight", func(c *Call) js.Value { _, sh, _, _ := w.scrollInfo(el(c)); return Num(math.Round(sh)) })
+	e.Getter("clientWidth", func(c *Call) js.Value { _, _, cw, _ := w.scrollInfo(el(c)); return Num(math.Round(cw)) })
+	e.Getter("clientHeight", func(c *Call) js.Value { _, _, _, ch := w.scrollInfo(el(c)); return Num(math.Round(ch)) })
+	e.Getter("clientTop", func(c *Call) js.Value { return Num(w.borderWidth(el(c), "border-top-width")) })
+	e.Getter("clientLeft", func(c *Call) js.Value { return Num(w.borderWidth(el(c), "border-left-width")) })
+	e.Method("checkVisibility", 0, func(c *Call) js.Value {
+		_, ok := w.clientRect(el(c))
+		return Bool(ok)
+	})
+	e.Method("requestFullscreen", 0, func(c *Call) js.Value {
+		return w.RejectedPromise(DOMErr("NotSupportedError", "Fullscreen is not supported."))
+	})
+	e.Method("setPointerCapture", 1, func(c *Call) js.Value { return js.Undefined })
+	e.Method("releasePointerCapture", 1, func(c *Call) js.Value { return js.Undefined })
+	e.Method("hasPointerCapture", 1, func(c *Call) js.Value { return Bool(false) })
+	e.Method("getAnimations", 0, func(c *Call) js.Value { return w.NewArray() })
+	e.Method("animate", 1, func(c *Call) js.Value { return w.stubAnimation() })
+	e.Method("computedStyleMap", 0, func(c *Call) js.Value {
+		c.DOMError("NotSupportedError", "CSS Typed OM is not supported.")
+		return js.Undefined
+	})
+	w.parentNodeMixin(e)
+	w.childNodeMixin(e)
+	w.nonDocTypeChildMixin(e)
+
+	w.installHTMLElement()
+	w.installSVGElement()
+	w.DefineClass("MathMLElement", "Element", nil, 0)
+	w.inlineStyleMixin(w.classes["MathMLElement"])
+}
+
+func finiteOr(f, def float64) float64 {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return def
+	}
+	return f
+}
+
+// ---------------------------------------------------------------------------
+// HTMLElement
+
+func (w *Window) installHTMLElement() {
+	he := w.DefineClass("HTMLElement", "Element", nil, 0)
+	el := func(c *Call) *dom.Node { return c.Node() }
+	he.Reflect("title", "lang", "accessKey=accesskey", "nonce", "autofocus:bool", "inert:bool",
+		"dir:enum:ltr|rtl|auto::", "translate=translate:enum:yes|no:yes:yes",
+		"autocapitalize", "enterKeyHint=enterkeyhint", "inputMode=inputmode", "popover:nenum:auto|manual|hint::manual")
+	// translate is a boolean IDL attribute backed by an enumerated attribute.
+	he.Prop("translate", func(c *Call) js.Value {
+		for n := el(c); n != nil; n = n.ParentElement() {
+			if v, ok := n.GetAttribute("translate"); ok {
+				switch strings.ToLower(v) {
+				case "", "yes":
+					return Bool(true)
+				case "no":
+					return Bool(false)
+				}
+			}
+		}
+		return Bool(true)
+	}, func(c *Call, v js.Value) {
+		if c.RT.ToBoolean(v) {
+			el(c).SetAttribute("translate", "yes")
+		} else {
+			el(c).SetAttribute("translate", "no")
+		}
+	})
+	he.Prop("hidden", func(c *Call) js.Value {
+		v, ok := el(c).GetAttribute("hidden")
+		if !ok {
+			return Bool(false)
+		}
+		if strings.EqualFold(v, "until-found") {
+			return Str("until-found")
+		}
+		return Bool(true)
+	}, func(c *Call, v js.Value) {
+		if v.IsString() && strings.EqualFold(v.StringValue(), "until-found") {
+			el(c).SetAttribute("hidden", "until-found")
+			return
+		}
+		el(c).SetBoolAttr("hidden", c.RT.ToBoolean(v))
+	})
+	he.Prop("draggable", func(c *Call) js.Value {
+		n := el(c)
+		v, ok := n.GetAttribute("draggable")
+		if ok {
+			switch strings.ToLower(v) {
+			case "true":
+				return Bool(true)
+			case "false":
+				return Bool(false)
+			}
+		}
+		return Bool(n.LocalName == "img" || (n.LocalName == "a" && n.HasAttribute("href")))
+	}, func(c *Call, v js.Value) {
+		el(c).SetAttribute("draggable", strconv.FormatBool(c.RT.ToBoolean(v)))
+	})
+	he.Prop("spellcheck", func(c *Call) js.Value {
+		for n := el(c); n != nil; n = n.ParentElement() {
+			if v, ok := n.GetAttribute("spellcheck"); ok {
+				switch strings.ToLower(v) {
+				case "", "true":
+					return Bool(true)
+				case "false":
+					return Bool(false)
+				}
+			}
+		}
+		return Bool(true)
+	}, func(c *Call, v js.Value) {
+		el(c).SetAttribute("spellcheck", strconv.FormatBool(c.RT.ToBoolean(v)))
+	})
+	he.Getter("accessKeyLabel", func(c *Call) js.Value { return Str("") })
+	he.Prop("contentEditable", func(c *Call) js.Value {
+		v, ok := el(c).GetAttribute("contenteditable")
+		if !ok {
+			return Str("inherit")
+		}
+		switch strings.ToLower(v) {
+		case "", "true":
+			return Str("true")
+		case "false":
+			return Str("false")
+		case "plaintext-only":
+			return Str("plaintext-only")
+		}
+		return Str("inherit")
+	}, func(c *Call, v js.Value) {
+		s := strings.ToLower(w.toStr(v))
+		switch s {
+		case "inherit":
+			el(c).RemoveAttribute("contenteditable")
+		case "true", "false", "plaintext-only":
+			el(c).SetAttribute("contenteditable", s)
+		default:
+			c.DOMError("SyntaxError", "The value provided ('"+s+"') is not one of 'true', 'false', 'plaintext-only', or 'inherit'.")
+		}
+	})
+	he.Getter("isContentEditable", func(c *Call) js.Value { return Bool(el(c).IsContentEditable()) })
+	he.Prop("innerText", func(c *Call) js.Value { return Str(w.innerText(el(c))) }, func(c *Call, v js.Value) {
+		s := ""
+		if !v.IsNull() {
+			s = w.toStr(v)
+		}
+		w.setInnerText(el(c), s)
+	})
+	he.Prop("outerText", func(c *Call) js.Value { return Str(w.innerText(el(c))) }, func(c *Call, v js.Value) {
+		n := el(c)
+		if n.Parent == nil {
+			c.DOMError("NoModificationAllowedError", "The element has no parent.")
+		}
+		t := n.OwnerDocument.CreateTextNode(w.toStr(v))
+		c.Check(n.Parent.ReplaceChild(t, n))
+	})
+	he.Method("click", 0, func(c *Call) js.Value { w.Click(el(c), false); return js.Undefined })
+	w.focusMixin(he)
+	he.Getter("offsetParent", func(c *Call) js.Value { p, _ := w.offset(el(c)); return w.Wrap(p) })
+	he.Getter("offsetTop", func(c *Call) js.Value { _, r := w.offset(el(c)); return Num(math.Round(r.Min.Y)) })
+	he.Getter("offsetLeft", func(c *Call) js.Value { _, r := w.offset(el(c)); return Num(math.Round(r.Min.X)) })
+	he.Getter("offsetWidth", func(c *Call) js.Value { _, r := w.offset(el(c)); return Num(math.Round(r.W())) })
+	he.Getter("offsetHeight", func(c *Call) js.Value { _, r := w.offset(el(c)); return Num(math.Round(r.H())) })
+	he.Method("attachInternals", 0, func(c *Call) js.Value {
+		c.DOMError("NotSupportedError", "Custom elements are not supported.")
+		return js.Undefined
+	})
+	he.Method("showPopover", 0, func(c *Call) js.Value { return js.Undefined })
+	he.Method("hidePopover", 0, func(c *Call) js.Value { return js.Undefined })
+	he.Method("togglePopover", 0, func(c *Call) js.Value { return Bool(false) })
+	w.inlineStyleMixin(he)
+	he.Getter("dataset", func(c *Call) js.Value { return w.dataset(el(c)) })
+	he.Handlers(globalHandlerNames...)
+}
+
+// focusMixin adds tabIndex/focus/blur (HTMLOrSVGElement).
+func (w *Window) focusMixin(cl *Class) {
+	cl.Prop("tabIndex", func(c *Call) js.Value { return Int(c.Node().TabIndex()) }, func(c *Call, v js.Value) {
+		c.Node().SetAttribute("tabindex", strconv.Itoa(int(toInt32(w.toNum(v)))))
+	})
+	cl.Method("focus", 0, func(c *Call) js.Value { w.Focus(c.Node()); return js.Undefined })
+	cl.Method("blur", 0, func(c *Call) js.Value { w.Blur(c.Node()); return js.Undefined })
+}
+
+// ---------------------------------------------------------------------------
+// SVGElement
+
+func (w *Window) installSVGElement() {
+	for _, p := range svgClasses {
+		w.DefineClass(p[0], p[1], nil, 0)
+	}
+	se := w.classes["SVGElement"]
+	se.Getter("className", func(c *Call) js.Value { return w.animatedString(c.Node(), "class") })
+	se.Getter("ownerSVGElement", func(c *Call) js.Value {
+		for p := c.Node().ParentElement(); p != nil; p = p.ParentElement() {
+			if p.IsSVG() && p.LocalName == "svg" {
+				return w.Wrap(p)
+			}
+		}
+		return js.Null
+	})
+	se.Getter("viewportElement", func(c *Call) js.Value {
+		for p := c.Node().ParentElement(); p != nil; p = p.ParentElement() {
+			if p.IsSVG() && (p.LocalName == "svg" || p.LocalName == "symbol") {
+				return w.Wrap(p)
+			}
+		}
+		return js.Null
+	})
+	se.Getter("dataset", func(c *Call) js.Value { return w.dataset(c.Node()) })
+	w.focusMixin(se)
+	w.inlineStyleMixin(se)
+	se.Handlers(globalHandlerNames...)
+
+	sg := w.classes["SVGGraphicsElement"]
+	sg.Method("getBBox", 0, func(c *Call) js.Value {
+		r := svg.BBox(c.Node(), w.host.Resolver())
+		return w.newDOMRect(r, false)
+	})
+	matrix := func(m geom.Matrix) js.Value {
+		return w.newDOMMatrix(m)
+	}
+	sg.Method("getCTM", 0, func(c *Call) js.Value { return matrix(svg.CTM(c.Node(), w.host.Resolver())) })
+	sg.Method("getScreenCTM", 0, func(c *Call) js.Value {
+		n := c.Node()
+		vp := geom.Rect{}
+		if root := outerSVG(n); root != nil {
+			vp, _ = w.clientRect(root)
+		}
+		return matrix(svg.ScreenCTM(n, w.host.Resolver(), vp))
+	})
+	sg.Getter("transform", func(c *Call) js.Value { return w.animatedString(c.Node(), "transform") })
+	sgeo := w.classes["SVGGeometryElement"]
+	sgeo.Method("getTotalLength", 0, func(c *Call) js.Value { return Num(svg.TotalLength(c.Node(), w.host.Resolver())) })
+	sgeo.Method("getPointAtLength", 1, func(c *Call) js.Value {
+		p, _ := svg.PointAtLength(c.Node(), w.host.Resolver(), c.Num(0))
+		return w.newDOMPoint(p.X, p.Y)
+	})
+	sgeo.Method("isPointInFill", 1, func(c *Call) js.Value { return Bool(false) })
+	sgeo.Method("isPointInStroke", 1, func(c *Call) js.Value { return Bool(false) })
+	ssvg := w.classes["SVGSVGElement"]
+	ssvg.Method("createSVGPoint", 0, func(c *Call) js.Value { return w.newDOMPoint(0, 0) })
+	ssvg.Method("createSVGMatrix", 0, func(c *Call) js.Value { return w.newDOMMatrix(geom.Identity) })
+	ssvg.Method("getElementById", 1, func(c *Call) js.Value { return w.Wrap(c.Node().GetElementByID(c.Str(0))) })
+	ssvg.Method("suspendRedraw", 1, func(c *Call) js.Value { return Int(0) })
+	ssvg.Method("unsuspendRedraw", 1, func(c *Call) js.Value { return js.Undefined })
+	ssvg.Method("forceRedraw", 0, func(c *Call) js.Value { return js.Undefined })
+	ssvg.Method("pauseAnimations", 0, func(c *Call) js.Value { return js.Undefined })
+	ssvg.Method("unpauseAnimations", 0, func(c *Call) js.Value { return js.Undefined })
+	for _, k := range []string{"width", "height", "x", "y"} {
+		k := k
+		ssvg.Getter(k, func(c *Call) js.Value { return w.animatedLength(c.Node(), k) })
+		w.classes["SVGRectElement"].Getter(k, func(c *Call) js.Value { return w.animatedLength(c.Node(), k) })
+		w.classes["SVGImageElement"].Getter(k, func(c *Call) js.Value { return w.animatedLength(c.Node(), k) })
+		w.classes["SVGUseElement"].Getter(k, func(c *Call) js.Value { return w.animatedLength(c.Node(), k) })
+	}
+	for _, k := range []string{"cx", "cy", "r"} {
+		k := k
+		w.classes["SVGCircleElement"].Getter(k, func(c *Call) js.Value { return w.animatedLength(c.Node(), k) })
+	}
+	for _, k := range []string{"x1", "y1", "x2", "y2"} {
+		k := k
+		w.classes["SVGLineElement"].Getter(k, func(c *Call) js.Value { return w.animatedLength(c.Node(), k) })
+	}
+	for _, cls := range []string{"SVGAElement", "SVGUseElement", "SVGImageElement", "SVGScriptElement", "SVGLinearGradientElement", "SVGRadialGradientElement", "SVGPatternElement", "SVGTextPathElement"} {
+		w.classes[cls].Getter("href", func(c *Call) js.Value {
+			n := c.Node()
+			attr := "href"
+			if !n.HasAttribute("href") && n.HasAttributeNS(dom.NamespaceXLink, "href") {
+				v, _ := n.GetAttributeNS(dom.NamespaceXLink, "href")
+				return w.animatedValue(Str(v))
+			}
+			return w.animatedString(n, attr)
+		})
+	}
+	w.classes["SVGTextContentElement"].Method("getComputedTextLength", 0, func(c *Call) js.Value {
+		return Num(svg.ComputedTextLength(c.Node(), w.host.Resolver(), nil))
+	})
+	w.classes["SVGTextContentElement"].Method("getNumberOfChars", 0, func(c *Call) js.Value {
+		return Int(dom.UTF16Len(c.Node().TextContent()))
+	})
+}
+
+func outerSVG(n *dom.Node) *dom.Node {
+	var root *dom.Node
+	for p := n; p != nil && p.Type == dom.ElementNode; p = p.ParentElement() {
+		if p.IsSVG() && p.LocalName == "svg" {
+			root = p
+		}
+	}
+	return root
+}
+
+// animatedString returns an SVGAnimatedString-like object for attr.
+func (w *Window) animatedString(n *dom.Node, attr string) js.Value {
+	o := w.rt.NewObject()
+	get := w.Func("get baseVal", 0, func(c *Call) js.Value { return Str(n.GetAttr(attr)) })
+	set := w.Func("set baseVal", 1, func(c *Call) js.Value { n.SetAttribute(attr, c.Str(0)); return js.Undefined })
+	o.DefineAccessor("baseVal", get, set, true, true)
+	o.DefineAccessor("animVal", get, nil, true, true)
+	return o.Value()
+}
+
+func (w *Window) animatedValue(v js.Value) js.Value {
+	o := w.rt.NewObject()
+	o.DefineDataProperty("baseVal", v, true, true, true)
+	o.DefineDataProperty("animVal", v, true, true, true)
+	return o.Value()
+}
+
+// animatedLength returns an SVGAnimatedLength-like object.
+func (w *Window) animatedLength(n *dom.Node, attr string) js.Value {
+	mk := func() *js.Object {
+		l := w.rt.NewObject()
+		val := func() float64 {
+			f, _ := parseHTMLFloat(n.GetAttr(attr))
+			return f
+		}
+		l.DefineAccessor("value", w.Func("get value", 0, func(c *Call) js.Value { return Num(val()) }),
+			w.Func("set value", 1, func(c *Call) js.Value { n.SetAttribute(attr, formatJSNumber(c.Num(0))); return js.Undefined }), true, true)
+		l.DefineAccessor("valueAsString", w.Func("get valueAsString", 0, func(c *Call) js.Value { return Str(n.GetAttr(attr)) }),
+			w.Func("set valueAsString", 1, func(c *Call) js.Value { n.SetAttribute(attr, c.Str(0)); return js.Undefined }), true, true)
+		l.DefineAccessor("valueInSpecifiedUnits", w.Func("get", 0, func(c *Call) js.Value { return Num(val()) }), nil, true, true)
+		l.DefineDataProperty("unitType", Int(1), false, true, true)
+		return l
+	}
+	o := w.rt.NewObject()
+	o.DefineDataProperty("baseVal", mk().Value(), false, true, true)
+	o.DefineDataProperty("animVal", mk().Value(), false, true, true)
+	return o.Value()
+}
+
+// ---------------------------------------------------------------------------
+// Focus and click
+
+// Click implements HTMLElement.click() (synthetic click; trusted=false
+// unless called by the engine with trusted=true).
+func (w *Window) Click(n *dom.Node, trusted bool) {
+	if n.IsHTML() && n.CanBeDisabled() && n.IsDisabled() {
+		return
+	}
+	if n.UserData("webapi.clickInProgress") != nil {
+		return
+	}
+	n.SetUserData("webapi.clickInProgress", true)
+	defer n.SetUserData("webapi.clickInProgress", nil)
+	ev := dom.NewEvent("click", true, true)
+	ev.Composed = true
+	ev.Interface = "PointerEvent"
+	ev.TimeStamp = w.nowMS()
+	ev.Detail = &EventData{PointerID: -1, Width: 1, Height: 1}
+	// activation behavior in dom runs only for Interface "MouseEvent"
+	ev.Interface = "MouseEvent"
+	ev.IsTrusted = trusted
+	if trusted {
+		w.DispatchEvent(n, ev)
+		return
+	}
+	dom.Dispatch(n, ev, w.invoke)
+	w.forgetEvent(ev)
+}
+
+// Focus implements element.focus(): focusing steps with blur/focusout and
+// focus/focusin events.
+func (w *Window) Focus(n *dom.Node) {
+	if n == nil || n.OwnerDocument == nil || !n.IsConnected() || !n.IsFocusable() {
+		return
+	}
+	d := n.OwnerDocument
+	old := d.Focused()
+	if old == n {
+		return
+	}
+	if old != nil {
+		w.fireFocus(old, "blur", false, n)
+		w.fireFocus(old, "focusout", true, n)
+	}
+	d.SetFocus(n, false)
+	if fh, ok := w.host.(FocusHandler); ok {
+		fh.FocusChanged(n)
+	}
+	w.fireFocus(n, "focus", false, old)
+	w.fireFocus(n, "focusin", true, old)
+	w.host.RequestRender()
+}
+
+// Blur implements element.blur().
+func (w *Window) Blur(n *dom.Node) {
+	d := n.OwnerDocument
+	if d == nil || d.Focused() != n {
+		return
+	}
+	d.SetFocus(nil, false)
+	if fh, ok := w.host.(FocusHandler); ok {
+		fh.FocusChanged(nil)
+	}
+	w.fireFocus(n, "blur", false, nil)
+	w.fireFocus(n, "focusout", true, nil)
+	w.host.RequestRender()
+}
+
+func (w *Window) fireFocus(n *dom.Node, typ string, bubbles bool, related *dom.Node) {
+	ev := dom.NewEvent(typ, bubbles, false)
+	ev.Interface = "FocusEvent"
+	ev.Composed = true
+	if related != nil {
+		ev.RelatedTarget = related
+	}
+	ev.Detail = &EventData{}
+	w.DispatchEvent(n, ev)
+}
+
+// ---------------------------------------------------------------------------
+// Geometry helpers (layout queries)
+
+func (w *Window) layoutTree() layoutTree {
+	t := w.host.Layout()
+	if t == nil {
+		return nil
+	}
+	return t
+}
+
+// clientRect returns the border box in viewport coordinates.
+func (w *Window) clientRect(n *dom.Node) (geom.Rect, bool) {
+	t := w.layoutTree()
+	if t == nil || n == nil {
+		return geom.Rect{}, false
+	}
+	r, ok := t.BorderBox(n)
+	if !ok {
+		if n.IsSVG() && n.LocalName != "svg" {
+			if root := outerSVG(n); root != nil {
+				if rr, ok := t.BorderBox(root); ok {
+					bb := svg.BBox(n, w.host.Resolver())
+					m := svg.ScreenCTM(n, w.host.Resolver(), rr)
+					sx, sy := w.host.Scroll()
+					return m.TransformRect(bb).Translate(-sx, -sy), true
+				}
+			}
+		}
+		return geom.Rect{}, false
+	}
+	sx, sy := w.host.Scroll()
+	return r.Translate(-sx, -sy), true
+}
+
+func (w *Window) clientRects(n *dom.Node) []geom.Rect {
+	t := w.layoutTree()
+	if t == nil {
+		return nil
+	}
+	sx, sy := w.host.Scroll()
+	rs := t.ClientRects(n)
+	out := make([]geom.Rect, len(rs))
+	for i, r := range rs {
+		out[i] = r.Translate(-sx, -sy)
+	}
+	return out
+}
+
+func (w *Window) offset(n *dom.Node) (*dom.Node, geom.Rect) {
+	t := w.layoutTree()
+	if t == nil {
+		return nil, geom.Rect{}
+	}
+	return t.Offset(n)
+}
+
+func (w *Window) isViewportScroller(n *dom.Node) bool {
+	d := n.OwnerDocument
+	if d == nil || d != w.doc {
+		return false
+	}
+	if n == d.DocumentElement() {
+		return d.Mode != dom.Quirks
+	}
+	if n == d.Body() {
+		return d.Mode == dom.Quirks
+	}
+	return false
+}
+
+func (w *Window) elementScroll(n *dom.Node) (float64, float64) {
+	if w.isViewportScroller(n) {
+		return w.host.Scroll()
+	}
+	t := w.layoutTree()
+	if t == nil {
+		return 0, 0
+	}
+	return t.ScrollPosition(n)
+}
+
+func (w *Window) setElementScroll(n *dom.Node, x, y float64) {
+	if w.isViewportScroller(n) {
+		w.host.ScrollTo(x, y)
+		return
+	}
+	t := w.layoutTree()
+	if t == nil {
+		return
+	}
+	ox, oy := t.ScrollPosition(n)
+	t.SetScroll(n, x, y)
+	nx, ny := t.ScrollPosition(n)
+	if nx != ox || ny != oy {
+		w.host.RequestRender()
+		w.queueScrollEvent(n)
+	}
+}
+
+func (w *Window) scrollInfo(n *dom.Node) (sw, sh, cw, ch float64) {
+	t := w.layoutTree()
+	if t == nil {
+		return
+	}
+	if w.isViewportScroller(n) {
+		sw, sh, _, _ = t.ScrollInfo(nil)
+		vw, vh := w.host.Viewport()
+		return math.Max(sw, vw), math.Max(sh, vh), vw, vh
+	}
+	return t.ScrollInfo(n)
+}
+
+func (w *Window) borderWidth(n *dom.Node, prop string) float64 {
+	r := w.host.Resolver()
+	if r == nil {
+		return 0
+	}
+	if _, ok := w.clientRect(n); !ok {
+		return 0
+	}
+	cs := r.Style(n)
+	if cs == nil {
+		return 0
+	}
+	f, _ := parseHTMLFloat(cs.GetPropertyValue(prop))
+	return math.Round(f)
+}
+
+func (w *Window) scrollIntoView(n *dom.Node, opt js.Value) {
+	r, ok := w.clientRect(n)
+	if !ok {
+		return
+	}
+	alignTop := true
+	if opt.IsBool() {
+		alignTop = opt.BoolValue()
+	} else if o := opt.Object(); o != nil {
+		if b, err := o.Get(w.rt, "block"); err == nil && b.IsString() {
+			switch b.StringValue() {
+			case "end":
+				alignTop = false
+			case "nearest", "center":
+				_, vh := w.host.Viewport()
+				if b.StringValue() == "nearest" && r.Min.Y >= 0 && r.Max.Y <= vh {
+					return
+				}
+			}
+		}
+	}
+	sx, sy := w.host.Scroll()
+	_, vh := w.host.Viewport()
+	ny := sy + r.Min.Y
+	if !alignTop {
+		ny = sy + r.Max.Y - vh
+	}
+	w.host.ScrollTo(sx, math.Max(0, ny))
+}
+
+// ---------------------------------------------------------------------------
+// innerText (approximation from computed style)
+
+func (w *Window) innerText(n *dom.Node) string {
+	r := w.host.Resolver()
+	if r == nil || !n.IsConnected() {
+		return n.TextContent()
+	}
+	if cs := r.Style(n); cs == nil || cs.GetPropertyValue("display") == "none" {
+		return n.TextContent()
+	}
+	var b strings.Builder
+	pendingNL := 0
+	emit := func(s string) {
+		if s == "" {
+			return
+		}
+		if b.Len() > 0 && pendingNL > 0 {
+			b.WriteString(strings.Repeat("\n", pendingNL))
+		}
+		pendingNL = 0
+		b.WriteString(s)
+	}
+	reqNL := func(k int) {
+		if k > pendingNL {
+			pendingNL = k
+		}
+	}
+	lastSpace := true
+	var walk func(x *dom.Node, depth int)
+	walk = func(x *dom.Node, depth int) {
+		if depth > 512 {
+			return
+		}
+		for c := x.FirstChild; c != nil; c = c.NextSibling {
+			switch c.Type {
+			case dom.TextNode, dom.CDATASectionNode:
+				cs := r.Style(c)
+				pre := false
+				if cs != nil {
+					if cs.GetPropertyValue("visibility") == "hidden" {
+						continue
+					}
+					ws := cs.GetPropertyValue("white-space-collapse")
+					pre = ws == "preserve" || ws == "break-spaces" || ws == "preserve-breaks"
+				}
+				if pre {
+					emit(c.Data)
+					lastSpace = strings.HasSuffix(c.Data, " ")
+					continue
+				}
+				var t strings.Builder
+				for _, ch := range c.Data {
+					if ch == ' ' || ch == '\n' || ch == '\t' || ch == '\r' || ch == '\f' {
+						if !lastSpace {
+							t.WriteByte(' ')
+							lastSpace = true
+						}
+						continue
+					}
+					t.WriteRune(ch)
+					lastSpace = false
+				}
+				emit(t.String())
+			case dom.ElementNode:
+				if c.IsHTMLElement("br") {
+					emit("\n")
+					lastSpace = true
+					continue
+				}
+				cs := r.Style(c)
+				if cs == nil {
+					continue
+				}
+				disp := cs.GetPropertyValue("display")
+				if disp == "none" {
+					continue
+				}
+				if c.IsHTML() && (c.LocalName == "script" || c.LocalName == "style" || c.LocalName == "template" || c.LocalName == "noscript") {
+					continue
+				}
+				block := isBlockDisplay(disp)
+				if c.IsHTMLElement("p") {
+					reqNL(2)
+				} else if block {
+					reqNL(1)
+				}
+				if block {
+					lastSpace = true
+				}
+				if disp == "table-cell" && c.PrevSibling != nil {
+					emit("\t")
+				}
+				walk(c, depth+1)
+				if c.IsHTMLElement("p") {
+					reqNL(2)
+				} else if block || disp == "table-row" {
+					reqNL(1)
+					lastSpace = true
+				}
+			}
+		}
+	}
+	walk(n, 0)
+	s := b.String()
+	return strings.Trim(s, " ")
+}
+
+func isBlockDisplay(d string) bool {
+	switch d {
+	case "inline", "inline-block", "inline-flex", "inline-grid", "inline-table", "contents", "table-cell", "ruby", "ruby-text":
+		return false
+	}
+	return d != ""
+}
+
+func (w *Window) setInnerText(n *dom.Node, s string) {
+	doc := n.OwnerDocument
+	frag := doc.CreateDocumentFragment()
+	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	for i, l := range lines {
+		if i > 0 {
+			frag.AppendChild(doc.CreateElement("br"))
+		}
+		if l != "" {
+			frag.AppendChild(doc.CreateTextNode(l))
+		}
+	}
+	n.ReplaceChildren(frag)
+}
+
+// stubAnimation returns a minimal finished Animation object.
+func (w *Window) stubAnimation() js.Value {
+	o := w.rt.NewObject()
+	fin := w.ResolvedPromise(o.Value())
+	o.DefineDataProperty("finished", fin, true, true, true)
+	o.DefineDataProperty("ready", w.ResolvedPromise(o.Value()), true, true, true)
+	o.DefineDataProperty("playState", Str("finished"), true, true, true)
+	o.DefineDataProperty("onfinish", js.Null, true, true, true)
+	for _, m := range []string{"cancel", "finish", "play", "pause", "reverse", "commitStyles", "persist"} {
+		o.DefineDataProperty(m, w.Func(m, 0, func(c *Call) js.Value { return js.Undefined }).Value(), true, true, true)
+	}
+	return o.Value()
+}
+
+var _ = css.Origin(0)

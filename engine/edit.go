@@ -1,0 +1,548 @@
+package engine
+
+import (
+	"strings"
+	"time"
+	"unicode"
+
+	"browser/css"
+	"browser/dom"
+	"browser/gfx/text"
+	"browser/internal/geom"
+	"browser/platform"
+)
+
+// isTextControl reports whether n is an editable single- or multi-line
+// text field.
+func isTextControl(n *dom.Node) bool {
+	if n == nil {
+		return false
+	}
+	if n.IsHTMLElement("textarea") {
+		return true
+	}
+	if !n.IsHTMLElement("input") {
+		return false
+	}
+	switch n.InputType() {
+	case "text", "search", "url", "tel", "email", "password", "number", "":
+		return true
+	}
+	return false
+}
+
+func (ds *docState) syncEdit(n *dom.Node) []rune {
+	in := &ds.in
+	v := n.Value()
+	r := []rune(v)
+	if v != in.editValue {
+		// changed by script: caret to end
+		in.editValue = v
+		in.caret, in.anchor = len(r), len(r)
+	}
+	if in.caret > len(r) {
+		in.caret = len(r)
+	}
+	if in.anchor > len(r) {
+		in.anchor = len(r)
+	}
+	if in.caret < 0 {
+		in.caret = 0
+	}
+	if in.anchor < 0 {
+		in.anchor = 0
+	}
+	return r
+}
+
+func (in *inputState) selection() (int, int) {
+	a, b := in.anchor, in.caret
+	if a > b {
+		a, b = b, a
+	}
+	return a, b
+}
+
+// edit replaces the selection with s after a cancelable beforeinput, then
+// fires input.
+func (ds *docState) edit(n *dom.Node, r []rune, s string, inputType string, delStart, delEnd int) {
+	in := &ds.in
+	if n.IsReadOnly() || n.IsDisabled() {
+		return
+	}
+	if !n.IsHTMLElement("textarea") {
+		s = strings.Map(func(c rune) rune {
+			if c == '\n' || c == '\r' {
+				return -1
+			}
+			return c
+		}, s)
+	}
+	ins := []rune(s)
+	if ml, ok := n.GetAttribute("maxlength"); ok && inputType == "insertText" || ok && inputType == "insertFromPaste" {
+		if m := atoiSafe(ml); m >= 0 {
+			room := m - (len(r) - (delEnd - delStart))
+			if room < 0 {
+				room = 0
+			}
+			if len(ins) > room {
+				ins = ins[:room]
+			}
+		}
+	}
+	bi := dom.NewEvent("beforeinput", true, true)
+	bi.Interface = "InputEvent"
+	bi.Composed = true
+	hasData := strings.HasPrefix(inputType, "insert") && inputType != "insertLineBreak"
+	bi.Detail = &InputDetail{InputType: inputType, Data: string(ins), HasData: hasData}
+	if !ds.dispatch(n, bi) || !ds.current() {
+		return
+	}
+	r = []rune(n.Value())
+	if delEnd > len(r) {
+		delEnd = len(r)
+	}
+	if delStart > delEnd {
+		delStart = delEnd
+	}
+	nv := string(r[:delStart]) + string(ins) + string(r[delEnd:])
+	_ = n.SetValue(nv)
+	nv = n.Value()
+	in.editValue = nv
+	in.caret = delStart + len(ins)
+	if in.caret > len([]rune(nv)) {
+		in.caret = len([]rune(nv))
+	}
+	in.anchor = in.caret
+	in.blinkStart = time.Now()
+	ds.p.dirty = true
+	ie := dom.NewEvent("input", true, false)
+	ie.Interface = "InputEvent"
+	ie.Composed = true
+	ie.Detail = &InputDetail{InputType: inputType, Data: string(ins), HasData: hasData}
+	ds.dispatch(n, ie)
+}
+
+func atoiSafe(s string) int {
+	s = strings.TrimSpace(s)
+	if s == "" || len(s) > 9 {
+		return -1
+	}
+	v := 0
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return -1
+		}
+		v = v*10 + int(c-'0')
+	}
+	return v
+}
+
+func isWordRune(c rune) bool { return unicode.IsLetter(c) || unicode.IsDigit(c) || c == '_' }
+
+func wordLeft(r []rune, i int) int {
+	for i > 0 && !isWordRune(r[i-1]) {
+		i--
+	}
+	for i > 0 && isWordRune(r[i-1]) {
+		i--
+	}
+	return i
+}
+
+func wordRight(r []rune, i int) int {
+	for i < len(r) && !isWordRune(r[i]) {
+		i++
+	}
+	for i < len(r) && isWordRune(r[i]) {
+		i++
+	}
+	return i
+}
+
+func (ds *docState) selectWord() {
+	n := ds.in.editNode
+	if n == nil {
+		return
+	}
+	r := ds.syncEdit(n)
+	i := ds.in.caret
+	a, b := i, i
+	for a > 0 && isWordRune(r[a-1]) {
+		a--
+	}
+	for b < len(r) && isWordRune(r[b]) {
+		b++
+	}
+	ds.in.anchor, ds.in.caret = a, b
+}
+
+func lineStart(r []rune, i int) int {
+	for i > 0 && r[i-1] != '\n' {
+		i--
+	}
+	return i
+}
+
+func lineEnd(r []rune, i int) int {
+	for i < len(r) && r[i] != '\n' {
+		i++
+	}
+	return i
+}
+
+// editKey handles a key in a focused text field; true if consumed.
+func (ds *docState) editKey(n *dom.Node, k platform.KeyEvent, isChar bool) bool {
+	in := &ds.in
+	r := ds.syncEdit(n)
+	s0, s1 := in.selection()
+	shift := k.Mods.Shift()
+	ctrl := k.Mods.Ctrl()
+	move := func(to int) {
+		if to < 0 {
+			to = 0
+		}
+		if to > len(r) {
+			to = len(r)
+		}
+		in.caret = to
+		if !shift {
+			in.anchor = to
+		}
+		in.blinkStart = time.Now()
+		ds.p.dirty = true
+	}
+	multi := n.IsHTMLElement("textarea")
+	if ctrl && !k.Mods.Alt() {
+		switch strings.ToLower(k.Key) {
+		case "a":
+			in.anchor, in.caret = 0, len(r)
+			ds.p.dirty = true
+			return true
+		case "c", "x":
+			if s0 != s1 && n.InputType() != "password" {
+				if cb := ds.p.cfg.Clipboard; cb != nil {
+					_ = cb.WriteClipboard(string(r[s0:s1]))
+				}
+				if strings.ToLower(k.Key) == "x" {
+					ds.edit(n, r, "", "deleteByCut", s0, s1)
+				}
+			}
+			return true
+		case "v":
+			if cb := ds.p.cfg.Clipboard; cb != nil {
+				if t, err := cb.ReadClipboard(); err == nil && t != "" {
+					if len(t) > 1<<20 {
+						t = t[:1<<20]
+					}
+					ds.edit(n, r, t, "insertFromPaste", s0, s1)
+				}
+			}
+			return true
+		case "arrowleft":
+			move(wordLeft(r, in.caret))
+			return true
+		case "arrowright":
+			move(wordRight(r, in.caret))
+			return true
+		case "backspace":
+			if s0 == s1 {
+				s0 = wordLeft(r, s1)
+			}
+			ds.edit(n, r, "", "deleteWordBackward", s0, s1)
+			return true
+		case "home":
+			move(0)
+			return true
+		case "end":
+			move(len(r))
+			return true
+		}
+		return false
+	}
+	switch k.Key {
+	case "Backspace":
+		if s0 == s1 {
+			if s0 == 0 {
+				return true
+			}
+			s0--
+		}
+		ds.edit(n, r, "", "deleteContentBackward", s0, s1)
+		return true
+	case "Delete":
+		if s0 == s1 {
+			if s1 >= len(r) {
+				return true
+			}
+			s1++
+		}
+		ds.edit(n, r, "", "deleteContentForward", s0, s1)
+		return true
+	case "ArrowLeft":
+		if s0 != s1 && !shift {
+			move(s0)
+		} else {
+			move(in.caret - 1)
+		}
+		return true
+	case "ArrowRight":
+		if s0 != s1 && !shift {
+			move(s1)
+		} else {
+			move(in.caret + 1)
+		}
+		return true
+	case "Home":
+		if multi {
+			move(lineStart(r, in.caret))
+		} else {
+			move(0)
+		}
+		return true
+	case "End":
+		if multi {
+			move(lineEnd(r, in.caret))
+		} else {
+			move(len(r))
+		}
+		return true
+	case "ArrowUp", "ArrowDown":
+		if !multi {
+			return false
+		}
+		ls := lineStart(r, in.caret)
+		col := in.caret - ls
+		if k.Key == "ArrowUp" {
+			if ls == 0 {
+				move(0)
+				return true
+			}
+			pls := lineStart(r, ls-1)
+			move(min(pls+col, ls-1))
+		} else {
+			le := lineEnd(r, in.caret)
+			if le >= len(r) {
+				move(len(r))
+				return true
+			}
+			nle := lineEnd(r, le+1)
+			move(min(le+1+col, nle))
+		}
+		return true
+	case "Enter":
+		if multi {
+			ds.edit(n, r, "\n", "insertLineBreak", s0, s1)
+			return true
+		}
+		ds.implicitSubmit(n)
+		return true
+	case "Tab", "Escape", "PageUp", "PageDown":
+		return false
+	}
+	if isChar {
+		ds.edit(n, r, k.Text, "insertText", s0, s1)
+		return true
+	}
+	return false
+}
+
+// ---------------------------------------------------------------------------
+// Geometry of text fields (caret painting and click-to-caret)
+
+type fieldGeom struct {
+	content geom.Rect // document coords
+	face    text.Face
+	size    float64
+	asc     float64
+	desc    float64
+	lineH   float64
+	opts    text.ShapeOptions
+	align   css.TextAlign
+	cs      *css.ComputedStyle
+}
+
+func (ds *docState) fieldGeometry(n *dom.Node) (fieldGeom, bool) {
+	var g fieldGeom
+	t := ds.layoutTree()
+	if t == nil {
+		return g, false
+	}
+	bb, ok := t.BorderBox(n)
+	if !ok {
+		return g, false
+	}
+	cs := ds.res.Style(n)
+	if cs == nil {
+		return g, false
+	}
+	w := bb.W()
+	g.content = bb.Inset(
+		cs.BorderTopWidth+cs.PaddingTop.ResolvePx(w),
+		cs.BorderRightWidth+cs.PaddingRight.ResolvePx(w),
+		cs.BorderBottomWidth+cs.PaddingBottom.ResolvePx(w),
+		cs.BorderLeftWidth+cs.PaddingLeft.ResolvePx(w))
+	st := text.StyleNormal
+	switch cs.FontStyle.Kind {
+	case css.FontStyleKindItalic:
+		st = text.StyleItalic
+	case css.FontStyleKindOblique:
+		st = text.StyleOblique
+	}
+	g.face = ds.p.fonts.Match(cs.FontFamily, int(cs.FontWeight), st, int(cs.FontStretch))
+	if g.face == nil {
+		return g, false
+	}
+	g.size = cs.FontSize
+	if g.size <= 0 {
+		g.size = 13
+	}
+	m := text.MetricsAt(g.face, g.size)
+	g.asc, g.desc = m.Ascent, m.Descent
+	g.lineH = (m.Ascent + m.Descent + m.LineGap)
+	if cs.LineHeight.Kind != css.LineHeightNormal {
+		if v := cs.LineHeight.Px(g.size); v > 0 {
+			g.lineH = v
+		}
+	}
+	g.align = cs.TextAlign
+	g.cs = cs
+	return g, true
+}
+
+func (g *fieldGeom) measure(s string) float64 {
+	if s == "" {
+		return 0
+	}
+	return text.Measure(g.face, g.size, s, g.opts)
+}
+
+func displayRunes(n *dom.Node, r []rune) []rune {
+	if n.IsHTMLElement("input") && n.InputType() == "password" {
+		out := make([]rune, len(r))
+		for i := range out {
+			out[i] = '\u25cf'
+		}
+		return out
+	}
+	return r
+}
+
+// caretRect returns the caret rectangle (document coords) for rune index i.
+func (ds *docState) caretRect(n *dom.Node, g fieldGeom, r []rune, i int) geom.Rect {
+	r = displayRunes(n, r)
+	if i > len(r) {
+		i = len(r)
+	}
+	if n.IsHTMLElement("textarea") {
+		lines := wrapLines(&g, r)
+		y := g.content.Min.Y
+		for li, ln := range lines {
+			if i >= ln[0] && i <= ln[1] {
+				if i == ln[1] && li+1 < len(lines) && lines[li+1][0] == i {
+					y += g.lineH
+					continue
+				}
+				x := g.content.Min.X + g.measure(string(r[ln[0]:i]))
+				top := y + (g.lineH-(g.asc+g.desc))/2
+				return geom.RectXYWH(x, top, 1, g.asc+g.desc)
+			}
+			y += g.lineH
+		}
+	}
+	x := g.content.Min.X
+	full := g.measure(string(r))
+	switch g.align {
+	case css.TextAlignCenter:
+		x += (g.content.W() - full) / 2
+	case css.TextAlignRight, css.TextAlignEnd:
+		x += g.content.W() - full
+	}
+	x += g.measure(string(r[:i]))
+	top := g.content.Min.Y + (g.content.H()-(g.asc+g.desc))/2
+	return geom.RectXYWH(x, top, 1, g.asc+g.desc)
+}
+
+// wrapLines splits r into visual lines [start,end) the way layout wraps a
+// textarea (newlines, then greedy at spaces).
+func wrapLines(g *fieldGeom, r []rune) [][2]int {
+	var out [][2]int
+	start := 0
+	for start <= len(r) && len(out) < 10000 {
+		end := start
+		for end < len(r) && r[end] != '\n' {
+			end++
+		}
+		// greedy wrap of r[start:end]
+		ls := start
+		lastSpace := -1
+		for i := start; i < end; i++ {
+			if r[i] == ' ' {
+				lastSpace = i
+			}
+			if g.measure(string(r[ls:i+1])) > g.content.W() && lastSpace >= ls && lastSpace < i {
+				out = append(out, [2]int{ls, lastSpace + 1})
+				ls = lastSpace + 1
+				lastSpace = -1
+			}
+		}
+		out = append(out, [2]int{ls, end})
+		if end >= len(r) {
+			break
+		}
+		start = end + 1
+	}
+	if len(out) == 0 {
+		out = append(out, [2]int{0, 0})
+	}
+	return out
+}
+
+// caretFromPoint maps the pointer position to a rune index in field n.
+func (ds *docState) caretFromPoint(n *dom.Node) (int, bool) {
+	g, ok := ds.fieldGeometry(n)
+	if !ok {
+		return 0, false
+	}
+	r := displayRunes(n, ds.syncEdit(n))
+	x, y := ds.in.mx+ds.scrollX, ds.in.my+ds.scrollY
+	lo, hi := 0, len(r)
+	if n.IsHTMLElement("textarea") {
+		lines := wrapLines(&g, r)
+		li := int((y - g.content.Min.Y) / g.lineH)
+		if li < 0 {
+			li = 0
+		}
+		if li >= len(lines) {
+			li = len(lines) - 1
+		}
+		lo, hi = lines[li][0], lines[li][1]
+		x -= g.content.Min.X
+		return nearestIndex(&g, r, lo, hi, x), true
+	}
+	base := ds.caretRect(n, g, ds.syncEdit(n), 0).Min.X
+	return nearestIndex(&g, r, lo, hi, x-base), true
+}
+
+func nearestIndex(g *fieldGeom, r []rune, lo, hi int, x float64) int {
+	best, bestD := lo, 1e18
+	prev := 0.0
+	for i := lo; i <= hi; i++ {
+		w := prev
+		if i > lo {
+			w = g.measure(string(r[lo:i]))
+		}
+		d := w - x
+		if d < 0 {
+			d = -d
+		}
+		if d < bestD {
+			best, bestD = i, d
+		}
+		if w > x+50 {
+			break
+		}
+		prev = w
+	}
+	return best
+}

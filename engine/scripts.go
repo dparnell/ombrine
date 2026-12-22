@@ -1,0 +1,476 @@
+package engine
+
+import (
+	"net/url"
+	"strings"
+	"time"
+
+	"browser/dom"
+	"browser/netload"
+)
+
+const (
+	blockingScriptTimeout = 30 * time.Second
+	sheetBlockTimeout     = 10 * time.Second
+	maxPreloads           = 256
+)
+
+type pendingScript struct {
+	el     *dom.Node
+	fut    *future // nil for inline
+	src    string  // inline source
+	url    string
+	module bool
+	done   bool
+}
+
+// fetchSub fetches a subresource of the document, counting it against the
+// per-document caps. Preloaded fetches are reused.
+func (ds *docState) fetchSub(u *url.URL, dest netload.Destination) *future {
+	key := u.String()
+	if f, ok := ds.preloads[key]; ok {
+		delete(ds.preloads, key)
+		return f
+	}
+	if ds.resCount >= maxResourcesPerDoc || ds.resBytes >= maxBytesPerDoc {
+		f := newFuture(key)
+		f.resolve(nil, errResourceLimit)
+		return f
+	}
+	ds.resCount++
+	req := netload.Request{URL: u, Dest: dest, Initiator: ds.url}
+	return ds.p.fetch.start(ds.ctx, req, nil)
+}
+
+// accountBytes adds a response's size to the document's total.
+func (ds *docState) accountBytes(r *netload.Response) {
+	if r != nil {
+		ds.resBytes += int64(len(r.Body))
+	}
+}
+
+// preloadScan is a speculative pre-parser: it starts fetching external
+// scripts and stylesheets found in the markup so parser-blocking loads
+// overlap.
+func (ds *docState) preloadScan(src string) {
+	if len(src) > 4<<20 {
+		src = src[:4<<20]
+	}
+	lower := strings.ToLower(src)
+	base := ds.url
+	if i := strings.Index(lower, "<base"); i >= 0 {
+		if href := attrIn(src[i:], lower[i:], "href"); href != "" {
+			if b, err := netload.Resolve(ds.url, href); err == nil {
+				base = b
+			}
+		}
+	}
+	pos := 0
+	n := 0
+	for n < maxPreloads {
+		i := strings.IndexByte(lower[pos:], '<')
+		if i < 0 {
+			break
+		}
+		pos += i + 1
+		end := strings.IndexByte(lower[pos:], '>')
+		if end < 0 {
+			break
+		}
+		tag := lower[pos : pos+end]
+		otag := src[pos : pos+end]
+		var href string
+		dest := netload.DestScript
+		switch {
+		case strings.HasPrefix(tag, "script") && (len(tag) == 6 || tag[6] == ' ' || tag[6] == '\t' || tag[6] == '\n'):
+			if !ds.scripting {
+				continue
+			}
+			t := attrIn(otag, tag, "type")
+			if t != "" && !isJSType(t) && !strings.EqualFold(t, "module") {
+				continue
+			}
+			if strings.Contains(tag, "nomodule") {
+				continue
+			}
+			href = attrIn(otag, tag, "src")
+		case strings.HasPrefix(tag, "link "):
+			rel := strings.ToLower(attrIn(otag, tag, "rel"))
+			if !hasToken(rel, "stylesheet") || hasToken(rel, "alternate") {
+				continue
+			}
+			href = attrIn(otag, tag, "href")
+			dest = netload.DestStyle
+		case strings.HasPrefix(tag, "!--"):
+			if c := strings.Index(lower[pos:], "-->"); c >= 0 {
+				pos += c
+			}
+			continue
+		default:
+			continue
+		}
+		if href == "" {
+			continue
+		}
+		u, err := netload.Resolve(base, htmlUnescapeAttr(href))
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "file" && u.Scheme != "data") {
+			continue
+		}
+		key := u.String()
+		if _, ok := ds.preloads[key]; ok {
+			continue
+		}
+		ds.resCount++
+		ds.preloads[key] = ds.p.fetch.start(ds.ctx, netload.Request{URL: u, Dest: dest, Initiator: ds.url}, nil)
+		n++
+	}
+}
+
+func hasToken(s, tok string) bool {
+	for _, f := range strings.Fields(s) {
+		if f == tok {
+			return true
+		}
+	}
+	return false
+}
+
+func htmlUnescapeAttr(s string) string {
+	if !strings.Contains(s, "&") {
+		return s
+	}
+	r := strings.NewReplacer("&amp;", "&", "&quot;", `"`, "&#39;", "'", "&lt;", "<", "&gt;", ">")
+	return r.Replace(s)
+}
+
+// attrIn extracts an attribute value from the inside of a tag (lower is
+// the lowercased copy of tag).
+func attrIn(tag, lower, name string) string {
+	idx := 0
+	for {
+		i := strings.Index(lower[idx:], name)
+		if i < 0 {
+			return ""
+		}
+		i += idx
+		idx = i + len(name)
+		if i > 0 {
+			c := lower[i-1]
+			if c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '/' && c != '"' && c != '\'' {
+				continue
+			}
+		}
+		j := idx
+		for j < len(lower) && (lower[j] == ' ' || lower[j] == '\t' || lower[j] == '\n') {
+			j++
+		}
+		if j >= len(lower) || lower[j] != '=' {
+			continue
+		}
+		j++
+		for j < len(lower) && (lower[j] == ' ' || lower[j] == '\t' || lower[j] == '\n') {
+			j++
+		}
+		if j >= len(lower) {
+			return ""
+		}
+		q := lower[j]
+		if q == '"' || q == '\'' {
+			k := strings.IndexByte(tag[j+1:], q)
+			if k < 0 {
+				return ""
+			}
+			return strings.TrimSpace(tag[j+1 : j+1+k])
+		}
+		k := j
+		for k < len(tag) && tag[k] != ' ' && tag[k] != '\t' && tag[k] != '\n' && tag[k] != '>' {
+			k++
+		}
+		return tag[j:k]
+	}
+}
+
+func isJSType(t string) bool {
+	t = strings.ToLower(strings.TrimSpace(t))
+	if i := strings.IndexByte(t, ';'); i >= 0 {
+		t = strings.TrimSpace(t[:i])
+	}
+	switch t {
+	case "", "text/javascript", "application/javascript", "application/ecmascript", "application/x-ecmascript",
+		"application/x-javascript", "text/ecmascript", "text/javascript1.0", "text/javascript1.1",
+		"text/javascript1.2", "text/javascript1.3", "text/javascript1.4", "text/javascript1.5",
+		"text/jscript", "text/livescript", "text/x-ecmascript", "text/x-javascript":
+		return true
+	}
+	return false
+}
+
+// scriptKind returns "classic", "module" or "" (not executable).
+func scriptKind(el *dom.Node) string {
+	if t, ok := el.GetAttribute("type"); ok {
+		tt := strings.ToLower(strings.TrimSpace(t))
+		if tt == "module" {
+			return "module"
+		}
+		if tt == "" || isJSType(tt) {
+			return "classic"
+		}
+		return ""
+	}
+	if l, ok := el.GetAttribute("language"); ok && strings.TrimSpace(l) != "" {
+		if isJSType("text/" + l) {
+			return "classic"
+		}
+		return ""
+	}
+	return "classic"
+}
+
+// onScript is the parser's callback for a </script> end tag.
+func (ds *docState) onScript(el *dom.Node) {
+	if ds.unloaded || ds.aborted {
+		return
+	}
+	ds.prepareScript(el, true)
+}
+
+// prepareScript implements "prepare the script element".
+func (ds *docState) prepareScript(el *dom.Node, parserInserted bool) {
+	if el.ScriptAlreadyStarted() || !el.IsConnected() || ds.unloaded {
+		return
+	}
+	if el.Namespace == dom.NamespaceSVG {
+		if src, ok := el.GetAttribute("href"); !ok || src == "" {
+			if ds.scripting {
+				el.SetScriptAlreadyStarted(true)
+				ds.runScript(el, el.TextContent(), ds.url.String(), false)
+			}
+		}
+		return
+	}
+	srcAttr, hasSrc := el.GetAttribute("src")
+	if !hasSrc && el.TextContent() == "" {
+		return // wait for children (dynamic scripts)
+	}
+	kind := scriptKind(el)
+	if kind == "" {
+		return
+	}
+	if !ds.scripting {
+		el.SetScriptAlreadyStarted(true)
+		return
+	}
+	if kind == "classic" && el.HasAttribute("nomodule") {
+		el.SetScriptAlreadyStarted(true)
+		return
+	}
+	el.SetScriptAlreadyStarted(true)
+	async := el.HasAttribute("async")
+	deferAttr := el.HasAttribute("defer")
+	module := kind == "module"
+
+	if !hasSrc {
+		src := el.TextContent()
+		switch {
+		case module && parserInserted && !async:
+			ds.deferred = append(ds.deferred, &pendingScript{el: el, src: src, url: ds.url.String(), module: true})
+		case module:
+			ds.asyncCount++
+			ds.post("dom-manipulation", func() {
+				ds.asyncCount--
+				ds.runScript(el, src, ds.url.String(), true)
+				ds.checkLoad()
+			})
+		default:
+			if parserInserted {
+				ds.waitForSheets()
+			}
+			ds.runScript(el, src, ds.url.String(), false)
+		}
+		return
+	}
+	srcAttr = strings.TrimSpace(srcAttr)
+	u, err := netload.Resolve(ds.baseURL(), srcAttr)
+	if srcAttr == "" || err != nil {
+		ds.post("dom-manipulation", func() { ds.fireSimple(el, "error") })
+		return
+	}
+	fut := ds.fetchSub(u, netload.DestScript)
+	ps := &pendingScript{el: el, fut: fut, url: u.String(), module: module}
+	switch {
+	case parserInserted && !async && (deferAttr || module):
+		ds.deferred = append(ds.deferred, ps)
+	case parserInserted && !async:
+		// parser-blocking: wait synchronously
+		ok := fut.wait(ds.ctx, blockingScriptTimeout)
+		if !ok {
+			return
+		}
+		ds.waitForSheets()
+		ds.execFetched(ps)
+	default:
+		ds.asyncCount++
+		ds.onDone(fut, "networking", func() {
+			ds.asyncCount--
+			ds.execFetched(ps)
+			ds.checkLoad()
+		})
+	}
+}
+
+// execFetched runs a fetched external script and fires load/error.
+func (ds *docState) execFetched(ps *pendingScript) {
+	if ps.done {
+		return
+	}
+	ps.done = true
+	resp, err := ps.fut.resp, ps.fut.err
+	if err != nil || resp == nil || !resp.OK() {
+		if err != nil && err != errResourceLimit {
+			ds.p.console("warn", "failed to load script "+ps.url+": "+err.Error())
+		}
+		ds.fireSimple(ps.el, "error")
+		return
+	}
+	ds.accountBytes(resp)
+	src, derr := netload.DecodeText(resp.Body, resp.Charset)
+	if derr != nil {
+		src = netload.DecodeUTF8(resp.Body)
+	}
+	ds.runScript(ps.el, src, resp.URL.String(), ps.module)
+	ds.fireSimple(ps.el, "load")
+}
+
+// runScript executes JS. Nested executions (a script inserting an inline
+// script) skip the microtask checkpoint, as the spec requires.
+func (ds *docState) runScript(el *dom.Node, src, url string, module bool) {
+	if ds.unloaded || !ds.scripting {
+		return
+	}
+	if ds.scriptDepth > 32 {
+		return
+	}
+	wasParsing := ds.parsing
+	ds.parsing = false
+	ds.scriptDepth++
+	ds.p.safely("script", func() {
+		if module {
+			ds.win.ExecuteModule(el, src, url)
+		} else {
+			ds.win.ExecuteScript(el, src, url)
+		}
+	})
+	ds.scriptDepth--
+	ds.parsing = wasParsing
+	if ds.scriptDepth == 0 && !ds.unloaded {
+		ds.checkpoint()
+	}
+	ds.p.dirty = true
+}
+
+// fireSimple fires a non-bubbling trusted event at el.
+func (ds *docState) fireSimple(el *dom.Node, typ string) {
+	if el == nil || ds.unloaded {
+		return
+	}
+	ev := dom.NewEvent(typ, false, false)
+	ev.IsTrusted = true
+	ds.win.DispatchEvent(el, ev)
+}
+
+// runDeferred executes deferred scripts in order, waiting for each fetch
+// without blocking the loop, then fires DOMContentLoaded.
+func (ds *docState) runDeferred() {
+	for len(ds.deferred) > 0 {
+		if ds.unloaded {
+			return
+		}
+		ps := ds.deferred[0]
+		if ps.fut != nil && !ps.fut.ready() {
+			ds.onDone(ps.fut, "networking", ds.runDeferred)
+			return
+		}
+		ds.deferred = ds.deferred[1:]
+		if ps.fut == nil {
+			ds.runScript(ps.el, ps.src, ps.url, ps.module)
+		} else {
+			ds.execFetched(ps)
+		}
+	}
+	ds.afterDeferred()
+}
+
+// waitForSheets blocks until pending script-blocking stylesheets are
+// applied (bounded).
+func (ds *docState) waitForSheets() {
+	deadline := time.Now().Add(sheetBlockTimeout)
+	for _, sl := range ds.sheets {
+		if sl.applied || sl.fut == nil {
+			continue
+		}
+		d := time.Until(deadline)
+		if d <= 0 {
+			return
+		}
+		if sl.fut.wait(ds.ctx, d) {
+			ds.applySheet(sl)
+		}
+	}
+}
+
+// documentWrite implements document.write for the webapi binding. It
+// returns false if the write was ignored.
+func (ds *docState) documentWrite(s string) bool {
+	if ds.unloaded {
+		return false
+	}
+	if ds.parser != nil && !ds.parseDone && ds.parser.InsertionPoint() {
+		was := ds.parsing
+		ds.parsing = true
+		ok := false
+		ds.p.safely("document.write", func() { ok = ds.parser.DocumentWrite(s) })
+		ds.parsing = was
+		return ok
+	}
+	if !ds.parseDone {
+		// write from an async script or timer during loading: ignored
+		// (would blow away the document).
+		return false
+	}
+	// document.open() semantics on a loaded document: replace content.
+	ds.documentOpen()
+	ds.parser.Write(s)
+	return true
+}
+
+// documentOpen clears the document and starts a new script-created
+// parser (document.open()).
+func (ds *docState) documentOpen() {
+	if ds.parser != nil && !ds.parseDone {
+		return
+	}
+	for c := ds.doc.FirstChild; c != nil; {
+		next := c.NextSibling
+		ds.doc.RemoveChild(c)
+		c = next
+	}
+	ds.parser = nil
+	ds.p.safely("document.open", func() {
+		ds.parser = newScriptParser(ds)
+	})
+	ds.setParser()
+	ds.parseDone = false
+	ds.parsing = true
+	ds.scriptParser = true
+	ds.parseSrc, ds.parsePos = "", 0
+}
+
+// documentClose implements document.close().
+func (ds *docState) documentClose() {
+	if ds.parser == nil || ds.parseDone || !ds.scriptParser {
+		return
+	}
+	ds.p.safely("document.close", func() { ds.parser.Close() })
+	ds.parseDone = true
+	ds.parsing = false
+}

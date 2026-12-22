@@ -1,0 +1,616 @@
+package webapi
+
+import (
+	"context"
+	"fmt"
+	"image"
+	"net/url"
+	"regexp"
+	"runtime/debug"
+	"strconv"
+	"strings"
+	"time"
+
+	"browser/css"
+	"browser/dom"
+	"browser/html"
+	"browser/js"
+	"browser/netload"
+)
+
+// Options configures a Window.
+type Options struct {
+	// TimeLimit bounds each entry into JS (script, callback, microtask
+	// drain). A script exceeding it is terminated with a console warning
+	// and the page stays usable. 0 means the default (10s); negative
+	// disables.
+	TimeLimit time.Duration
+	// MemoryLimit is the approximate heap budget in bytes (0: default
+	// 1 GiB of js; negative disables).
+	MemoryLimit int64
+	// UserAgent is navigator.userAgent ("" = netload.DefaultUserAgent).
+	UserAgent string
+	// DevicePixelRatio is window.devicePixelRatio (0 = 1, unless the host
+	// implements DevicePixelRatioer).
+	DevicePixelRatio float64
+	// ScreenWidth/ScreenHeight are screen.width/height (0 = 1920x1080).
+	ScreenWidth, ScreenHeight int
+	// Language is navigator.language ("" = "en-US").
+	Language string
+	// Debug prints Go stack traces of internal errors to the console.
+	Debug bool
+}
+
+// DefaultTimeLimit is the default per-entry script time limit.
+const DefaultTimeLimit = 10 * time.Second
+
+// Window is a browsing context's global object (window) and its JS runtime.
+type Window struct {
+	host    Host
+	opts    Options
+	rt      *js.Runtime
+	global  *js.Object
+	doc     *dom.Document
+	classes map[string]*Class
+	helpers *js.Object
+
+	listeners dom.ListenerList
+	handlers  map[string]*handlerSlot
+
+	depth          int  // nesting of JS entries from Go
+	inCheckpoint   bool // performing a microtask checkpoint
+	closed         bool
+	reportingError bool
+
+	timeOrigin time.Time
+	timers     timerState
+	raf        rafState
+
+	currentScript *dom.Node
+	parser        *html.Parser
+	openParser    *html.Parser // document.open()ed parser (after load)
+
+	observers      *observerState
+	removeDomObs   map[*dom.Document]func()
+	eventWrappers  map[*dom.Event]*js.Object
+	pendingRejects []rejection
+
+	// per-window singletons
+	locationObj, historyObj, navigatorObj, screenObj, consoleObj *js.Object
+	performanceObj, localStorageObj, sessionStorageObj           *js.Object
+	visualViewport                                               *js.Object
+	customElements                                               *js.Object
+
+	historyState  any // serialized state of the current entry
+	historyLength int
+
+	consoleState consoleState
+	perf         perfState
+	mediaLists   []*mediaQueryList
+	rendering    renderingObservers
+	net          *netState                               // network bindings state (network*.go)
+	cv           *canvasState                            // canvas bindings state (canvas*.go)
+	fm           *formsState                             // form bindings state (forms*.go)
+	makeBlob     func(data []byte, mime string) js.Value // set by the network bindings
+	blobBytes    func(v js.Value) ([]byte, string, bool) // set by the network bindings
+	canvasBitmap func(n *dom.Node) *image.RGBA           // set by the canvas bindings
+	cloneables   []cloneable                             // structured cloning of platform objects (RegisterCloneable)
+	cloneH       *js.Object
+
+	elementHooks     func(n *dom.Node) js.HostHooks // exotic element wrappers (forms, ...)
+	hidden           bool
+	adoptedSheets    js.Value
+	selectionObj     *js.Object
+	name, status     string
+	pendingScroll    map[*dom.Node]bool
+	historyStateJS   js.Value
+	scrollRestore    string
+	sheetListDirty   bool
+	fonts            *js.Object
+	namedDirty       bool // document named-property index needs a rebuild
+	named            *namedIndexT
+	eventTargetProto *js.Object
+	baseCache        *url.URL
+	baseDirty        bool
+	baseDocURL       string
+	ctx              context.Context // canceled by Close (aborts in-flight loads)
+	cancelCtx        context.CancelFunc
+	pendingAttrs     []dom.MutationRecord                  // attribute records awaiting the new value
+	formActivation   func(target *dom.Node, ev *dom.Event) // set by the form bindings
+	sheetObjs        map[*css.Stylesheet]*js.Object
+	ruleObjs         map[css.Rule]*js.Object
+	styleSheetList   *js.Object
+
+	// OnScriptInserted, if set, is called when a script element that was
+	// not inserted by the parser becomes connected (or gets its src/text
+	// set while connected) and has not "already started". The engine then
+	// fetches/executes it (calling ExecuteScript). If nil, webapi runs
+	// such scripts itself: inline scripts synchronously, external ones
+	// fetched with Host.Loader and executed from a posted task.
+	OnScriptInserted func(el *dom.Node)
+	// OnImageRequest, if set, is called when an <img> element's src or
+	// srcset changes (connected or not, including new Image()). The engine
+	// loads the image and dispatches load/error with DispatchEvent.
+	OnImageRequest func(el *dom.Node)
+	// OnStylesheetChange, if set, is called when a <link rel=stylesheet>
+	// is inserted or its href changes (the engine fetches it).
+	OnStylesheetChange func(el *dom.Node)
+}
+
+type rejection struct {
+	promise *js.Object
+	reason  js.Value
+}
+
+// NewWindow creates a window for h.Document() with a fresh js.Runtime
+// whose global object is the window.
+func NewWindow(h Host, opts Options) *Window {
+	w := &Window{
+		host:           h,
+		opts:           opts,
+		rt:             js.New(),
+		doc:            h.Document(),
+		classes:        map[string]*Class{},
+		handlers:       map[string]*handlerSlot{},
+		removeDomObs:   map[*dom.Document]func(){},
+		eventWrappers:  map[*dom.Event]*js.Object{},
+		historyLength:  1,
+		adoptedSheets:  js.Undefined,
+		historyStateJS: js.Undefined,
+		namedDirty:     true,
+	}
+	w.ctx, w.cancelCtx = context.WithCancel(context.Background())
+	w.timeOrigin = h.Now()
+	w.global = w.rt.Global()
+	w.global.SetHost(w)
+	switch {
+	case opts.TimeLimit == 0:
+		w.rt.SetTimeLimit(DefaultTimeLimit)
+	case opts.TimeLimit > 0:
+		w.rt.SetTimeLimit(opts.TimeLimit)
+	}
+	switch {
+	case opts.MemoryLimit > 0:
+		w.rt.SetMemoryLimit(opts.MemoryLimit)
+	case opts.MemoryLimit < 0:
+		w.rt.SetMemoryLimit(0)
+	}
+	w.rt.SetNow(func() time.Time { return w.host.Now() })
+	w.rt.SetUnhandledRejectionHandler(func(p *js.Object, reason js.Value) {
+		w.pendingRejects = append(w.pendingRejects, rejection{p, reason})
+	})
+	w.rt.SetModuleHost(&moduleLoader{w: w})
+	w.initHelpers()
+	w.install()
+	if w.doc != nil {
+		w.doc.Window = w
+		w.attachDocument(w.doc)
+		if w.doc.ActivationHook == nil {
+			w.doc.ActivationHook = w.activation
+		}
+	}
+	return w
+}
+
+// install defines every interface and global.
+func (w *Window) install() {
+	w.installCore()      // DOMException, EventTarget, Event classes
+	w.installDOM()       // Node, Element, Document, ...
+	w.installHTML()      // HTML*Element / SVG*Element classes + reflection
+	w.installWindow()    // Window class and globals
+	w.installCSSOM()     // CSSStyleDeclaration, styleSheets, getComputedStyle
+	w.installObservers() // MutationObserver, ResizeObserver, IntersectionObserver
+	w.installMisc()      // DOMParser, XMLSerializer, structuredClone, storage, ...
+	w.installForms()     // forms, img, script, template, iframe, media, table
+	w.installNetwork()   // fetch, XHR, URL, encoding, Blob, FormData, ...
+	w.installCanvas()    // canvas 2D
+}
+
+// guard recovers from Go panics at engine-facing entry points so that a
+// bug in the bindings never takes down the engine. Use as
+// `defer w.guard("name", w.depth)`; on panic the JS entry depth is
+// restored.
+func (w *Window) guard(name string, depth int) {
+	if r := recover(); r != nil {
+		w.depth = depth
+		if ie, ok := r.(*js.InterruptedError); ok {
+			w.consoleOut("warn", "Script terminated: "+fmt.Sprint(ie.Reason))
+			return
+		}
+		msg := fmt.Sprintf("internal error in %s: %v", name, r)
+		if w.opts.Debug {
+			msg += "\n" + string(debug.Stack())
+		}
+		w.consoleOut("error", msg)
+	}
+}
+
+// Runtime returns the window's JS runtime.
+func (w *Window) Runtime() *js.Runtime { return w.rt }
+
+// Host returns the host.
+func (w *Window) Host() Host { return w.host }
+
+// Document returns the window's document.
+func (w *Window) Document() *dom.Document { return w.doc }
+
+// Global returns the global (window) object.
+func (w *Window) Global() *js.Object { return w.global }
+
+// Listeners implements dom.EventTarget.
+func (w *Window) Listeners() *dom.ListenerList { return &w.listeners }
+
+// ParentTarget implements dom.EventTarget (the window is the top).
+func (w *Window) ParentTarget(*dom.Event) dom.EventTarget { return nil }
+
+// JSObject returns the global object (event target wrapper).
+func (w *Window) JSObject() *js.Object { return w.global }
+
+// SetParser tells the window which parser is building its document, so
+// document.write can insert input at the insertion point. Pass nil when
+// parsing finished.
+func (w *Window) SetParser(p *html.Parser) { w.parser = p }
+
+// Interrupt terminates running script (goroutine-safe).
+func (w *Window) Interrupt(reason any) { w.rt.Interrupt(reason) }
+
+// Closed reports whether Close was called.
+func (w *Window) Closed() bool { return w.closed }
+
+// Close tears the window down: timers and callbacks are dropped and
+// running script is interrupted.
+func (w *Window) Close() {
+	if w.closed {
+		return
+	}
+	w.closed = true
+	w.cancelCtx()
+	w.rt.Interrupt("window closed")
+	w.timers = timerState{}
+	w.raf = rafState{}
+	for _, rm := range w.removeDomObs {
+		rm()
+	}
+	w.removeDomObs = map[*dom.Document]func(){}
+	if w.doc != nil && w.doc.Window == w {
+		w.doc.Window = nil
+	}
+	w.rt.ClearInterrupt()
+}
+
+// ---------------------------------------------------------------------------
+// Script execution
+
+// enter/exit track the nesting of Go→JS entries; a microtask checkpoint
+// runs when the outermost entry returns.
+func (w *Window) enter() { w.depth++ }
+func (w *Window) exit() {
+	if len(w.pendingAttrs) > 0 {
+		w.flushAttrs()
+	}
+	w.depth--
+	if w.depth == 0 {
+		w.PerformMicrotaskCheckpoint()
+	}
+}
+
+// ExecuteScript runs a classic script. el is the script element
+// (document.currentScript) or nil. Exceptions are reported through the
+// window error event and the console.
+func (w *Window) ExecuteScript(el *dom.Node, src, url string) {
+	defer w.guard("ExecuteScript", w.depth)
+	if w.closed {
+		return
+	}
+	prev := w.currentScript
+	w.currentScript = el
+	w.depth++
+	_, err := w.rt.RunScript(url, src)
+	w.currentScript = prev
+	if err != nil {
+		w.reportException(err)
+	}
+	w.exit()
+}
+
+// Eval runs src as a classic script and returns its completion value
+// (for tests and the devtools console). Errors are returned, not reported.
+func (w *Window) Eval(src string) (js.Value, error) {
+	w.depth++
+	v, err := w.rt.RunScript("eval", src)
+	w.exit()
+	return v, err
+}
+
+// ExecuteModule runs a module script. Imports are fetched synchronously
+// through Host.Loader.
+func (w *Window) ExecuteModule(el *dom.Node, src, url string) {
+	defer w.guard("ExecuteModule", w.depth)
+	if w.closed {
+		return
+	}
+	prev := w.currentScript
+	w.currentScript = nil // currentScript is null for modules
+	w.depth++
+	_, err := w.rt.RunModule(url, src)
+	w.currentScript = prev
+	_ = el
+	if err != nil {
+		w.reportException(err)
+	}
+	w.exit()
+}
+
+// CallFunction calls a JS function as a callback (reporting exceptions
+// and performing a microtask checkpoint afterwards if outermost).
+func (w *Window) CallFunction(fn js.Value, this js.Value, args ...js.Value) (js.Value, bool) {
+	if w.closed || !fn.IsCallable() {
+		return js.Undefined, false
+	}
+	w.depth++
+	v, err := w.rt.Call(fn, this, args...)
+	if err != nil {
+		w.reportException(err)
+	}
+	w.exit()
+	return v, err == nil
+}
+
+// Post queues fn as a task on the event loop (goroutine-safe). The task
+// is skipped if the window was closed and followed by a microtask
+// checkpoint.
+func (w *Window) Post(source string, fn func()) {
+	w.host.PostTask(source, func() {
+		if w.closed {
+			return
+		}
+		w.depth++
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					w.consoleOut("error", fmt.Sprintf("internal error in task %s: %v", source, r))
+				}
+			}()
+			fn()
+		}()
+		w.exit()
+	})
+}
+
+// PerformMicrotaskCheckpoint drains the promise job queue (which also
+// delivers MutationObserver records) and reports unhandled rejections.
+func (w *Window) PerformMicrotaskCheckpoint() {
+	defer w.guard("PerformMicrotaskCheckpoint", w.depth)
+	if w.inCheckpoint || w.closed {
+		return
+	}
+	w.inCheckpoint = true
+	defer func() { w.inCheckpoint = false }()
+	for i := 0; i < 1000; i++ {
+		if err := w.rt.RunJobsErr(); err != nil {
+			w.reportException(err)
+		}
+		if len(w.pendingRejects) == 0 {
+			break
+		}
+		rs := w.pendingRejects
+		w.pendingRejects = nil
+		for _, r := range rs {
+			w.fireUnhandledRejection(r)
+		}
+		if !w.rt.PendingJobs() {
+			break
+		}
+	}
+}
+
+func (w *Window) fireUnhandledRejection(r rejection) {
+	ev := dom.NewEvent("unhandledrejection", false, true)
+	ev.Interface = "PromiseRejectionEvent"
+	ev.IsTrusted = true
+	ev.Detail = &EventData{Values: map[string]js.Value{"promise": r.promise.Value(), "reason": r.reason}}
+	ev.TimeStamp = w.nowMS()
+	if dom.DispatchTo(w, ev, w.invoke) {
+		w.consoleOut("error", "Uncaught (in promise) "+w.inspectError(r.reason))
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Error reporting
+
+var stackLocRe = regexp.MustCompile(`\(?([^\s()]+):(\d+):(\d+)\)?\s*$`)
+
+// errorInfo extracts message/location from a script error.
+func (w *Window) errorInfo(err error) (msg, file string, line, col int, val js.Value) {
+	val = js.Undefined
+	switch e := err.(type) {
+	case *js.SyntaxError:
+		return "Uncaught SyntaxError: " + e.Msg, e.File, e.Line, e.Col, e.Value
+	case *js.Exception:
+		val = e.Value
+		msg = "Uncaught " + w.errorString(e.Value)
+		for _, l := range strings.Split(e.Stack, "\n")[1:] {
+			l = strings.TrimSpace(l)
+			if !strings.HasPrefix(l, "at ") {
+				continue
+			}
+			if m := stackLocRe.FindStringSubmatch(l); m != nil {
+				file = m[1]
+				line, _ = strconv.Atoi(m[2])
+				col, _ = strconv.Atoi(m[3])
+			}
+			break
+		}
+		return
+	}
+	return "Uncaught " + err.Error(), "", 0, 0, val
+}
+
+// errorString is String(value) for errors, inspect() for other values.
+func (w *Window) errorString(v js.Value) string {
+	if o := v.Object(); o != nil {
+		if s, err := w.rt.Call(w.helper("errToString"), js.Undefined, v); err == nil && s.IsString() {
+			return s.StringValue()
+		}
+		return js.Inspect(w.rt, v)
+	}
+	if v.IsString() {
+		return v.StringValue()
+	}
+	return js.Inspect(w.rt, v)
+}
+
+func (w *Window) inspectError(v js.Value) string {
+	if o := v.Object(); o != nil {
+		if st, err := o.Get(w.rt, "stack"); err == nil && st.IsString() && st.StringValue() != "" {
+			return st.StringValue()
+		}
+	}
+	return w.errorString(v)
+}
+
+// reportException implements "report an exception": an ErrorEvent is
+// fired at the window; if not canceled, the error is printed.
+func (w *Window) reportException(err error) {
+	if err == nil {
+		return
+	}
+	if ie, ok := err.(*js.InterruptedError); ok {
+		w.consoleOut("warn", fmt.Sprintf("Script terminated: %v", ie.Reason))
+		return
+	}
+	msg, file, line, col, val := w.errorInfo(err)
+	detail := ""
+	if e, ok := err.(*js.Exception); ok && e.Stack != "" {
+		if i := strings.IndexByte(e.Stack, '\n'); i >= 0 {
+			detail = e.Stack[i:]
+		}
+	}
+	if w.reportingError || w.closed {
+		w.consoleOut("error", msg+detail)
+		return
+	}
+	w.reportingError = true
+	ev := dom.NewEvent("error", false, true)
+	ev.Interface = "ErrorEvent"
+	ev.IsTrusted = true
+	ev.TimeStamp = w.nowMS()
+	ev.Detail = &EventData{Message: msg, Filename: file, Lineno: line, Colno: col, Values: map[string]js.Value{"error": val}}
+	notCanceled := dom.DispatchTo(w, ev, w.invoke)
+	w.reportingError = false
+	if notCanceled {
+		w.consoleOut("error", msg+detail)
+	}
+}
+
+// ReportError reports a Go-side error as an uncaught script error.
+func (w *Window) ReportError(err error) { w.reportException(err) }
+
+// consoleOut sends a line to the host console.
+func (w *Window) consoleOut(level, s string) {
+	defer func() { recover() }()
+	w.host.Console(level, s)
+}
+
+// ---------------------------------------------------------------------------
+// Time
+
+// nowMS is performance.now(): ms since the time origin.
+// NowMS returns performance.now() (ms since the time origin), the
+// timebase for RunAnimationFrameCallbacks.
+func (w *Window) NowMS() float64 { return w.nowMS() }
+
+func (w *Window) nowMS() float64 {
+	return float64(w.host.Now().Sub(w.timeOrigin)) / float64(time.Millisecond)
+}
+
+// ---------------------------------------------------------------------------
+// URLs
+
+// docURL is the document URL.
+func (w *Window) docURL() *url.URL {
+	if w.doc != nil {
+		if u, err := url.Parse(w.doc.URL); err == nil {
+			return u
+		}
+	}
+	u, _ := url.Parse("about:blank")
+	return u
+}
+
+// baseURL is the base URL for resolving relative URLs. It is cached
+// until a <base> element or the document URL changes (dom recomputes its
+// base URL by scanning the tree after every mutation).
+func (w *Window) baseURL() *url.URL {
+	if w.baseCache != nil && !w.baseDirty && w.doc != nil && w.doc.URL == w.baseDocURL {
+		u := *w.baseCache
+		return &u
+	}
+	u := w.host.BaseURL()
+	if u == nil && w.doc != nil {
+		u = w.doc.BaseURL()
+	}
+	if u == nil {
+		u = w.docURL()
+	}
+	w.baseCache, w.baseDirty = u, false
+	if w.doc != nil {
+		w.baseDocURL = w.doc.URL
+	}
+	c := *u
+	return &c
+}
+
+// resolveURL resolves ref against the base URL.
+func (w *Window) resolveURL(ref string) (*url.URL, error) {
+	return netload.Resolve(w.baseURL(), ref)
+}
+
+// origin is the serialized origin of the document.
+func (w *Window) origin() string { return netload.Origin(w.docURL()) }
+
+// ---------------------------------------------------------------------------
+// Modules
+
+type moduleLoader struct{ w *Window }
+
+func (m *moduleLoader) ResolveModule(spec, referrer string) (string, error) {
+	base := m.w.baseURL()
+	if referrer != "" {
+		if u, err := url.Parse(referrer); err == nil && u.IsAbs() {
+			base = u
+		}
+	}
+	if !(strings.HasPrefix(spec, "/") || strings.HasPrefix(spec, "./") || strings.HasPrefix(spec, "../")) {
+		if u, err := netload.ParseURL(spec); err == nil && u.Scheme != "" {
+			return u.String(), nil
+		}
+		return "", fmt.Errorf("Failed to resolve module specifier %q", spec)
+	}
+	u, err := netload.Resolve(base, spec)
+	if err != nil {
+		return "", err
+	}
+	return u.String(), nil
+}
+
+func (m *moduleLoader) LoadModule(u string) (string, error) {
+	pu, err := netload.ParseURL(u)
+	if err != nil {
+		return "", err
+	}
+	ld := m.w.host.Loader()
+	if ld == nil {
+		return "", fmt.Errorf("no loader")
+	}
+	ctx, cancel := context.WithTimeout(m.w.ctx, 30*time.Second)
+	defer cancel()
+	resp, err := ld.Fetch(ctx, netload.Request{URL: pu, Dest: netload.DestScript, Initiator: m.w.docURL()})
+	if err != nil {
+		return "", err
+	}
+	if !resp.OK() {
+		return "", fmt.Errorf("module %s: HTTP %d", u, resp.Status)
+	}
+	return resp.Text()
+}
