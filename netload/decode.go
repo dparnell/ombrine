@@ -7,7 +7,11 @@ import (
 	"compress/zlib"
 	"errors"
 	"io"
+	"math"
 	"strings"
+
+	"browser/internal/brotli"
+	"browser/internal/zstd"
 )
 
 // Decompression limits.
@@ -16,7 +20,13 @@ const (
 	bombRatio           = 100      // max output/input ratio ...
 	bombMinBytes        = 10 << 20 // ... once output exceeds this
 	maxPrealloc         = 1 << 20  // buffer reserved up front from a declared length
+	// zstdMaxWindow is the largest zstd window accepted (RFC 9659 caps
+	// the "zstd" content coding at 8 MiB).
+	zstdMaxWindow = 8 << 20
 )
+
+// acceptEncoding is the Accept-Encoding request header value.
+const acceptEncoding = "gzip, deflate, br, zstd"
 
 var (
 	ErrTooLarge            = errors.New("netload: response body exceeds size limit")
@@ -113,6 +123,24 @@ func decodeContent(raw []byte, codings []string, limit int64) ([]byte, error) {
 			} else {
 				r = flate.NewReader(bytes.NewReader(data))
 			}
+		case "br":
+			out, err := decodeWhole(data, limit, brotli.ErrTooLarge, func(src []byte, max int) ([]byte, error) {
+				return brotli.Decode(src, max)
+			})
+			if err != nil {
+				return nil, err
+			}
+			data = out
+			continue
+		case "zstd":
+			out, err := decodeWhole(data, limit, zstd.ErrTooLarge, func(src []byte, max int) ([]byte, error) {
+				return zstd.DecodeOptions(src, zstd.Options{MaxOutput: max, MaxWindow: zstdMaxWindow})
+			})
+			if err != nil {
+				return nil, err
+			}
+			data = out
+			continue
 		default:
 			return nil, ErrUnsupportedEncoding
 		}
@@ -127,4 +155,29 @@ func decodeContent(raw []byte, codings []string, limit int64) ([]byte, error) {
 		data = out
 	}
 	return data, nil
+}
+
+// decodeWhole runs a whole-buffer decoder under the same limits that
+// bombGuard enforces for streaming decoders: the output may not exceed
+// limit, nor exceed both bombMinBytes and bombRatio times the input. The
+// decoder is given the smaller of the two caps, so it stops (without
+// allocating further) as soon as either is crossed.
+func decodeWhole(in []byte, limit int64, errTooLarge error, decode func([]byte, int) ([]byte, error)) ([]byte, error) {
+	ratioCap := int64(math.MaxInt64)
+	if n := max(int64(len(in)), 1); n <= math.MaxInt64/bombRatio {
+		ratioCap = max(bombMinBytes, bombRatio*n)
+	}
+	limitBinds := limit <= ratioCap
+	c := min(limit, ratioCap, int64(math.MaxInt))
+	out, err := decode(in, int(c))
+	if err != nil {
+		if errors.Is(err, errTooLarge) {
+			if limitBinds {
+				return nil, ErrTooLarge
+			}
+			return nil, ErrDecompressionBomb
+		}
+		return nil, err
+	}
+	return out, nil
 }

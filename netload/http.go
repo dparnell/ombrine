@@ -65,6 +65,7 @@ type hop struct {
 	header     http.Header
 	body       []byte
 	fromCache  bool
+	proto      string
 }
 
 // nullSite is a "site for cookies" that is cross-site with every URL
@@ -188,6 +189,22 @@ func (l *Loader) fetchHTTP(ctx context.Context, req *Request, limit int64) (*Res
 	}
 	var urlList []*url.URL
 	for redirects := 0; ; redirects++ {
+		// Mixed Content is checked on every hop (a redirect may lead an
+		// https page's script to http), then HSTS upgrades known hosts
+		// (Fetch "main fetch" order). Neither counts as a redirect.
+		if !l.AllowMixedContent {
+			switch MixedContentPolicy(req, cur) {
+			case MixedContentBlock:
+				return nil, fmt.Errorf("%w: %s", ErrMixedContent, cur.Redacted())
+			case MixedContentUpgrade:
+				cur = upgradeToSecure(cur)
+			}
+		}
+		if l.HSTS != nil {
+			if up, ok := l.HSTS.Upgrade(cur); ok {
+				cur = up
+			}
+		}
 		urlList = append(urlList, cur)
 		h, err := l.httpHop(ctx, req, cur, method, header, body, referrer, limit)
 		if err != nil {
@@ -239,7 +256,7 @@ func (l *Loader) fetchHTTP(ctx context.Context, req *Request, limit int64) (*Res
 		final := *cur
 		final.Fragment, final.RawFragment = fragment, rawFragment
 		resp := &Response{URL: &final, URLList: urlList, Status: h.status, StatusText: h.statusText,
-			Header: h.header, Body: h.body, Redirected: redirects > 0, FromCache: h.fromCache}
+			Header: h.header, Body: h.body, Redirected: redirects > 0, FromCache: h.fromCache, Proto: h.proto}
 		resp.finishType()
 		return resp, nil
 	}
@@ -272,7 +289,7 @@ func (l *Loader) httpHop(ctx context.Context, req *Request, u *url.URL, method s
 		}
 		hreq.Header[http.CanonicalHeaderKey(k)] = append([]string(nil), vs...)
 	}
-	hreq.Header.Set("Accept-Encoding", "gzip, deflate")
+	hreq.Header.Set("Accept-Encoding", acceptEncoding)
 	if referrer != nil {
 		if ref := ReferrerFor(req.ReferrerPolicy, referrer, u); ref != "" {
 			hreq.Header.Set("Referer", ref)
@@ -348,6 +365,14 @@ func (l *Loader) httpHop(ctx context.Context, req *Request, u *url.URL, method s
 	defer hresp.Body.Close()
 	respTime := now()
 
+	// Strict-Transport-Security counts only over https with a verified
+	// certificate chain (RFC 6797 section 8.1).
+	if l.HSTS != nil && hresp.TLS != nil && len(hresp.TLS.VerifiedChains) > 0 {
+		if v := hresp.Header.Values("Strict-Transport-Security"); len(v) > 0 {
+			l.HSTS.ProcessHeader(u, v)
+		}
+	}
+
 	if useCookies {
 		if cs := hresp.Cookies(); len(cs) > 0 {
 			if j, ok := l.Jar.(*CookieJar); ok {
@@ -388,7 +413,7 @@ func (l *Loader) httpHop(ctx context.Context, req *Request, u *url.URL, method s
 			hresp.Header.Del("Content-Length")
 		}
 	}
-	h := &hop{status: hresp.StatusCode, statusText: http.StatusText(hresp.StatusCode), header: hresp.Header, body: data}
+	h := &hop{status: hresp.StatusCode, statusText: http.StatusText(hresp.StatusCode), header: hresp.Header, body: data, proto: hresp.Proto}
 	if cache != nil {
 		switch {
 		case method == "GET" && mode != CacheNoStore:

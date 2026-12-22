@@ -1,0 +1,472 @@
+# Built-in HSTS preload list for browser-go (curated; not the Chromium list).
+#
+# Format: one host per line, optionally followed by "include_subdomains".
+# An entry forces https for the exact host; with include_subdomains it
+# also covers every subdomain. Lines starting with '#' are comments.
+#
+# Entries are major sites that serve HTTPS everywhere and send HSTS
+# themselves. include_subdomains is only used for TLDs and registrable
+# domains whose operators preload with includeSubDomains.
+
+# --- HTTPS-only top-level domains (operator-preloaded) ---
+app include_subdomains
+dev include_subdomains
+page include_subdomains
+new include_subdomains
+day include_subdomains
+foo include_subdomains
+boo include_subdomains
+dad include_subdomains
+esq include_subdomains
+fly include_subdomains
+gle include_subdomains
+ing include_subdomains
+meme include_subdomains
+mov include_subdomains
+nexus include_subdomains
+phd include_subdomains
+prof include_subdomains
+rsvp include_subdomains
+zip include_subdomains
+android include_subdomains
+chrome include_subdomains
+gmail include_subdomains
+google include_subdomains
+youtube include_subdomains
+hangout include_subdomains
+search include_subdomains
+bank include_subdomains
+insurance include_subdomains
+
+# --- Search, portals, mail ---
+google.com
+www.google.com
+accounts.google.com include_subdomains
+mail.google.com include_subdomains
+drive.google.com include_subdomains
+docs.google.com include_subdomains
+calendar.google.com include_subdomains
+photos.google.com include_subdomains
+play.google.com include_subdomains
+myaccount.google.com include_subdomains
+googlemail.com include_subdomains
+gmail.com include_subdomains
+googleapis.com
+fonts.googleapis.com
+fonts.gstatic.com
+gstatic.com
+youtube.com
+www.youtube.com
+m.youtube.com
+youtu.be
+googlevideo.com
+bing.com
+www.bing.com
+duckduckgo.com include_subdomains
+startpage.com include_subdomains
+search.brave.com
+brave.com include_subdomains
+ecosia.org include_subdomains
+kagi.com include_subdomains
+yahoo.com
+www.yahoo.com
+login.yahoo.com include_subdomains
+mail.yahoo.com include_subdomains
+outlook.com include_subdomains
+outlook.live.com include_subdomains
+login.live.com include_subdomains
+login.microsoftonline.com include_subdomains
+proton.me include_subdomains
+protonmail.com include_subdomains
+tuta.com include_subdomains
+tutanota.com include_subdomains
+fastmail.com include_subdomains
+yandex.ru
+yandex.com
+baidu.com
+www.baidu.com
+
+# --- Social, messaging ---
+facebook.com include_subdomains
+fb.com include_subdomains
+messenger.com include_subdomains
+instagram.com include_subdomains
+whatsapp.com include_subdomains
+whatsapp.net include_subdomains
+threads.net include_subdomains
+twitter.com include_subdomains
+x.com include_subdomains
+t.co include_subdomains
+linkedin.com
+www.linkedin.com
+reddit.com
+www.reddit.com
+old.reddit.com
+redd.it
+pinterest.com
+www.pinterest.com
+tumblr.com
+www.tumblr.com
+discord.com include_subdomains
+discord.gg include_subdomains
+discordapp.com include_subdomains
+telegram.org include_subdomains
+t.me include_subdomains
+web.telegram.org include_subdomains
+signal.org include_subdomains
+slack.com include_subdomains
+zoom.us
+www.zoom.us
+mastodon.social include_subdomains
+bsky.app include_subdomains
+bsky.social include_subdomains
+snapchat.com include_subdomains
+tiktok.com
+www.tiktok.com
+vk.com
+quora.com
+www.quora.com
+medium.com
+substack.com
+twitch.tv include_subdomains
+skype.com
+teams.microsoft.com include_subdomains
+
+# --- Developer, hosting ---
+github.com include_subdomains
+github.io
+githubusercontent.com
+raw.githubusercontent.com
+gist.github.com include_subdomains
+api.github.com include_subdomains
+gitlab.com include_subdomains
+bitbucket.org include_subdomains
+codeberg.org include_subdomains
+sr.ht include_subdomains
+sourceforge.net
+stackoverflow.com
+stackexchange.com
+serverfault.com
+superuser.com
+askubuntu.com
+npmjs.com include_subdomains
+registry.npmjs.org
+pypi.org include_subdomains
+files.pythonhosted.org
+python.org
+www.python.org
+docs.python.org
+crates.io include_subdomains
+docs.rs include_subdomains
+rubygems.org include_subdomains
+packagist.org
+nuget.org include_subdomains
+go.dev include_subdomains
+golang.org
+pkg.go.dev include_subdomains
+proxy.golang.org
+sum.golang.org
+rust-lang.org include_subdomains
+nodejs.org include_subdomains
+deno.land include_subdomains
+deno.com include_subdomains
+kernel.org include_subdomains
+debian.org
+www.debian.org
+ubuntu.com
+archlinux.org include_subdomains
+fedoraproject.org
+getfedora.org include_subdomains
+opensuse.org
+freebsd.org
+docker.com include_subdomains
+hub.docker.com include_subdomains
+kubernetes.io include_subdomains
+cloudflare.com include_subdomains
+dash.cloudflare.com include_subdomains
+cloudflare-dns.com include_subdomains
+one.one.one.one include_subdomains
+vercel.com include_subdomains
+vercel.app include_subdomains
+netlify.com include_subdomains
+netlify.app include_subdomains
+pages.dev include_subdomains
+workers.dev include_subdomains
+web.app include_subdomains
+firebaseapp.com include_subdomains
+herokuapp.com
+heroku.com include_subdomains
+fly.io include_subdomains
+render.com include_subdomains
+digitalocean.com include_subdomains
+linode.com include_subdomains
+aws.amazon.com include_subdomains
+console.aws.amazon.com include_subdomains
+signin.aws.amazon.com include_subdomains
+azure.com
+portal.azure.com include_subdomains
+cloud.google.com include_subdomains
+console.cloud.google.com include_subdomains
+letsencrypt.org include_subdomains
+ssllabs.com include_subdomains
+developer.mozilla.org include_subdomains
+w3.org
+www.w3.org
+whatwg.org include_subdomains
+html.spec.whatwg.org include_subdomains
+ietf.org
+www.ietf.org
+datatracker.ietf.org include_subdomains
+rfc-editor.org include_subdomains
+caniuse.com include_subdomains
+jsfiddle.net
+codepen.io include_subdomains
+replit.com include_subdomains
+huggingface.co include_subdomains
+kaggle.com include_subdomains
+anthropic.com include_subdomains
+claude.ai include_subdomains
+openai.com include_subdomains
+chatgpt.com include_subdomains
+atlassian.com
+atlassian.net include_subdomains
+jira.com
+trello.com include_subdomains
+notion.so include_subdomains
+figma.com include_subdomains
+1password.com include_subdomains
+bitwarden.com include_subdomains
+lastpass.com include_subdomains
+keepassxc.org include_subdomains
+
+# --- Browsers, standards bodies, privacy ---
+mozilla.org include_subdomains
+mozilla.com include_subdomains
+firefox.com include_subdomains
+addons.mozilla.org include_subdomains
+torproject.org include_subdomains
+eff.org include_subdomains
+www.eff.org include_subdomains
+chromium.org
+www.chromium.org
+hstspreload.org include_subdomains
+opera.com
+vivaldi.com include_subdomains
+apple.com
+www.apple.com
+icloud.com include_subdomains
+appleid.apple.com include_subdomains
+microsoft.com
+www.microsoft.com
+account.microsoft.com include_subdomains
+office.com include_subdomains
+microsoft365.com include_subdomains
+live.com
+windows.com
+xbox.com
+www.xbox.com
+
+# --- Commerce, payments, banking ---
+paypal.com include_subdomains
+paypal.me include_subdomains
+stripe.com include_subdomains
+js.stripe.com include_subdomains
+squareup.com include_subdomains
+wise.com include_subdomains
+revolut.com include_subdomains
+venmo.com include_subdomains
+cash.app include_subdomains
+klarna.com include_subdomains
+amazon.com
+www.amazon.com
+amazon.co.uk
+www.amazon.co.uk
+amazon.de
+www.amazon.de
+amazon.fr
+www.amazon.fr
+amazon.co.jp
+www.amazon.co.jp
+amazon.ca
+www.amazon.ca
+ebay.com
+www.ebay.com
+etsy.com
+www.etsy.com
+shopify.com include_subdomains
+myshopify.com
+aliexpress.com
+www.aliexpress.com
+walmart.com
+www.walmart.com
+target.com
+www.target.com
+bestbuy.com
+www.bestbuy.com
+ikea.com
+www.ikea.com
+booking.com
+www.booking.com
+airbnb.com
+www.airbnb.com
+expedia.com
+www.expedia.com
+tripadvisor.com
+www.tripadvisor.com
+uber.com
+www.uber.com
+lyft.com
+www.lyft.com
+coinbase.com include_subdomains
+kraken.com include_subdomains
+binance.com include_subdomains
+chase.com
+www.chase.com
+secure.chase.com include_subdomains
+bankofamerica.com
+www.bankofamerica.com
+wellsfargo.com
+www.wellsfargo.com
+citi.com
+online.citi.com include_subdomains
+capitalone.com
+www.capitalone.com
+americanexpress.com
+www.americanexpress.com
+discover.com
+www.discover.com
+usbank.com
+www.usbank.com
+schwab.com
+www.schwab.com
+fidelity.com
+www.fidelity.com
+vanguard.com
+investor.vanguard.com
+hsbc.com
+www.hsbc.com
+barclays.co.uk
+www.barclays.co.uk
+ing.com
+www.ing.com
+n26.com include_subdomains
+monzo.com include_subdomains
+
+# --- Media, reference, news ---
+wikipedia.org include_subdomains
+wikimedia.org include_subdomains
+wiktionary.org include_subdomains
+wikidata.org include_subdomains
+wikibooks.org include_subdomains
+wikiquote.org include_subdomains
+wikisource.org include_subdomains
+wikivoyage.org include_subdomains
+wikinews.org include_subdomains
+mediawiki.org include_subdomains
+archive.org
+web.archive.org
+openstreetmap.org include_subdomains
+netflix.com
+www.netflix.com
+spotify.com
+www.spotify.com
+open.spotify.com include_subdomains
+soundcloud.com
+bandcamp.com
+vimeo.com
+www.vimeo.com
+dailymotion.com
+www.dailymotion.com
+imdb.com
+www.imdb.com
+nytimes.com
+www.nytimes.com
+washingtonpost.com
+www.washingtonpost.com
+theguardian.com
+www.theguardian.com
+bbc.co.uk
+www.bbc.co.uk
+bbc.com
+www.bbc.com
+cnn.com
+www.cnn.com
+reuters.com
+www.reuters.com
+apnews.com
+www.apnews.com
+bloomberg.com
+www.bloomberg.com
+wsj.com
+www.wsj.com
+ft.com
+www.ft.com
+economist.com
+www.economist.com
+npr.org
+www.npr.org
+arstechnica.com
+www.arstechnica.com
+theverge.com
+www.theverge.com
+wired.com
+www.wired.com
+techcrunch.com
+news.ycombinator.com
+lwn.net
+slashdot.org
+nature.com
+www.nature.com
+arxiv.org
+scholar.google.com
+ncbi.nlm.nih.gov
+pubmed.ncbi.nlm.nih.gov
+nih.gov
+www.nih.gov
+cdc.gov
+www.cdc.gov
+who.int
+www.who.int
+dropbox.com include_subdomains
+box.com
+www.box.com
+wetransfer.com include_subdomains
+adobe.com
+www.adobe.com
+canva.com include_subdomains
+grammarly.com include_subdomains
+yelp.com
+www.yelp.com
+craigslist.org
+www.craigslist.org
+indeed.com
+www.indeed.com
+glassdoor.com
+www.glassdoor.com
+steamcommunity.com
+store.steampowered.com
+steampowered.com
+epicgames.com include_subdomains
+roblox.com
+www.roblox.com
+nintendo.com
+www.nintendo.com
+playstation.com
+www.playstation.com
+ea.com
+www.ea.com
+
+# --- Government, identity ---
+login.gov include_subdomains
+irs.gov include_subdomains
+ssa.gov
+www.ssa.gov
+usa.gov include_subdomains
+gov.uk
+www.gov.uk
+service.gov.uk include_subdomains
+id.me include_subdomains
+okta.com include_subdomains
+auth0.com include_subdomains
+duosecurity.com include_subdomains
+yubico.com include_subdomains

@@ -24,6 +24,12 @@ const (
 type Cache struct {
 	MaxBytes      int64
 	MaxEntryBytes int64
+	// Store, if set, is a second-level (e.g. on-disk) cache: responses
+	// stored in the memory cache are written through to it (without
+	// Set-Cookie headers, and not at all when they vary on Cookie or
+	// Authorization), memory misses are looked up in it, and
+	// Invalidate/Clear propagate to it. Memory LRU eviction does not.
+	Store CacheStore
 
 	mu      sync.Mutex
 	entries map[string]*cacheEntry
@@ -42,6 +48,76 @@ type cacheEntry struct {
 	respTime time.Time
 	vary     map[string]string // request header values for Vary fields
 	elem     *list.Element
+}
+
+// CachedResponse is a cache entry as exchanged with a CacheStore.
+type CachedResponse struct {
+	// Key identifies the entry: the cache partition and the URL. Stores
+	// treat it as opaque.
+	Key       string
+	Partition string // (top-level site, frame site) partition key
+	URL       string // resource URL without fragment
+	Status    int
+	Header    http.Header
+	Body      []byte
+	// RequestTime and ResponseTime drive age calculation (RFC 9111).
+	RequestTime  time.Time
+	ResponseTime time.Time
+	// Vary holds the request header values the response varies on.
+	Vary map[string]string
+}
+
+// CacheStore is a persistent backing store for Cache. Implementations
+// must be goroutine-safe; they may drop entries at any time (e.g. to stay
+// within a size budget) and must never return an entry whose Key differs
+// from the one asked for.
+type CacheStore interface {
+	Load(key string) (*CachedResponse, bool)
+	Save(r *CachedResponse)
+	Delete(key string)
+	// DeleteURL removes the entries for url in every partition.
+	DeleteURL(url string)
+	Clear()
+}
+
+func (e *cacheEntry) toStored() *CachedResponse {
+	h := e.header.Clone()
+	// Cookies are the jar's business: a cached Set-Cookie would leak
+	// session cookies to disk.
+	h.Del("Set-Cookie")
+	h.Del("Set-Cookie2")
+	partition, _, _ := strings.Cut(e.key, "\n")
+	vary := make(map[string]string, len(e.vary))
+	for k, v := range e.vary {
+		vary[k] = v
+	}
+	return &CachedResponse{Key: e.key, Partition: partition, URL: e.url, Status: e.status, Header: h,
+		Body: e.body, RequestTime: e.reqTime, ResponseTime: e.respTime, Vary: vary}
+}
+
+// persistable reports whether an entry may be written to the Store: a
+// response that varies on Cookie or Authorization would put those request
+// header values (session cookies, credentials) on disk.
+func (e *cacheEntry) persistable() bool {
+	for k := range e.vary {
+		switch k {
+		case "Cookie", "Authorization":
+			return false
+		}
+	}
+	return true
+}
+
+func entryFromStored(r *CachedResponse) *cacheEntry {
+	e := &cacheEntry{key: r.Key, url: r.URL, status: r.Status, header: r.Header.Clone(), body: r.Body,
+		reqTime: r.RequestTime, respTime: r.ResponseTime, vary: map[string]string{}}
+	if e.header == nil {
+		e.header = http.Header{}
+	}
+	for k, v := range r.Vary {
+		e.vary[http.CanonicalHeaderKey(k)] = v
+	}
+	return e
 }
 
 // NewCache creates a cache bounded to maxBytes (<= 0: 64 MiB).
@@ -211,10 +287,30 @@ func (c *Cache) lookup(u *url.URL, reqHeader http.Header) *cacheEntry {
 
 // lookupIn is lookup within a cache partition.
 func (c *Cache) lookupIn(partition string, u *url.URL, reqHeader http.Header) *cacheEntry {
+	key := partitionedKey(partition, u)
+	c.mu.Lock()
+	e := c.entries[key]
+	c.mu.Unlock()
+	if e == nil && c.Store != nil {
+		// Second level: load from the store (outside the lock: it may do
+		// I/O) and promote into memory.
+		if r, ok := c.Store.Load(key); ok && r != nil && r.Key == key && r.URL == cacheKey(u) && r.Status >= 100 && r.Status <= 999 {
+			ne := entryFromStored(r)
+			c.mu.Lock()
+			if c.entries == nil {
+				c.entries = map[string]*cacheEntry{}
+				c.lru = list.New()
+			}
+			if e = c.entries[key]; e == nil {
+				e = ne
+				c.insertLocked(e)
+			}
+			c.mu.Unlock()
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	e := c.entries[partitionedKey(partition, u)]
-	if e == nil || !e.varyMatches(reqHeader) {
+	if e = c.entries[key]; e == nil || !e.varyMatches(reqHeader) {
 		return nil
 	}
 	c.lru.MoveToFront(e.elem)
@@ -274,12 +370,29 @@ func (c *Cache) storeIn(partition string, u *url.URL, reqHeader http.Header, sta
 	e := &cacheEntry{key: partitionedKey(partition, u), url: cacheKey(u), status: status, header: respHeader.Clone(), body: append([]byte(nil), body...),
 		reqTime: reqTime, respTime: respTime, vary: vary}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.entries == nil {
 		c.entries = map[string]*cacheEntry{}
 		c.lru = list.New()
 	}
 	c.removeLocked(e.key)
+	c.insertLocked(e)
+	var stored *CachedResponse
+	persist := e.persistable()
+	if c.Store != nil && persist {
+		stored = e.toStored()
+	}
+	c.mu.Unlock()
+	switch {
+	case stored != nil:
+		c.Store.Save(stored)
+	case c.Store != nil && !persist:
+		c.Store.Delete(e.key) // don't let an older persisted version resurface
+	}
+}
+
+// insertLocked adds e (not yet present) and evicts LRU entries beyond the
+// memory budget.
+func (c *Cache) insertLocked(e *cacheEntry) {
 	e.elem = c.lru.PushFront(e)
 	c.entries[e.key] = e
 	c.size += entrySize(e)
@@ -313,22 +426,25 @@ func (c *Cache) removeLocked(key string) {
 
 // Invalidate removes the entries for u (in every partition).
 func (c *Cache) Invalidate(u *url.URL) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	target := cacheKey(u)
+	c.mu.Lock()
 	for key, e := range c.entries {
 		if e.url == target {
 			c.removeLocked(key)
 		}
+	}
+	c.mu.Unlock()
+	if c.Store != nil {
+		c.Store.DeleteURL(target)
 	}
 }
 
 // freshen updates a stored entry after a 304 Not Modified.
 func (c *Cache) freshen(partition string, u *url.URL, h304 http.Header, reqTime, respTime time.Time) *cacheEntry {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	e := c.entries[partitionedKey(partition, u)]
 	if e == nil {
+		c.mu.Unlock()
 		return nil
 	}
 	old := entrySize(e)
@@ -344,6 +460,14 @@ func (c *Cache) freshen(partition string, u *url.URL, h304 http.Header, reqTime,
 	c.lru.MoveToFront(e.elem)
 	cp := *e
 	cp.header = e.header.Clone()
+	var stored *CachedResponse
+	if c.Store != nil && e.persistable() {
+		stored = e.toStored()
+	}
+	c.mu.Unlock()
+	if stored != nil {
+		c.Store.Save(stored)
+	}
 	return &cp
 }
 
@@ -361,11 +485,14 @@ func (c *Cache) Size() int64 {
 	return c.size
 }
 
-// Clear empties the cache.
+// Clear empties the cache (and its Store).
 func (c *Cache) Clear() {
 	c.mu.Lock()
 	c.entries = map[string]*cacheEntry{}
 	c.lru = list.New()
 	c.size = 0
 	c.mu.Unlock()
+	if c.Store != nil {
+		c.Store.Clear()
+	}
 }

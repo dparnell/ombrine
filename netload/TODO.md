@@ -4,9 +4,34 @@
 - Size caps before buffering: body 50 MiB default (images 32 MiB,
   scripts/styles 16 MiB, per-request override), 256 KiB response headers,
   64 MiB serialized data: URLs, 20 redirects.
-- Content-Encoding gzip/x-gzip/deflate (zlib or raw); at most 2 nested
-  layers; decompressed output capped by the body limit and aborted when
-  > 10 MiB and > 100x the compressed size.
+- Content-Encoding gzip/x-gzip/deflate (zlib or raw), br (internal/brotli)
+  and zstd (internal/zstd, own RFC 8878 decoder, window capped at 8 MiB per
+  RFC 9659, dictionaries rejected); `Accept-Encoding: gzip, deflate, br,
+  zstd`. At most 2 nested layers; decompressed output capped by the body
+  limit and aborted when > 10 MiB and > 100x the compressed size (br/zstd
+  decode whole buffers and are handed min(limit, ratio cap) as their
+  output cap, so they stop without allocating past it).
+- HTTP/2: the default transport negotiates h2 via ALPN
+  (ForceAttemptHTTP2, needed because of the custom dialer/TLS config) and
+  falls back to HTTP/1.1. Body caps and the Fetch timeout apply per stream
+  (tested: a stalled or oversized stream fails alone, the shared
+  connection survives). The 256 KiB response header cap also applies, but
+  an oversized h2 header block is a connection error (HPACK can't be
+  resynchronized), which only affects that server's own connection.
+  `Response.Proto` reports the protocol. Alt-Svc is ignored (no HTTP/3).
+- HSTS (hsts.go): built-in preload list (hsts_preload.txt, ~450 curated
+  hosts/TLDs) plus Strict-Transport-Security learned only from https
+  responses with a verified chain, never for IP hosts; max-age capped at
+  1 year, max-age=0 deletes, includeSubDomains, invalid/duplicate
+  directives void the header, 10000 entries max. http(ws) URLs of known
+  hosts are rewritten to https(wss) before connecting, on every redirect
+  hop (port 80 → 443, other ports kept); not counted as a redirect.
+- Mixed Content (mixed.go): `MixedContentPolicy(req, target)` keyed on
+  Initiator/TopLevel; applied on every hop unless
+  `Loader.AllowMixedContent`. https contexts: script/style/iframe/font/
+  object/fetch to http → ErrMixedContent; image/media → upgraded to https
+  (Chrome autoupgrade, no http fallback); loopback targets and top-level
+  navigations allowed.
 - Timeouts: dial 15s, TLS handshake 15s, response header 30s, idle conn
   90s, whole fetch 60s (Loader.Timeout); context cancellation.
 - TLS: stdlib, MinVersion TLS 1.2, verification always on.
@@ -32,20 +57,28 @@
   about:blank/srcdoc documents, or leave it about:).
 - Forbidden methods (CONNECT/TRACE/TRACK) are refused; a Referrer-Policy
   response header on a redirect applies to the following hops.
+- Persistence hooks for package profile: `CookieJar.OnChange`/`Import`
+  (only persistent-cookie changes notify), `HSTS.OnChange`/`Entries`/
+  `Import`, `Cache.Store` (a `CacheStore` second level: write-through
+  without Set-Cookie, never for responses varying on Cookie/Authorization;
+  Invalidate/Clear propagate; partition keys kept in `CachedResponse`).
 
 ## Known gaps
-- No brotli or zstd decoding (not advertised in Accept-Encoding; a server
-  sending them anyway yields ErrUnsupportedEncoding).
+- `internal/brotli` duplicates `gfx/text/internal/brotli` (see its
+  README.md) until gfx/text switches its import.
+- No DNS-over-HTTPS option (system resolver via net.Dialer).
 - Whole bodies are buffered; no streaming/progress API, no Range requests.
-- CORS, mixed-content blocking, CSP, HSTS and Sec-Fetch-* headers are not
-  implemented here (CORS checks belong to webapi using Response.Header and
+- CORS, CSP and Sec-Fetch-* headers are not implemented here (CORS
+  checks belong to internal/secfetch / webapi using Response.Header and
   Request.Credentials; IsForbiddenRequestHeader is provided for filtering
   script-supplied headers).
-- HTTP cache: memory only, no stale-while-revalidate, no request
-  coalescing of concurrent identical fetches, s-maxage ignored (private
-  cache), POST/PUT invalidate only the target URL.
-- Cookie jar is not persisted; Partitioned (CHIPS) attribute ignored; no
-  2-minute "Lax+POST" exception for default-Lax cookies.
+- HTTP cache: memory, optionally backed by profile.DiskCache; no
+  stale-while-revalidate, no request coalescing of concurrent identical
+  fetches, s-maxage ignored (private cache), POST/PUT invalidate only the
+  target URL.
+- Cookie jar persistence lives in package profile; Partitioned (CHIPS)
+  attribute ignored; no 2-minute "Lax+POST" exception for default-Lax
+  cookies.
 - URL parsing builds on net/url: IPv4 shorthand (http://0x7f.1/) isn't
   normalized, queries are always UTF-8 percent-encoded (no document-charset
   query encoding), "%zz" in paths serializes as "%25zz".

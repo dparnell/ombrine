@@ -2,7 +2,9 @@
 // (pure-Go TLS), file:, data:, about:blank and registered schemes (e.g.
 // blob: from webapi). It handles redirects, cookies, an in-memory HTTP
 // cache, Content-Encoding with decompression-bomb protection, MIME
-// sniffing, charset sniffing/decoding and WHATWG-style URL parsing.
+// sniffing, charset sniffing/decoding and WHATWG-style URL parsing. It
+// also enforces HSTS (preload list + Strict-Transport-Security) and the
+// Mixed Content rules for requests made by https documents.
 //
 // All input from the network is treated as hostile: every body, header,
 // URL and label is size-capped before buffering, and malformed input
@@ -157,6 +159,9 @@ type Response struct {
 	Redirected  bool
 	FromCache   bool
 	NoSniff     bool
+	// Proto is the protocol of the final response ("HTTP/2.0",
+	// "HTTP/1.1"); empty for cached and non-HTTP responses.
+	Proto string
 }
 
 // OK reports a 2xx status.
@@ -245,6 +250,13 @@ type Loader struct {
 	// semantics, other jars the plain http.CookieJar interface.
 	Jar   http.CookieJar
 	Cache *Cache
+	// HSTS upgrades http requests to known HSTS hosts before connecting
+	// and learns Strict-Transport-Security headers. nil disables HSTS.
+	HSTS *HSTS
+	// AllowMixedContent disables the Mixed Content checks (see
+	// MixedContentPolicy), which are otherwise applied to every request
+	// and redirect hop.
+	AllowMixedContent bool
 
 	UserAgent      string
 	AcceptLanguage string
@@ -266,9 +278,11 @@ type Loader struct {
 	schemes sync.Map // string -> SchemeHandler
 }
 
-// NewLoader returns a Loader with a CookieJar and a 64 MiB Cache.
+// NewLoader returns a Loader with a CookieJar, a 64 MiB Cache and an HSTS
+// store (built-in preload list, memory only). Use package profile for
+// persistent state.
 func NewLoader() *Loader {
-	return &Loader{Jar: NewCookieJar(), Cache: NewCache(0)}
+	return &Loader{Jar: NewCookieJar(), Cache: NewCache(0), HSTS: NewHSTS()}
 }
 
 // NewTransport returns the hardened HTTP transport used by default.

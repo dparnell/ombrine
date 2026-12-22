@@ -1,0 +1,15 @@
+# internal/brotli
+
+Pure-Go Brotli (RFC 7932) decoder used by `netload` for the `br`
+Content-Encoding.
+
+This is a verbatim copy of `gfx/text/internal/brotli` (the WOFF2 decoder's
+Brotli implementation, owned by gfx/text). Go `internal/` visibility rules
+prevent netload from importing that package, so the code was duplicated
+rather than moved while other agents own gfx/text.
+
+**Planned consolidation:** gfx/text should switch its import to
+`browser/internal/brotli` and delete `gfx/text/internal/brotli`. Until then,
+fixes to either copy must be applied to both (`diff -r` the two directories;
+only this README and the package doc comment differ, plus the extra
+known-answer/fuzz tests in this copy).

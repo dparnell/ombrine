@@ -34,6 +34,8 @@ images, fonts, network data) is parsed by memory-safe Go code.
 | `imagecodec` | 1 | Our own PNG/APNG, JPEG, GIF, WebP, BMP, ICO decoders + own inflate (no stdlib/x decoders); strict limits, fuzzed |
 | `gfx/text` | 1 | Font loading (sfnt via x/image), glyph outlines → gfx paths, shaping basics, line metrics |
 | `netload` | 1 | Resource loading: http(s), file, data:, about:; cookies; charset sniffing |
+| `internal/brotli`, `internal/zstd` | netload | Pure-Go Brotli (copy of gfx/text's) and Zstandard (RFC 8878) decoders with output/window caps |
+| `profile` | netload | On-disk user profile: persistent cookies, HSTS, HTTP disk cache, localStorage, history, bookmarks; in-memory private mode |
 | `platform` | 1 | Window abstraction; `platform/x11` (pure-Go X11 wire protocol), `platform/headless` |
 | `style` | done | dom↔css glue: css.Element wrapper, querySelector hook, sheet collection, cached ComputedStyle per node |
 | `xml` | 2 | Own XML parser → dom.Document (SVG files, XHTML); no DTD/entity expansion beyond predefined |

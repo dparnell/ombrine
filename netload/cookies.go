@@ -59,6 +59,10 @@ type CookieJar struct {
 	MaxPerDomain int
 	MaxTotal     int
 	MaxSize      int
+	// OnChange, if set, is called (outside the jar's lock, possibly from
+	// several goroutines) after a persistent cookie was added, changed or
+	// removed, e.g. to save the jar. Session-only changes don't call it.
+	OnChange func()
 
 	mu       sync.Mutex
 	byDomain map[string]map[string]*Cookie // registrable domain -> id -> cookie
@@ -174,49 +178,69 @@ func (j *CookieJar) SetCookiesFromResponse(u *url.URL, cookies []*http.Cookie, c
 	if len(cookies) > 200 {
 		cookies = cookies[:200]
 	}
+	changed := false
 	for _, c := range cookies {
-		j.setOne(u, c, ctx)
+		if _, p := j.setOneP(u, c, ctx); p {
+			changed = true
+		}
+	}
+	if changed {
+		j.changed()
+	}
+}
+
+func (j *CookieJar) changed() {
+	if j.OnChange != nil {
+		j.OnChange()
 	}
 }
 
 // setOne stores one cookie; it reports whether the cookie was accepted.
 func (j *CookieJar) setOne(u *url.URL, c *http.Cookie, ctx CookieContext) bool {
+	ok, _ := j.setOneP(u, c, ctx)
+	return ok
+}
+
+// setOneP is setOne that also reports whether persistent state changed
+// (a persistent cookie was stored, or a stored persistent cookie was
+// replaced or deleted).
+func (j *CookieJar) setOneP(u *url.URL, c *http.Cookie, ctx CookieContext) (ok, persist bool) {
 	if u == nil || c == nil {
-		return false
+		return false, false
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "http", "https", "ws", "wss":
 	default:
-		return false
+		return false, false
 	}
 	host := canonicalHost(u)
 	if host == "" {
-		return false
+		return false, false
 	}
 	maxSize := j.MaxSize
 	if maxSize <= 0 {
 		maxSize = DefaultMaxCookieSize
 	}
 	if len(c.Name)+len(c.Value) > maxSize || (c.Name == "" && c.Value == "") {
-		return false
+		return false, false
 	}
 	secureURL := cookieURLSecure(u)
 	if ctx.FromScript && c.HttpOnly {
-		return false
+		return false, false
 	}
 	// Domain attribute.
 	domain, hostOnly := host, true
 	if d := strings.TrimSuffix(strings.TrimPrefix(strings.ToLower(c.Domain), "."), "."); d != "" {
 		if isPublicSuffix(d) {
 			if d != host {
-				return false
+				return false, false
 			}
 		} else {
 			if !domainMatch(host, d) {
-				return false
+				return false, false
 			}
 			if isIPHost(host) && d != host {
-				return false
+				return false, false
 			}
 			domain, hostOnly = d, d == host && isIPHost(host)
 		}
@@ -226,23 +250,23 @@ func (j *CookieJar) setOne(u *url.URL, c *http.Cookie, ctx CookieContext) bool {
 		path = defaultCookiePath(u.EscapedPath())
 	}
 	if len(path) > maxCookiePathLen {
-		return false
+		return false, false
 	}
 	if c.Secure && !secureURL {
-		return false
+		return false, false
 	}
 	lname := strings.ToLower(c.Name)
 	if strings.HasPrefix(lname, "__secure-") && (!c.Secure || !secureURL) {
-		return false
+		return false, false
 	}
 	if strings.HasPrefix(lname, "__host-") && (!c.Secure || !secureURL || !hostOnly || path != "/") {
-		return false
+		return false, false
 	}
 	if c.SameSite == http.SameSiteNoneMode && !c.Secure {
-		return false
+		return false, false
 	}
 	if c.SameSite != http.SameSiteNoneMode && !SameSite(u, ctx.SiteForCookies) && !(ctx.TopLevelNav && !ctx.FromScript) {
-		return false
+		return false, false
 	}
 	now := j.clock()
 	var expires time.Time
@@ -275,21 +299,22 @@ func (j *CookieJar) setOne(u *url.URL, c *http.Cookie, ctx CookieContext) bool {
 	if !c.Secure && !secureURL {
 		for _, old := range bucket {
 			if old.Secure && old.Name == c.Name && (domainMatch(domain, old.Domain) || domainMatch(old.Domain, domain)) && pathMatch(path, old.Path) {
-				return false
+				return false, false
 			}
 		}
 	}
 	id := cookieID(c.Name, domain, path)
 	old := bucket[id]
 	if old != nil && old.HttpOnly && ctx.FromScript {
-		return false
+		return false, false
 	}
 	if persistent && !expires.After(now) {
 		if old != nil {
 			delete(bucket, id)
 			j.count--
+			return true, old.Persistent
 		}
-		return true
+		return true, false
 	}
 	nc := &Cookie{Name: c.Name, Value: c.Value, Domain: domain, Path: path, HostOnly: hostOnly,
 		Secure: c.Secure, HttpOnly: c.HttpOnly, SameSite: c.SameSite, Persistent: persistent,
@@ -308,8 +333,9 @@ func (j *CookieJar) setOne(u *url.URL, c *http.Cookie, ctx CookieContext) bool {
 		j.count++
 	}
 	bucket[id] = nc
+	before := j.count
 	j.enforceLimits(reg, now)
-	return true
+	return true, persistent || (old != nil && old.Persistent) || j.count < before
 }
 
 // enforceLimits evicts expired, then least recently used cookies.
@@ -505,7 +531,11 @@ func (j *CookieJar) SetDocumentCookie(u, siteForCookies *url.URL, line string) b
 			return false
 		}
 	}
-	return j.setOne(u, c, CookieContext{SiteForCookies: siteForCookies, FromScript: true})
+	ok, p := j.setOneP(u, c, CookieContext{SiteForCookies: siteForCookies, FromScript: true})
+	if p {
+		j.changed()
+	}
+	return ok
 }
 
 // All returns a snapshot of all unexpired cookies.
@@ -539,4 +569,66 @@ func (j *CookieJar) Clear() {
 	j.byDomain = map[string]map[string]*Cookie{}
 	j.count = 0
 	j.mu.Unlock()
+	j.changed()
+}
+
+// Import adds previously saved cookies (e.g. from a profile) without
+// calling OnChange. Expired and malformed cookies are dropped, limits
+// are enforced, and an existing cookie with the same name, domain and
+// path is replaced. Imported cookies keep their Created/LastAccess times.
+func (j *CookieJar) Import(cookies []Cookie) {
+	now := j.clock()
+	maxSize := j.MaxSize
+	if maxSize <= 0 {
+		maxSize = DefaultMaxCookieSize
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.byDomain == nil {
+		j.byDomain = map[string]map[string]*Cookie{}
+	}
+	touched := map[string]bool{}
+	for _, c := range cookies {
+		domain := strings.TrimSuffix(strings.TrimPrefix(strings.ToLower(c.Domain), "."), ".")
+		if domain == "" || len(domain) > 253 || strings.ContainsAny(domain, "/ \t\r\n@;") ||
+			len(c.Name)+len(c.Value) > maxSize || (c.Name == "" && c.Value == "") ||
+			strings.ContainsAny(c.Name, ";=\r\n\x00") || strings.ContainsAny(c.Value, ";\r\n\x00") ||
+			c.Path == "" || c.Path[0] != '/' || len(c.Path) > maxCookiePathLen ||
+			(c.Persistent && !c.Expires.After(now)) {
+			continue
+		}
+		if c.Persistent && c.Expires.After(now.Add(maxCookieAge)) {
+			c.Expires = now.Add(maxCookieAge)
+		}
+		if !c.HostOnly && isPublicSuffix(domain) {
+			continue
+		}
+		nc := c
+		nc.Domain = domain
+		if nc.Created.IsZero() || nc.Created.After(now) {
+			nc.Created = now
+		}
+		if nc.LastAccess.IsZero() || nc.LastAccess.After(now) {
+			nc.LastAccess = nc.Created
+		}
+		reg := registrableDomain(domain)
+		bucket := j.byDomain[reg]
+		if bucket == nil {
+			bucket = map[string]*Cookie{}
+			j.byDomain[reg] = bucket
+		}
+		id := cookieID(nc.Name, domain, nc.Path)
+		if old := bucket[id]; old != nil {
+			nc.seq = old.seq
+		} else {
+			j.seq++
+			nc.seq = j.seq
+			j.count++
+		}
+		bucket[id] = &nc
+		touched[reg] = true
+	}
+	for reg := range touched {
+		j.enforceLimits(reg, now)
+	}
 }

@@ -20,6 +20,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"browser/internal/brotli"
 )
 
 func mustURL(t *testing.T, s string) *url.URL {
@@ -293,6 +295,7 @@ func TestContentEncoding(t *testing.T) {
 	serve("/double", "gzip, gzip", gz(gz(payload)))
 	serve("/triple", "gzip, gzip, gzip", gz(gz(gz(payload))))
 	serve("/br", "br", []byte("xx"))
+	serve("/compress", "compress", []byte("xx"))
 	serve("/badgzip", "gzip", []byte("not gzip at all"))
 	serve("/bomb", "gzip", gz(make([]byte, 30<<20)))
 	srv := httptest.NewServer(mux)
@@ -308,7 +311,7 @@ func TestContentEncoding(t *testing.T) {
 			t.Errorf("%s: Content-Encoding not removed", p)
 		}
 	}
-	for p, want := range map[string]error{"/triple": ErrTooManyEncodings, "/br": ErrUnsupportedEncoding, "/bomb": ErrDecompressionBomb} {
+	for p, want := range map[string]error{"/triple": ErrTooManyEncodings, "/compress": ErrUnsupportedEncoding, "/br": brotli.ErrFormat, "/bomb": ErrDecompressionBomb} {
 		if _, err := get(t, l, srv.URL+p); !errors.Is(err, want) {
 			t.Errorf("%s: got %v want %v", p, err, want)
 		}
@@ -555,13 +558,13 @@ func TestReferrerAndHeaders(t *testing.T) {
 	if ua := hdr().Get("User-Agent"); ua != DefaultUserAgent {
 		t.Errorf("UA %q", ua)
 	}
-	if ae := hdr().Get("Accept-Encoding"); ae != "gzip, deflate" {
+	if ae := hdr().Get("Accept-Encoding"); ae != "gzip, deflate, br, zstd" {
 		t.Errorf("Accept-Encoding %q", ae)
 	}
 	// Caller headers can't override loader-controlled ones.
 	l.Fetch(context.Background(), Request{URL: mustURL(t, plain.URL+"/x"),
 		Header: http.Header{"Cookie": {"evil=1"}, "Host": {"evil"}, "X-Custom": {"ok"}, "Accept-Encoding": {"br"}}})
-	if hdr().Get("Cookie") != "" || hdr().Get("X-Custom") != "ok" || hdr().Get("Accept-Encoding") != "gzip, deflate" {
+	if hdr().Get("Cookie") != "" || hdr().Get("X-Custom") != "ok" || hdr().Get("Accept-Encoding") != "gzip, deflate, br, zstd" {
 		t.Errorf("header filtering: %v", hdr())
 	}
 	// Embedded credentials.
