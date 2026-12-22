@@ -1,0 +1,603 @@
+package css
+
+import (
+	"reflect"
+	"strings"
+)
+
+// MatchContext carries state for selector matching.
+type MatchContext struct {
+	// Scope is the :scope element (nil: :scope matches the root).
+	Scope Element
+	// Quirks enables quirks-mode matching (case-insensitive class and ID).
+	Quirks bool
+
+	hasAnchor Element
+	steps     int
+	scopeRoot Element // @scope root for the rule being matched
+	nthCache  map[nthKey]int
+}
+
+type nthKey struct {
+	el           Element
+	last, ofType bool
+	of           *Selector
+}
+
+// maxMatchSteps bounds the work for a single top-level match (pathological
+// :has / nth-of selectors on large trees).
+const maxMatchSteps = 4 << 20
+
+func isNilElement(e Element) bool {
+	if e == nil {
+		return true
+	}
+	v := reflect.ValueOf(e)
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface, reflect.Func, reflect.Chan:
+		return v.IsNil()
+	}
+	return false
+}
+
+func norm(e Element) Element {
+	if isNilElement(e) {
+		return nil
+	}
+	return e
+}
+
+func parentOf(e Element) Element { return norm(e.Parent()) }
+func prevOf(e Element) Element   { return norm(e.PrevElementSibling()) }
+func nextOf(e Element) Element   { return norm(e.NextElementSibling()) }
+func firstOf(e Element) Element  { return norm(e.FirstElementChild()) }
+
+func sameElement(a, b Element) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	ta := reflect.TypeOf(a)
+	if ta != reflect.TypeOf(b) || !ta.Comparable() {
+		return false
+	}
+	return a == b
+}
+
+// Matches reports whether e matches any selector of the list. Selectors with
+// pseudo-elements never match elements.
+func (l SelectorList) Matches(e Element) bool {
+	return l.MatchesContext(e, &MatchContext{})
+}
+
+// MatchesContext is Matches with an explicit context.
+func (l SelectorList) MatchesContext(e Element, ctx *MatchContext) bool {
+	if isNilElement(e) {
+		return false
+	}
+	if ctx == nil {
+		ctx = &MatchContext{}
+	}
+	ctx.steps = 0
+	for _, s := range l {
+		if s.PseudoElement != PseudoNone {
+			continue
+		}
+		if s.matches(e, ctx) {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchesElement reports whether the selector matches e as its subject,
+// ignoring any pseudo-element (the caller handles pseudo-element routing).
+func (s *Selector) MatchesElement(e Element, ctx *MatchContext) bool {
+	if ctx == nil {
+		ctx = &MatchContext{}
+	}
+	return s.matches(e, ctx)
+}
+
+func (s *Selector) matches(e Element, ctx *MatchContext) bool {
+	return matchComplex(s, 0, e, ctx) == mrMatched
+}
+
+type matchResult uint8
+
+const (
+	mrMatched matchResult = iota
+	mrRestartLaterSibling
+	mrRestartDescendant
+	mrNotMatchedGlobally
+)
+
+// matchComplex implements right-to-left matching with the failure-status
+// pruning used by Servo/WebKit to avoid exponential backtracking.
+func matchComplex(s *Selector, idx int, e Element, ctx *MatchContext) matchResult {
+	ctx.steps++
+	if ctx.steps > maxMatchSteps {
+		return mrNotMatchedGlobally
+	}
+	c := &s.compounds[idx]
+	if !matchCompound(c, e, ctx) {
+		return mrRestartLaterSibling
+	}
+	if idx == len(s.compounds)-1 {
+		return mrMatched
+	}
+	comb := c.comb
+	notFound := mrNotMatchedGlobally
+	if comb == CombNextSibling || comb == CombSubsequentSibling {
+		notFound = mrRestartDescendant
+	}
+	next := func(x Element) Element {
+		switch comb {
+		case CombChild, CombDescendant:
+			return parentOf(x)
+		default:
+			return prevOf(x)
+		}
+	}
+	cand := next(e)
+	for {
+		if cand == nil {
+			return notFound
+		}
+		r := matchComplex(s, idx+1, cand, ctx)
+		switch {
+		case r == mrMatched || r == mrNotMatchedGlobally || comb == CombNextSibling:
+			return r
+		case comb == CombChild:
+			return mrRestartDescendant
+		case r == mrRestartDescendant && comb == CombSubsequentSibling:
+			return r
+		}
+		cand = next(cand)
+	}
+}
+
+func matchCompound(c *compound, e Element, ctx *MatchContext) bool {
+	for i := range c.simples {
+		if !matchSimple(&c.simples[i], e, ctx) {
+			return false
+		}
+	}
+	return true
+}
+
+// HTMLElementInDocument may be implemented by an Element to report whether
+// it is an HTML element in an HTML document (XHTML documents use
+// case-sensitive matching). Without it, the HTML namespace decides.
+type HTMLElementInDocument interface{ IsHTML() bool }
+
+func isHTML(e Element) bool {
+	if h, ok := e.(HTMLElementInDocument); ok {
+		return h.IsHTML()
+	}
+	return e.Namespace() == NamespaceHTML
+}
+
+func matchNS(s *simple, e Element) bool {
+	switch s.nsMode {
+	case nsNone:
+		return e.Namespace() == ""
+	case nsURI:
+		return e.Namespace() == s.ns
+	}
+	return true
+}
+
+func matchSimple(s *simple, e Element, ctx *MatchContext) bool {
+	switch s.kind {
+	case skUniversal:
+		return matchNS(s, e)
+	case skType:
+		if !matchNS(s, e) {
+			return false
+		}
+		if isHTML(e) {
+			return e.LocalName() == s.name
+		}
+		return e.LocalName() == s.nameRaw
+	case skID:
+		id := e.ID()
+		if ctx.Quirks {
+			return id != "" && strings.EqualFold(id, s.name)
+		}
+		return id == s.name
+	case skClass:
+		if ctx.Quirks {
+			cls, _ := e.Attr("class")
+			for _, c := range strings.Fields(cls) {
+				if strings.EqualFold(c, s.name) {
+					return true
+				}
+			}
+			return false
+		}
+		return e.HasClass(s.name)
+	case skAttr:
+		return matchAttr(s, e)
+	case skNesting:
+		if s.sub == nil {
+			return matchScope(e, ctx)
+		}
+		return matchSubList(s.sub, e, ctx)
+	case skHasAnchor:
+		return sameElement(e, ctx.hasAnchor)
+	case skNever:
+		return false
+	case skPseudoClass:
+		return matchPseudo(s, e, ctx)
+	}
+	return false
+}
+
+func matchScope(e Element, ctx *MatchContext) bool {
+	if ctx.scopeRoot != nil {
+		return sameElement(e, ctx.scopeRoot)
+	}
+	if ctx.Scope != nil {
+		return sameElement(e, ctx.Scope)
+	}
+	return e.IsRoot()
+}
+
+func matchSubList(l SelectorList, e Element, ctx *MatchContext) bool {
+	saved := ctx.hasAnchor
+	defer func() { ctx.hasAnchor = saved }()
+	for _, s := range l {
+		if s.PseudoElement != PseudoNone {
+			continue
+		}
+		if matchComplex(s, 0, e, ctx) == mrMatched {
+			return true
+		}
+	}
+	return false
+}
+
+// HTML attributes whose values match ASCII case-insensitively in selectors.
+var htmlCaseInsensitiveAttrs = map[string]bool{
+	"accept": true, "accept-charset": true, "align": true, "alink": true, "axis": true,
+	"bgcolor": true, "charset": true, "checked": true, "clear": true, "codetype": true,
+	"color": true, "compact": true, "declare": true, "defer": true, "dir": true,
+	"direction": true, "disabled": true, "enctype": true, "face": true, "frame": true,
+	"hreflang": true, "http-equiv": true, "lang": true, "language": true, "link": true,
+	"media": true, "method": true, "multiple": true, "nohref": true, "noresize": true,
+	"noshade": true, "nowrap": true, "readonly": true, "rel": true, "rev": true,
+	"rules": true, "scope": true, "scrolling": true, "selected": true, "shape": true,
+	"target": true, "text": true, "type": true, "valign": true, "valuetype": true,
+	"vlink": true,
+}
+
+func matchAttr(s *simple, e Element) bool {
+	html := isHTML(e)
+	var val string
+	var ok bool
+	switch s.nsMode {
+	case nsURI:
+		if ae, isNS := e.(AttrNSElement); isNS {
+			val, ok = ae.AttrNS(s.ns, s.nameRaw)
+		} else {
+			return false
+		}
+	default:
+		name := s.nameRaw
+		if html {
+			name = s.name
+		}
+		val, ok = e.Attr(name)
+		if !ok && s.nsMode == nsAny {
+			if ae, isNS := e.(AttrNSElement); isNS {
+				for _, ns := range []string{"http://www.w3.org/1999/xlink", "http://www.w3.org/XML/1998/namespace"} {
+					if val, ok = ae.AttrNS(ns, s.nameRaw); ok {
+						break
+					}
+				}
+			}
+		}
+	}
+	if !ok {
+		return false
+	}
+	if s.op == attrExists {
+		return true
+	}
+	ci := s.cf == caseInsensitive || (s.cf == caseDefault && html && htmlCaseInsensitiveAttrs[s.name])
+	want := s.value
+	if ci {
+		val = asciiLower(val)
+		want = asciiLower(want)
+	}
+	switch s.op {
+	case attrEquals:
+		return val == want
+	case attrIncludes:
+		if want == "" || strings.ContainsAny(want, " \t\n\r\f") {
+			return false
+		}
+		for _, f := range strings.Fields(val) {
+			if f == want {
+				return true
+			}
+		}
+		return false
+	case attrDash:
+		return val == want || strings.HasPrefix(val, want+"-")
+	case attrPrefix:
+		return want != "" && strings.HasPrefix(val, want)
+	case attrSuffix:
+		return want != "" && strings.HasSuffix(val, want)
+	case attrSubstr:
+		return want != "" && strings.Contains(val, want)
+	}
+	return false
+}
+
+func sameType(a, b Element) bool {
+	return a.LocalName() == b.LocalName() && a.Namespace() == b.Namespace()
+}
+
+// nthIndex returns the 1-based index of e among siblings (from the end when
+// last), counting only same-type siblings or those matching of.
+func nthIndex(e Element, last, ofType bool, of SelectorList, ctx *MatchContext) int {
+	cacheable := reflect.TypeOf(e).Comparable()
+	var key nthKey
+	if cacheable {
+		key = nthKey{el: e, last: last, ofType: ofType}
+		if len(of) > 0 {
+			key.of = of[0]
+		}
+		if v, ok := ctx.nthCache[key]; ok {
+			return v
+		}
+	}
+	n := nthIndexUncached(e, last, ofType, of, ctx)
+	if cacheable && ctx.steps <= maxMatchSteps {
+		if ctx.nthCache == nil {
+			ctx.nthCache = map[nthKey]int{}
+		}
+		if len(ctx.nthCache) < 1<<16 {
+			ctx.nthCache[key] = n
+		}
+	}
+	return n
+}
+
+func nthIndexUncached(e Element, last, ofType bool, of SelectorList, ctx *MatchContext) int {
+	n := 1
+	step := prevOf
+	if last {
+		step = nextOf
+	}
+	for x := step(e); x != nil; x = step(x) {
+		ctx.steps++
+		if ctx.steps > maxMatchSteps {
+			break
+		}
+		switch {
+		case ofType:
+			if sameType(x, e) {
+				n++
+			}
+		case of != nil:
+			if matchSubList(of, x, ctx) {
+				n++
+			}
+		default:
+			n++
+		}
+	}
+	return n
+}
+
+func nthMatches(a, b, idx int) bool {
+	if a == 0 {
+		return idx == b
+	}
+	d := idx - b
+	if d%a != 0 {
+		return false
+	}
+	return d/a >= 0
+}
+
+func matchPseudo(s *simple, e Element, ctx *MatchContext) bool {
+	switch s.pc {
+	case pcState:
+		if s.state == StateDefined {
+			return e.State(StateDefined) || !strings.Contains(e.LocalName(), "-")
+		}
+		return e.State(s.state)
+	case pcRoot:
+		return e.IsRoot()
+	case pcFirstChild:
+		return prevOf(e) == nil
+	case pcLastChild:
+		return nextOf(e) == nil
+	case pcOnlyChild:
+		return prevOf(e) == nil && nextOf(e) == nil
+	case pcFirstOfType:
+		return nthIndex(e, false, true, nil, ctx) == 1
+	case pcLastOfType:
+		return nthIndex(e, true, true, nil, ctx) == 1
+	case pcOnlyOfType:
+		return nthIndex(e, false, true, nil, ctx) == 1 && nthIndex(e, true, true, nil, ctx) == 1
+	case pcNthChild, pcNthLastChild:
+		if s.sub != nil && !matchSubList(s.sub, e, ctx) {
+			return false
+		}
+		return nthMatches(s.a, s.b, nthIndex(e, s.pc == pcNthLastChild, false, s.sub, ctx))
+	case pcNthOfType, pcNthLastOfType:
+		return nthMatches(s.a, s.b, nthIndex(e, s.pc == pcNthLastOfType, true, nil, ctx))
+	case pcEmpty:
+		return e.IsEmpty()
+	case pcBlank:
+		return e.IsEmpty()
+	case pcNot:
+		return !matchSubList(s.sub, e, ctx)
+	case pcIs, pcWhere:
+		return matchSubList(s.sub, e, ctx)
+	case pcHas:
+		return matchHas(s.sub, e, ctx)
+	case pcLink:
+		return e.State(StateLink)
+	case pcVisited:
+		return e.State(StateVisited)
+	case pcAnyLink:
+		return e.State(StateLink) || e.State(StateVisited)
+	case pcScope:
+		return matchScope(e, ctx)
+	case pcLang:
+		lang := elementLang(e)
+		for _, r := range s.args {
+			if langMatches(lang, r) {
+				return true
+			}
+		}
+		return false
+	case pcDir:
+		return elementDir(e) == s.args[0]
+	case pcHost:
+		return false
+	}
+	return false
+}
+
+func elementLang(e Element) string {
+	if l := e.Lang(); l != "" {
+		return l
+	}
+	for x := e; x != nil; x = parentOf(x) {
+		if v, ok := x.Attr("lang"); ok {
+			return v
+		}
+		if v, ok := x.Attr("xml:lang"); ok {
+			return v
+		}
+	}
+	return ""
+}
+
+// langMatches implements extended filtering of BCP 47 language ranges.
+func langMatches(tag, rng string) bool {
+	if rng == "" {
+		return tag == ""
+	}
+	if tag == "" {
+		return false
+	}
+	t := strings.Split(asciiLower(tag), "-")
+	r := strings.Split(asciiLower(rng), "-")
+	if r[0] != "*" && r[0] != t[0] {
+		return false
+	}
+	ti := 1
+	for ri := 1; ri < len(r); ri++ {
+		if r[ri] == "*" {
+			continue
+		}
+		for {
+			if ti >= len(t) {
+				return false
+			}
+			if t[ti] == r[ri] {
+				ti++
+				break
+			}
+			if len(t[ti]) == 1 {
+				return false
+			}
+			ti++
+		}
+	}
+	return true
+}
+
+func elementDir(e Element) string {
+	if d, ok := e.(DirElement); ok {
+		if v := d.Dir(); v != "" {
+			return v
+		}
+	}
+	for x := e; x != nil; x = parentOf(x) {
+		if v, ok := x.Attr("dir"); ok {
+			switch asciiLower(v) {
+			case "rtl":
+				return "rtl"
+			case "ltr":
+				return "ltr"
+			}
+		}
+	}
+	return "ltr"
+}
+
+func matchHas(list SelectorList, e Element, ctx *MatchContext) bool {
+	saved := ctx.hasAnchor
+	defer func() { ctx.hasAnchor = saved }()
+	for _, s := range list {
+		ctx.hasAnchor = e
+		if len(s.compounds) < 2 {
+			continue
+		}
+		// the combinator joining the anchor is stored on the compound just
+		// right of the anchor
+		anchorComb := s.compounds[len(s.compounds)-2].comb
+		siblingMode := anchorComb == CombNextSibling || anchorComb == CombSubsequentSibling
+		// does the relative selector contain only child/descendant combinators?
+		if siblingMode {
+			for sib := nextOf(e); sib != nil; sib = nextOf(sib) {
+				if hasSearch(s, sib, ctx, true) {
+					return true
+				}
+				if ctx.steps > maxMatchSteps {
+					return false
+				}
+				if anchorComb == CombNextSibling && onlySiblingCombs(s) {
+					break
+				}
+			}
+			continue
+		}
+		for c := firstOf(e); c != nil; c = nextOf(c) {
+			if hasSearch(s, c, ctx, true) {
+				return true
+			}
+			if ctx.steps > maxMatchSteps {
+				return false
+			}
+		}
+	}
+	return false
+}
+
+func onlySiblingCombs(s *Selector) bool {
+	for i := 0; i < len(s.compounds)-1; i++ {
+		if s.compounds[i].comb != CombNextSibling {
+			return false
+		}
+	}
+	return true
+}
+
+// hasSearch tests e and (if deep) its descendants as the subject.
+func hasSearch(s *Selector, e Element, ctx *MatchContext, deep bool) bool {
+	ctx.steps++
+	if ctx.steps > maxMatchSteps {
+		return false
+	}
+	if matchComplex(s, 0, e, ctx) == mrMatched {
+		return true
+	}
+	if !deep {
+		return false
+	}
+	for c := firstOf(e); c != nil; c = nextOf(c) {
+		if hasSearch(s, c, ctx, true) {
+			return true
+		}
+	}
+	return false
+}

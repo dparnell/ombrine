@@ -1,0 +1,640 @@
+package css
+
+import (
+	"reflect"
+	"sort"
+	"strings"
+	"sync"
+)
+
+// PropID identifies a property in the property table.
+type PropID uint16
+
+type parseFn func(p *vcur) (any, bool)
+type computeFn func(cx *computeCtx, v any) any
+type expandFn func(p *vcur) (map[PropID][]ComponentValue, bool)
+
+type propDef struct {
+	name          string
+	id            PropID
+	inherited     bool
+	initial       string
+	parse         parseFn
+	compute       computeFn
+	format        func(v any) string // computed serialization override
+	field         []int
+	fieldType     reflect.Type
+	longhands     []PropID // shorthands only
+	expand        expandFn
+	priority      uint8 // lower computes first
+	ignored       bool  // accepted and validated but not stored
+	initialTokens []ComponentValue
+	animatable    bool
+}
+
+func (d *propDef) isShorthand() bool { return d.longhands != nil }
+
+var (
+	propTable  = []*propDef{nil} // index 0 unused
+	propByName = map[string]*propDef{}
+	propAlias  = map[string]string{}
+	csType     = reflect.TypeOf(ComputedStyle{})
+)
+
+// PropertyID returns the ID of a property name (aliases resolved), or 0.
+func PropertyID(name string) PropID {
+	if d := lookupProp(name); d != nil {
+		return d.id
+	}
+	return 0
+}
+
+// PropertyName returns the canonical name for an ID.
+func PropertyName(id PropID) string {
+	if int(id) < len(propTable) && id > 0 {
+		return propTable[id].name
+	}
+	return ""
+}
+
+// IsKnownProperty reports whether name is a supported property (or alias).
+func IsKnownProperty(name string) bool {
+	return isCustomPropertyName(name) || lookupProp(name) != nil
+}
+
+// IsShorthand reports whether name is a shorthand property.
+func IsShorthand(name string) bool {
+	d := lookupProp(name)
+	return d != nil && d.isShorthand()
+}
+
+// IsInherited reports whether the property is inherited.
+func IsInherited(name string) bool {
+	if isCustomPropertyName(name) {
+		return true
+	}
+	d := lookupProp(name)
+	return d != nil && d.inherited
+}
+
+// Longhands returns the longhand names of a shorthand (nil for longhands).
+func Longhands(name string) []string {
+	d := lookupProp(name)
+	if d == nil || !d.isShorthand() {
+		return nil
+	}
+	out := make([]string, len(d.longhands))
+	for i, id := range d.longhands {
+		out[i] = propTable[id].name
+	}
+	return out
+}
+
+// AllProperties returns all longhand property names, sorted.
+func AllProperties() []string {
+	ensureInit()
+	var out []string
+	for _, d := range propTable[1:] {
+		if !d.isShorthand() && !d.ignored {
+			out = append(out, d.name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func lookupProp(name string) *propDef {
+	ensureInit()
+	n := asciiLower(name)
+	if a, ok := propAlias[n]; ok {
+		n = a
+	}
+	return propByName[n]
+}
+
+func register(d *propDef) *propDef {
+	d.id = PropID(len(propTable))
+	propTable = append(propTable, d)
+	propByName[d.name] = d
+	return d
+}
+
+// longhand registers a longhand property stored in the named
+// ComputedStyle field ("" for ignored properties).
+func longhand(name string, inherited bool, initial, field string, parse parseFn, compute computeFn) *propDef {
+	d := &propDef{name: name, inherited: inherited, initial: initial, parse: parse, compute: compute, priority: 5}
+	if field != "" {
+		f, ok := csType.FieldByName(field)
+		if !ok {
+			panic("css: no ComputedStyle field " + field)
+		}
+		d.field = f.Index
+		d.fieldType = f.Type
+	} else {
+		d.ignored = true
+	}
+	return register(d)
+}
+
+// ignoredProp registers a property that is accepted (for @supports and
+// CSSOM) but has no effect.
+func ignoredProp(name string, inherited bool, initial string, parse parseFn) *propDef {
+	if parse == nil {
+		parse = parseAnything
+	}
+	return longhand(name, inherited, initial, "", parse, nil)
+}
+
+func parseAnything(p *vcur) (any, bool) {
+	p.i = len(p.v)
+	return nil, true
+}
+
+// shorthandProp registers a shorthand.
+func shorthandProp(name string, longhands []string, expand expandFn) *propDef {
+	d := &propDef{name: name, expand: expand}
+	for _, l := range longhands {
+		ld := propByName[l]
+		if ld == nil {
+			panic("css: unknown longhand " + l + " for " + name)
+		}
+		d.longhands = append(d.longhands, ld.id)
+	}
+	return register(d)
+}
+
+func alias(from, to string) { propAlias[from] = to }
+
+var initOnce sync.Once
+
+func ensureInit() { initOnce.Do(initProperties) }
+
+func initProperties() {
+	defineProperties()
+	defineShorthands()
+	// initial tokens and initial style
+	for _, d := range propTable[1:] {
+		if d.isShorthand() {
+			continue
+		}
+		d.initialTokens = trimWS(ParseComponentValues(d.initial))
+	}
+	buildInitialStyle()
+}
+
+// fieldOf returns the addressable field of cs for d.
+func (d *propDef) fieldOf(cs *ComputedStyle) reflect.Value {
+	return reflect.ValueOf(cs).Elem().FieldByIndex(d.field)
+}
+
+func (d *propDef) set(cs *ComputedStyle, v any) {
+	if d.ignored || v == nil {
+		if !d.ignored && v == nil {
+			d.fieldOf(cs).Set(reflect.Zero(d.fieldType))
+		}
+		return
+	}
+	f := d.fieldOf(cs)
+	rv := reflect.ValueOf(v)
+	if rv.Type() != d.fieldType {
+		if rv.Type().ConvertibleTo(d.fieldType) {
+			rv = rv.Convert(d.fieldType)
+		} else {
+			return
+		}
+	}
+	f.Set(rv)
+}
+
+func (d *propDef) get(cs *ComputedStyle) any {
+	if d.ignored {
+		return nil
+	}
+	return d.fieldOf(cs).Interface()
+}
+
+func (d *propDef) copyFrom(dst, src *ComputedStyle) {
+	if d.ignored {
+		return
+	}
+	d.fieldOf(dst).Set(d.fieldOf(src))
+}
+
+// parseLonghandValue parses a full longhand value.
+func (d *propDef) parseValue(v []ComponentValue, base string) (any, bool) {
+	p := &vcur{v: v, base: base}
+	if p.done() {
+		return nil, false
+	}
+	val, ok := d.parse(p)
+	if !ok || !p.done() {
+		return nil, false
+	}
+	return val, true
+}
+
+// ---------------------------------------------------------------------------
+// compiled declarations
+
+type globalKW uint8
+
+const (
+	gNone globalKW = iota
+	gInherit
+	gInitial
+	gUnset
+	gRevert
+	gRevertLayer
+)
+
+func parseGlobal(v []ComponentValue) globalKW {
+	v = trimWS(v)
+	if len(v) != 1 || v[0].Type != IdentToken {
+		return gNone
+	}
+	switch asciiLower(v[0].Value) {
+	case "inherit":
+		return gInherit
+	case "initial":
+		return gInitial
+	case "unset":
+		return gUnset
+	case "revert":
+		return gRevert
+	case "revert-layer":
+		return gRevertLayer
+	}
+	return gNone
+}
+
+// propDecl is a compiled longhand declaration.
+type propDecl struct {
+	id        PropID
+	custom    string // custom property name (id == 0)
+	value     any    // parsed specified value
+	global    globalKW
+	pending   []ComponentValue // contains var(): substitute at compute time
+	shorthand PropID           // pending value belongs to this shorthand
+	important bool
+	base      string
+}
+
+func containsVar(v []ComponentValue) bool {
+	for i := range v {
+		c := &v[i]
+		if c.Type == FunctionToken {
+			n := asciiLower(c.Value)
+			if n == "var" || n == "env" {
+				return true
+			}
+		}
+		if len(c.Children) > 0 && containsVar(c.Children) {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Declaration) compile() { d.compileBase("") }
+
+func (d *Declaration) compileBase(base string) {
+	if d.valid != 0 {
+		return
+	}
+	d.compiled = compileOne(d.Name, d.Value, d.Important, base)
+	if d.compiled == nil {
+		d.valid = -1
+	} else {
+		d.valid = 1
+	}
+}
+
+func compileDeclsBase(ds []Declaration, base string) []propDecl {
+	var out []propDecl
+	for i := range ds {
+		ds[i].compileBase(base)
+		out = append(out, ds[i].compiled...)
+	}
+	return out
+}
+
+func (p *parser) compileDecls(ds []Declaration) []propDecl {
+	base := ""
+	if p.sheet != nil {
+		base = p.sheet.BaseURL
+	}
+	return compileDeclsBase(ds, base)
+}
+
+func compileDecls(ds []Declaration) []propDecl { return compileDeclsBase(ds, "") }
+
+func compileOne(name string, value []ComponentValue, important bool, base string) []propDecl {
+	if isCustomPropertyName(name) {
+		v := trimWS(value)
+		return []propDecl{{custom: name, pending: v, global: parseGlobal(v), important: important}}
+	}
+	ensureInit()
+	def := lookupProp(name)
+	if def == nil {
+		return nil
+	}
+	value = trimWS(value)
+	if len(value) == 0 {
+		return nil
+	}
+	if g := parseGlobal(value); g != gNone {
+		if def.isShorthand() {
+			out := make([]propDecl, 0, len(def.longhands))
+			for _, id := range def.longhands {
+				out = append(out, propDecl{id: id, global: g, important: important})
+			}
+			return out
+		}
+		return []propDecl{{id: def.id, global: g, important: important}}
+	}
+	if def.name == "all" {
+		return nil // only CSS-wide keywords are valid for all
+	}
+	if containsVar(value) {
+		if def.isShorthand() {
+			out := make([]propDecl, 0, len(def.longhands))
+			for _, id := range def.longhands {
+				out = append(out, propDecl{id: id, pending: value, shorthand: def.id, important: important, base: base})
+			}
+			return out
+		}
+		return []propDecl{{id: def.id, pending: value, important: important, base: base}}
+	}
+	if def.isShorthand() {
+		vals, ok := expandShorthand(def, value, base)
+		if !ok {
+			return nil
+		}
+		out := make([]propDecl, 0, len(def.longhands))
+		for _, id := range def.longhands {
+			out = append(out, propDecl{id: id, value: vals[id], important: important})
+		}
+		return out
+	}
+	v, ok := def.parseValue(value, base)
+	if !ok {
+		return nil
+	}
+	return []propDecl{{id: def.id, value: v, important: important}}
+}
+
+// expandShorthand expands and parses every longhand of a shorthand.
+func expandShorthand(def *propDef, value []ComponentValue, base string) (map[PropID]any, bool) {
+	toks, ok := expandTokens(def, value, base)
+	if !ok {
+		return nil, false
+	}
+	out := make(map[PropID]any, len(def.longhands))
+	for _, id := range def.longhands {
+		ld := propTable[id]
+		v, ok := ld.parseValue(toks[id], base)
+		if !ok {
+			return nil, false
+		}
+		out[id] = v
+	}
+	return out, true
+}
+
+// expandTokens expands a shorthand into per-longhand token lists; missing
+// longhands get their initial value tokens.
+func expandTokens(def *propDef, value []ComponentValue, base string) (map[PropID][]ComponentValue, bool) {
+	p := &vcur{v: trimWS(value), base: base}
+	m, ok := def.expand(p)
+	if !ok || (!p.done() && p.i < len(p.v)) {
+		return nil, false
+	}
+	for _, id := range def.longhands {
+		if t, ok := m[id]; !ok || len(trimWS(t)) == 0 {
+			m[id] = propTable[id].initialTokens
+		}
+	}
+	return m, true
+}
+
+// ---------------------------------------------------------------------------
+// initial style
+
+var initialStyle *ComputedStyle
+
+func buildInitialStyle() {
+	cs := &ComputedStyle{}
+	cs.FontSize = 16
+	cs.rootFontSize = 16
+	cx := &computeCtx{cs: cs, parent: cs, env: &MediaEnv{Width: 1024, Height: 768}}
+	cx.lc = lengthCtx{fontSize: 16, rootFontSize: 16, lineHeight: 19.2, rootLineHeight: 19.2, vw: 1024, vh: 768}
+	ordered := propsByPriority()
+	for _, d := range ordered {
+		if d.ignored {
+			continue
+		}
+		v, ok := d.parseValue(d.initialTokens, "")
+		if !ok {
+			if d.initial != "" {
+				panic("css: bad initial value for " + d.name + ": " + d.initial)
+			}
+			continue
+		}
+		if d.compute != nil {
+			v = d.compute(cx, v)
+		}
+		d.set(cs, v)
+	}
+	cs.Color = Black
+	finalizeColors(cs)
+	initialStyle = cs
+}
+
+var priorityOrder []*propDef
+
+func propsByPriority() []*propDef {
+	if priorityOrder != nil {
+		return priorityOrder
+	}
+	var out []*propDef
+	for _, d := range propTable[1:] {
+		if !d.isShorthand() {
+			out = append(out, d)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].priority < out[j].priority })
+	priorityOrder = out
+	return out
+}
+
+// GetPropertyValue serializes a computed value by property name (as
+// getComputedStyle does). Shorthands serialize from their longhands when
+// possible.
+func (cs *ComputedStyle) GetPropertyValue(name string) string {
+	if isCustomPropertyName(name) {
+		if v, ok := cs.Custom[name]; ok {
+			return SerializeValue(v)
+		}
+		return ""
+	}
+	d := lookupProp(name)
+	if d == nil {
+		return ""
+	}
+	if d.isShorthand() {
+		vals := map[string]string{}
+		for _, id := range d.longhands {
+			ld := propTable[id]
+			vals[ld.name] = cs.GetPropertyValue(ld.name)
+		}
+		return serializeShorthand(d.name, vals)
+	}
+	if d.ignored {
+		return d.initial
+	}
+	if d.name == "line-height" && cs.LineHeight.Kind == LineHeightNumber {
+		// resolved value: numbers serialize as px (as browsers do)
+		return FormatNumber(cs.LineHeight.Value*cs.FontSize) + "px"
+	}
+	v := d.get(cs)
+	if d.format != nil {
+		return d.format(v)
+	}
+	out := formatComputed(v)
+	if d.name == "border-image-slice" && cs.BorderImageFill {
+		out += " fill"
+	}
+	return out
+}
+
+// formatComputed serializes a computed field value by type.
+func formatComputed(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return "none"
+	case string:
+		if x == "" {
+			return "none"
+		}
+		return x
+	case float64:
+		return FormatNumber(x)
+	case int:
+		return FormatNumber(float64(x))
+	case bool:
+		if x {
+			return "true"
+		}
+		return "false"
+	case Length:
+		return x.String()
+	case Image:
+		if x == nil || reflect.ValueOf(x).IsNil() {
+			return "none"
+		}
+		return x.String()
+	case []Image:
+		parts := make([]string, len(x))
+		for i, im := range x {
+			if im == nil {
+				parts[i] = "none"
+			} else {
+				parts[i] = im.String()
+			}
+		}
+		return joinList(parts, "none")
+	case []Length:
+		parts := make([]string, len(x))
+		for i, l := range x {
+			parts[i] = l.String()
+		}
+		return joinList(parts, "none")
+	case []Shadow:
+		parts := make([]string, len(x))
+		for i, s := range x {
+			parts[i] = s.String()
+		}
+		return joinList(parts, "none")
+	case []string:
+		return joinList(x, "none")
+	case []float64:
+		parts := make([]string, len(x))
+		for i, f := range x {
+			parts[i] = FormatNumber(f)
+		}
+		return joinList(parts, "0")
+	case []FilterFunc:
+		parts := make([]string, len(x))
+		for i, f := range x {
+			parts[i] = f.String()
+		}
+		if len(parts) == 0 {
+			return "none"
+		}
+		return strings.Join(parts, " ")
+	case []FontFeature:
+		return formatFeatures(x, false)
+	case []TrackSize:
+		parts := make([]string, len(x))
+		for i, t := range x {
+			parts[i] = t.String()
+		}
+		if len(parts) == 0 {
+			return "auto"
+		}
+		return strings.Join(parts, " ")
+	case interface{ String() string }:
+		return x.String()
+	}
+	// slices of Stringers
+	rv := reflect.ValueOf(v)
+	if rv.Kind() == reflect.String {
+		if rv.String() == "" {
+			return "none"
+		}
+		return rv.String()
+	}
+	if rv.Kind() == reflect.Array {
+		parts := make([]string, rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			parts[i] = formatComputed(rv.Index(i).Interface())
+		}
+		return minimizeBox(parts)
+	}
+	if rv.Kind() == reflect.Slice {
+		parts := make([]string, rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			parts[i] = formatComputed(rv.Index(i).Interface())
+		}
+		return joinList(parts, "none")
+	}
+	return ""
+}
+
+// minimizeBox serializes 2- or 4-value box lists in their shortest form.
+func minimizeBox(p []string) string {
+	switch len(p) {
+	case 2:
+		if p[0] == p[1] {
+			return p[0]
+		}
+	case 4:
+		t, r, b, l := p[0], p[1], p[2], p[3]
+		switch {
+		case t == r && r == b && b == l:
+			return t
+		case t == b && r == l:
+			return t + " " + r
+		case r == l:
+			return t + " " + r + " " + b
+		}
+	}
+	return strings.Join(p, " ")
+}
+
+func joinList(parts []string, empty string) string {
+	if len(parts) == 0 {
+		return empty
+	}
+	return strings.Join(parts, ", ")
+}

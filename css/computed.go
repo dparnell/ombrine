@@ -1,0 +1,447 @@
+package css
+
+// ComputedStyle holds the computed value of every supported property.
+//
+// Conventions for consumers (layout, painting, SVG):
+//   - Lengths are css.Length in computed form: px, %, calc (px/% leaves only),
+//     fr, or keyword units (auto, none, normal, min-content, ...). Resolve
+//     percentages with l.ResolvePx(base) or l.Resolve(...).
+//   - Border/outline/column-rule widths are absolute px (0 when the style is
+//     none/hidden).
+//   - Colors are resolved sRGB. A Color with Current set came from
+//     currentcolor; its RGBA fields already hold the element's color.
+//   - List-valued properties (backgrounds, transitions, animations) keep one
+//     entry per specified item; use BackgroundLayers() for repeated layers.
+//   - Font size is absolute px; font-relative units elsewhere are already
+//     resolved against it.
+//
+// The embedded InheritedStyle and ResetStyle groups exist so that
+// inheritance is a struct copy; their fields are promoted.
+type ComputedStyle struct {
+	InheritedStyle
+	ResetStyle
+
+	// Custom holds custom properties (--x) after var() substitution.
+	// Treat as immutable; it may be shared with the parent.
+	Custom map[string][]ComponentValue
+}
+
+// InheritedStyle groups inherited properties.
+type InheritedStyle struct {
+	Color Color
+
+	FontFamily            []string
+	FontSize              float64 // px
+	FontWeight            float64 // 1..1000
+	FontStyle             FontStyle
+	FontStretch           float64 // percent (100 = normal)
+	FontVariantCaps       FontVariantCaps
+	FontVariantNumeric    string // "normal" or keywords
+	FontVariantLigatures  string
+	FontVariantEastAsian  string
+	FontVariantPosition   FontVariantPosition
+	FontFeatureSettings   []FontFeature
+	FontVariationSettings []FontFeature
+	FontKerning           FontKerning
+	FontOpticalSizing     FontOpticalSizing
+	FontSizeAdjust        float64 // 0 = none
+	FontSynthesis         string
+	LineHeight            LineHeight
+
+	TextAlign             TextAlign
+	TextAlignLast         TextAlignLast
+	TextJustify           TextJustify
+	TextIndent            TextIndent
+	TextTransform         TextTransform
+	WhiteSpaceCollapse    WhiteSpaceCollapse
+	TextWrapMode          TextWrapMode
+	TextWrapStyle         TextWrapStyle
+	WordBreak             WordBreak
+	OverflowWrap          OverflowWrap
+	LineBreak             LineBreak
+	Hyphens               Hyphens
+	LetterSpacing         Length // normal or px/%
+	WordSpacing           Length
+	TabSize               Length // UnitNumber = number of spaces
+	Direction             Direction
+	WritingMode           WritingMode
+	TextOrientation       TextOrientation
+	TextRendering         TextRendering
+	TextShadow            []Shadow
+	TextUnderlinePosition TextUnderlinePosition
+	TextUnderlineOffset   Length
+	TextDecorationSkipInk TextDecorationSkipInk
+
+	ListStyleType     CounterStyleRef
+	ListStylePosition ListStylePosition
+	ListStyleImage    Image
+
+	Visibility        Visibility
+	Cursor            Cursor
+	Quotes            Quotes
+	BorderCollapse    BorderCollapse
+	BorderSpacing     Spacing
+	CaptionSide       CaptionSide
+	EmptyCells        EmptyCells
+	PointerEvents     PointerEvents
+	CaretColor        AutoColor
+	AccentColor       AutoColor
+	ColorScheme       ColorScheme
+	Orphans           int
+	Widows            int
+	ImageRendering    ImageRendering
+	ForcedColorAdjust ForcedColorAdjust
+	PrintColorAdjust  PrintColorAdjust
+
+	// SVG inherited properties
+	Fill                      Paint
+	FillOpacity               float64
+	FillRule                  FillRule
+	Stroke                    Paint
+	StrokeWidth               Length
+	StrokeOpacity             float64
+	StrokeLinecap             StrokeLinecap
+	StrokeLinejoin            StrokeLinejoin
+	StrokeMiterlimit          float64
+	StrokeDasharray           []Length // nil = none
+	StrokeDashoffset          Length
+	MarkerStart               string // url or "" (none)
+	MarkerMid                 string
+	MarkerEnd                 string
+	PaintOrder                string // "normal" or e.g. "stroke fill markers"
+	ClipRule                  FillRule
+	ShapeRendering            ShapeRendering
+	TextAnchor                TextAnchor
+	DominantBaseline          DominantBaseline
+	ColorInterpolation        ColorInterpolation
+	ColorInterpolationFilters ColorInterpolation
+
+	WebkitTextFillColor   Color
+	WebkitTextStrokeWidth float64
+	WebkitTextStrokeColor Color
+
+	rootFontSize   float64
+	rootLineHeight float64
+	fontSizeKW     int8    // >0: font-size derives from keyword (index+1)
+	fontSizeFactor float64 // multiplier applied to the keyword size
+}
+
+// ResetStyle groups non-inherited properties.
+type ResetStyle struct {
+	Display   Display
+	Position  Position
+	Float     Float
+	Clear     Clear
+	BoxSizing BoxSizing
+
+	Width, Height       Length
+	MinWidth, MinHeight Length
+	MaxWidth, MaxHeight Length
+
+	MarginTop, MarginRight, MarginBottom, MarginLeft     Length
+	PaddingTop, PaddingRight, PaddingBottom, PaddingLeft Length
+
+	BorderTopWidth, BorderRightWidth, BorderBottomWidth, BorderLeftWidth float64
+	BorderTopStyle, BorderRightStyle, BorderBottomStyle, BorderLeftStyle BorderStyle
+	BorderTopColor, BorderRightColor, BorderBottomColor, BorderLeftColor Color
+
+	BorderTopLeftRadius, BorderTopRightRadius, BorderBottomRightRadius, BorderBottomLeftRadius Radius
+
+	BorderImageSource Image
+	BorderImageSlice  [4]Length // numbers (UnitNumber) or percentages
+	BorderImageFill   bool
+	BorderImageWidth  [4]Length // auto, number (UnitNumber) or length
+	BorderImageOutset [4]Length // number (UnitNumber) or length
+	BorderImageRepeat [2]BorderImageRepeat
+
+	Top, Right, Bottom, Left Length
+
+	ZIndex       ZIndex
+	OverflowX    Overflow
+	OverflowY    Overflow
+	TextOverflow TextOverflow
+	Opacity      float64
+
+	BackgroundColor      Color
+	BackgroundImage      []Image // nil entries = none
+	BackgroundPositionX  []Length
+	BackgroundPositionY  []Length
+	BackgroundSize       []BgSize
+	BackgroundRepeat     []BgRepeat
+	BackgroundAttachment []BackgroundAttachment
+	BackgroundOrigin     []BoxArea
+	BackgroundClip       []BoxArea
+	BackgroundBlendMode  []BlendMode
+
+	TextDecorationLine      TextDecorationLine
+	TextDecorationStyle     TextDecorationStyle
+	TextDecorationColor     Color
+	TextDecorationThickness Length // auto or length
+
+	VerticalAlign VerticalAlign
+
+	Transform          TransformList
+	TransformOrigin    TransformOrigin
+	TransformBox       TransformBox
+	TransformStyle     TransformStyle
+	Translate          Translate
+	Rotate             Rotate
+	Scale              Scale
+	Perspective        Length // none or px
+	PerspectiveOrigin  Position2D
+	BackfaceVisibility BackfaceVisibility
+
+	BoxShadow []Shadow
+
+	FlexDirection FlexDirection
+	FlexWrap      FlexWrap
+	FlexGrow      float64
+	FlexShrink    float64
+	FlexBasis     Length // auto, content, or length
+	Order         int
+
+	AlignContent   Alignment
+	AlignItems     Alignment
+	AlignSelf      Alignment
+	JustifyContent Alignment
+	JustifyItems   Alignment
+	JustifySelf    Alignment
+	RowGap         Length // normal or length
+	ColumnGap      Length
+
+	GridTemplateColumns GridTrackList
+	GridTemplateRows    GridTrackList
+	GridTemplateAreas   GridTemplateAreas
+	GridAutoColumns     []TrackSize
+	GridAutoRows        []TrackSize
+	GridAutoFlow        GridAutoFlow
+	GridRowStart        GridLine
+	GridRowEnd          GridLine
+	GridColumnStart     GridLine
+	GridColumnEnd       GridLine
+
+	TableLayout TableLayout
+
+	Content          Content
+	CounterReset     []CounterOp
+	CounterIncrement []CounterOp
+	CounterSet       []CounterOp
+
+	OutlineWidth  float64
+	OutlineStyle  BorderStyle // includes auto
+	OutlineColor  Color
+	OutlineOffset float64
+
+	Filter         []FilterFunc
+	BackdropFilter []FilterFunc
+	Clip           ClipRect
+	ClipPath       BasicShape
+	ShapeOutside   BasicShape
+	ShapeMargin    Length
+	MaskImage      []Image
+	MixBlendMode   BlendMode
+	Isolation      Isolation
+
+	TransitionProperty       []string  // "all", "none" or property names
+	TransitionDuration       []float64 // seconds
+	TransitionTimingFunction []TimingFunction
+	TransitionDelay          []float64
+	TransitionBehavior       []TransitionBehavior
+
+	AnimationName           []string // "none" entries allowed
+	AnimationDuration       []float64
+	AnimationTimingFunction []TimingFunction
+	AnimationDelay          []float64
+	AnimationIterationCount []float64 // +Inf = infinite
+	AnimationDirection      []AnimationDirection
+	AnimationFillMode       []AnimationFillMode
+	AnimationPlayState      []AnimationPlayState
+
+	WillChange        WillChange
+	Contain           Containment
+	ContentVisibility ContentVisibility
+	ContainerType     ContainerType
+	ContainerName     []string
+
+	ColumnCount     IntOrAuto
+	ColumnWidth     Length
+	ColumnRuleWidth float64
+	ColumnRuleStyle BorderStyle
+	ColumnRuleColor Color
+	ColumnFill      ColumnFill
+	ColumnSpan      ColumnSpan
+
+	ObjectFit      ObjectFit
+	ObjectPosition Position2D
+
+	Resize              Resize
+	Appearance          Appearance
+	UserSelect          UserSelect
+	TouchAction         TouchActions
+	ScrollBehavior      ScrollBehavior
+	OverscrollBehaviorX OverscrollBehavior
+	OverscrollBehaviorY OverscrollBehavior
+	ScrollbarWidth      ScrollbarWidth
+	AspectRatio         AspectRatio
+
+	BreakBefore BreakValue
+	BreakAfter  BreakValue
+	BreakInside BreakValue
+
+	UnicodeBidi        UnicodeBidi
+	BoxDecorationBreak BoxDecorationBreak
+	Zoom               float64
+
+	// legacy -webkit-box
+	LineClamp IntOrAuto // Auto = none
+	BoxOrient BoxOrient
+	BoxAlign  BoxAlign
+	BoxPack   BoxPack
+
+	// SVG non-inherited
+	StopColor         Color
+	StopOpacity       float64
+	FloodColor        Color
+	FloodOpacity      float64
+	LightingColor     Color
+	VectorEffect      VectorEffect
+	AlignmentBaseline AlignmentBaseline
+	BaselineShift     Length
+	MaskType          MaskType
+	X, Y, Cx, Cy, R   Length
+	Rx, Ry            Length // auto allowed
+	D                 string // path data, "" = none
+}
+
+// BorderTop etc. return a border side.
+func (cs *ComputedStyle) BorderTop() BorderSide {
+	return BorderSide{cs.BorderTopWidth, cs.BorderTopStyle, cs.BorderTopColor}
+}
+func (cs *ComputedStyle) BorderRight() BorderSide {
+	return BorderSide{cs.BorderRightWidth, cs.BorderRightStyle, cs.BorderRightColor}
+}
+func (cs *ComputedStyle) BorderBottom() BorderSide {
+	return BorderSide{cs.BorderBottomWidth, cs.BorderBottomStyle, cs.BorderBottomColor}
+}
+func (cs *ComputedStyle) BorderLeft() BorderSide {
+	return BorderSide{cs.BorderLeftWidth, cs.BorderLeftStyle, cs.BorderLeftColor}
+}
+
+// WhiteSpace returns the legacy white-space keyword closest to the
+// white-space-collapse / text-wrap-mode pair.
+func (cs *ComputedStyle) WhiteSpace() WhiteSpace {
+	wrap := cs.TextWrapMode == TextWrapModeWrap
+	switch cs.WhiteSpaceCollapse {
+	case WhiteSpaceCollapsePreserve:
+		if wrap {
+			return WhiteSpacePreWrap
+		}
+		return WhiteSpacePre
+	case WhiteSpaceCollapsePreserveBreaks:
+		return WhiteSpacePreLine
+	case WhiteSpaceCollapseBreakSpaces:
+		return WhiteSpaceBreakSpaces
+	}
+	if wrap {
+		return WhiteSpaceNormal
+	}
+	return WhiteSpaceNowrap
+}
+
+// RootFontSize returns the root element's computed font size.
+func (cs *ComputedStyle) RootFontSize() float64 {
+	if cs.rootFontSize == 0 {
+		return 16
+	}
+	return cs.rootFontSize
+}
+
+// LineHeightPx returns the used line height in px ("normal" ≈ 1.2em).
+func (cs *ComputedStyle) LineHeightPx() float64 { return cs.LineHeight.Px(cs.FontSize) }
+
+// IsFloating reports float != none.
+func (cs *ComputedStyle) IsFloating() bool { return cs.Float != FloatNone }
+
+// IsOutOfFlowPositioned reports absolute/fixed positioning.
+func (cs *ComputedStyle) IsOutOfFlowPositioned() bool {
+	return cs.Position == PositionAbsolute || cs.Position == PositionFixed
+}
+
+// IsPositioned reports position != static.
+func (cs *ComputedStyle) IsPositioned() bool { return cs.Position != PositionStatic }
+
+// IsVertical reports a vertical writing mode.
+func (cs *ComputedStyle) IsVertical() bool {
+	return cs.WritingMode != WritingModeHorizontalTb
+}
+
+// EffectiveTransform returns the transform combined with the individual
+// translate/rotate/scale properties (translate, rotate, scale, transform
+// order per CSS Transforms 2).
+func (cs *ComputedStyle) EffectiveTransform() TransformList {
+	var out TransformList
+	if !cs.Translate.None {
+		out = append(out, TransformFunc{Kind: TfTranslate3d, L: [3]Length{cs.Translate.X, cs.Translate.Y, Px(cs.Translate.Z)}})
+	}
+	if !cs.Rotate.None {
+		if cs.Rotate.X == 0 && cs.Rotate.Y == 0 {
+			out = append(out, TransformFunc{Kind: TfRotate, N: []float64{cs.Rotate.Angle * signf(cs.Rotate.Z)}})
+		} else {
+			out = append(out, TransformFunc{Kind: TfRotate3d, N: []float64{cs.Rotate.X, cs.Rotate.Y, cs.Rotate.Z, cs.Rotate.Angle}})
+		}
+	}
+	if !cs.Scale.None {
+		out = append(out, TransformFunc{Kind: TfScale3d, N: []float64{cs.Scale.X, cs.Scale.Y, cs.Scale.Z}})
+	}
+	return append(out, cs.Transform...)
+}
+
+func signf(v float64) float64 {
+	if v < 0 {
+		return -1
+	}
+	return 1
+}
+
+// BackgroundLayers expands the background longhand lists into layers; the
+// number of layers is the number of background-image entries and other
+// lists repeat as needed. Layers are ordered top-most first.
+func (cs *ComputedStyle) BackgroundLayers() []BackgroundLayer {
+	n := len(cs.BackgroundImage)
+	if n == 0 {
+		return nil
+	}
+	out := make([]BackgroundLayer, n)
+	for i := range out {
+		l := &out[i]
+		l.Image = cs.BackgroundImage[i]
+		l.Position = Position2D{X: cycle(cs.BackgroundPositionX, i, Pct(0)), Y: cycle(cs.BackgroundPositionY, i, Pct(0))}
+		l.Size = cycle(cs.BackgroundSize, i, BgSize{W: LengthAuto, H: LengthAuto})
+		l.Repeat = cycle(cs.BackgroundRepeat, i, BgRepeat{})
+		l.Attachment = cycle(cs.BackgroundAttachment, i, BackgroundAttachmentScroll)
+		l.Origin = cycle(cs.BackgroundOrigin, i, BoxAreaPaddingBox)
+		l.Clip = cycle(cs.BackgroundClip, i, BoxAreaBorderBox)
+		l.BlendMode = cycle(cs.BackgroundBlendMode, i, BlendModeNormal)
+	}
+	return out
+}
+
+func cycle[T any](s []T, i int, def T) T {
+	if len(s) == 0 {
+		return def
+	}
+	return s[i%len(s)]
+}
+
+// Clone returns a shallow copy (slices and maps are shared and must be
+// treated as immutable).
+func (cs *ComputedStyle) Clone() *ComputedStyle {
+	c := *cs
+	return &c
+}
+
+// InitialStyle returns a fresh copy of the initial computed style.
+func InitialStyle() *ComputedStyle {
+	ensureInit()
+	return initialStyle.Clone()
+}
