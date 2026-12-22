@@ -41,6 +41,7 @@ images, fonts, network data) is parsed by memory-safe Go code.
 | `svg` | 2 | SVG rendering from DOM subtree onto `gfx` |
 | `canvas` | 2 | CanvasRenderingContext2D on `gfx` |
 | `webapi` | 2 | JS bindings for DOM/CSSOM/Canvas/events/timers/fetch/XHR/storage, event loop |
+| `webapi` | 3 | (see below) |
 | `engine` | 3 | Page pipeline: load → parse → script → style → layout → paint; navigation |
 | `cmd/browser` | 3 | GUI browser (X11) and `-headless -o out.png URL` screenshot mode |
 
@@ -354,5 +355,59 @@ func (c *Context2D) ToPNG() []byte; ToJPEG(q) []byte  // toDataURL/toBlob (encod
 ```
 Errors use DOMException names (IndexSizeError, InvalidStateError, SyntaxError) as Go error values.
 
-### webapi, engine — Phase 3
-Specified when that phase starts.
+### Threading model (Phase 3)
+One event-loop goroutine per page runs ALL DOM, JS, style, layout and paint
+work. Network fetches and image decodes run on worker goroutines and post
+results back with `Host.PostTask`. JS never runs on any other goroutine. The
+UI/window goroutine only sends input events to the loop and receives finished
+frames.
+
+### webapi (package `browser/webapi`): JS bindings + Web platform APIs
+```go
+type Host interface {                 // implemented by engine
+    Document() *dom.Document
+    Resolver() *style.Resolver
+    Layout() *layout.Tree              // brings style/layout up to date synchronously (for offsetTop, getBoundingClientRect, ...)
+    Loader() *netload.Loader
+    Fonts() *text.FontDB
+    BaseURL() *url.URL
+    Navigate(url string, replace bool) // location.href = ..., form submission (GET/POST later)
+    HistoryGo(delta int); PushState(state js.Value?, title, url string, replace bool)   // engine owns the session history
+    PostTask(source string, fn func()) // goroutine-safe: queue a task on the event loop
+    RequestRender()                    // something changed visually; engine schedules a frame
+    ImageFor(n *dom.Node) image.Image  // decoded image of an <img> (drawImage/createPattern); nil if not loaded
+    Viewport() (w, h float64); Scroll() (x, y float64); ScrollTo(x, y float64)
+    Storage(session bool) Storage      // per-origin key/value store
+    Dialog(kind, msg, def string) (string, bool)   // alert/confirm/prompt (headless: auto-answer)
+    Console(level string, args string) // printed by the engine (stdout or devtools pane)
+    Now() time.Time                    // for timers/performance (virtualizable in tests)
+}
+type Window struct{...}
+func NewWindow(h Host, opts Options) *Window       // fresh js.Runtime whose global object is window; Options{TimeLimit, MemoryLimit, UserAgent}
+func (w *Window) Runtime() *js.Runtime
+func (w *Window) ExecuteScript(el *dom.Node, src, url string)   // classic script: currentScript, error -> window.onerror + console
+func (w *Window) ExecuteModule(el *dom.Node, src, url string)
+func (w *Window) DispatchEvent(target *dom.Node, ev *dom.Event) bool   // target nil = window; invokes JS listeners & on* handler attributes/properties
+func (w *Window) NextTimerDeadline() (time.Time, bool); RunDueTimers(now time.Time)
+func (w *Window) HasAnimationFrameCallbacks() bool; RunAnimationFrameCallbacks(ts float64)
+func (w *Window) PerformMicrotaskCheckpoint()       // promise jobs + MutationObserver delivery
+func (w *Window) CanvasBitmap(n *dom.Node) *image.RGBA                // for resource.Provider.Canvas
+func (w *Window) FireLifecycle(name string)         // DOMContentLoaded, load, pageshow, beforeunload, unload, visibilitychange
+func (w *Window) Close()
+```
+
+### engine (package `browser/engine`)
+```go
+type Page struct{...}
+func NewPage(cfg Config) *Page    // Config{Viewport, DPR, Loader, Fonts, ScriptingEnabled, OnFrame func(img *image.RGBA, dirty image.Rectangle), OnTitle, OnURL, OnCursor, OnStatus}
+func (p *Page) Navigate(url string)
+func (p *Page) Back(); Forward(); Reload(); Stop()
+func (p *Page) SendInput(ev platform.Event)        // goroutine-safe; mouse/key/wheel/resize -> DOM events + default actions
+func (p *Page) Screenshot(ctx) (*image.RGBA, error) // waits for load + idle (headless mode)
+func (p *Page) Close()
+```
+Default actions handled by the engine: link navigation, focus, text editing
+in input/textarea, checkbox/radio toggling, select popups (simple), button
+and form submission (GET + urlencoded POST), wheel/keyboard scrolling,
+:hover/:active/:focus state, cursor feedback, find-in-page optional.
+Image decode limits for web content: 24 MP per image.
