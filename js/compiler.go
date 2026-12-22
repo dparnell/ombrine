@@ -95,6 +95,7 @@ func (c *compiler) errorf(pos int, msg string) {
 }
 
 func (c *compiler) enter() {
+	c.an.src.Poll()
 	c.depth++
 	if c.depth > maxCompileDepth {
 		c.errorf(0, "code too deeply nested")

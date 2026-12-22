@@ -37,7 +37,10 @@ func (rt *Runtime) setIntegrity(o *Object, frozen bool) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	for _, k := range keys {
+	for i, k := range keys {
+		if err := rt.tick(int64(i)); err != nil {
+			return false, err
+		}
 		var d PropertyDescriptor
 		if frozen {
 			cur, ok, err := o.getOwnProperty(rt, k)
@@ -72,7 +75,10 @@ func (rt *Runtime) testIntegrity(o *Object, frozen bool) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	for _, k := range keys {
+	for i, k := range keys {
+		if err := rt.tick(int64(i)); err != nil {
+			return false, err
+		}
 		d, ok, err := o.getOwnProperty(rt, k)
 		if err != nil {
 			return false, err
@@ -97,7 +103,10 @@ func (rt *Runtime) enumerableOwn(o *Object, kind int) ([]Value, error) {
 		return nil, err
 	}
 	var out []Value
-	for _, k := range keys {
+	for i, k := range keys {
+		if err := rt.tick(int64(i)); err != nil {
+			return nil, err
+		}
 		if k.sym != nil {
 			continue
 		}
@@ -241,7 +250,10 @@ func (rt *Runtime) initObject() {
 			if err != nil {
 				return Undefined, err
 			}
-			for _, k := range keys {
+			for i, k := range keys {
+				if err := rt.tick(int64(i)); err != nil {
+					return Undefined, err
+				}
 				d, ok, err := from.getOwnProperty(rt, k)
 				if err != nil {
 					return Undefined, err
@@ -431,7 +443,10 @@ func (rt *Runtime) initObject() {
 			return Undefined, err
 		}
 		res := rt.NewObject()
-		for _, k := range keys {
+		for i, k := range keys {
+			if err := rt.tick(int64(i)); err != nil {
+				return Undefined, err
+			}
 			d, ok, err := o.getOwnProperty(rt, k)
 			if err != nil {
 				return Undefined, err

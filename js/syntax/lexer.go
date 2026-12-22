@@ -34,6 +34,27 @@ type Source struct {
 	Name  string
 	Text  string
 	lines []int // offsets of line starts
+
+	// Interrupt, when set, is polled periodically while the source is
+	// parsed, analyzed and compiled; returning true aborts the work with
+	// ErrInterrupted. It lets an embedder bound the time spent on huge or
+	// pathological inputs.
+	Interrupt func() bool
+	polls     uint32
+}
+
+// ErrInterrupted is the error reported when Source.Interrupt asks parsing
+// or compilation to stop.
+var ErrInterrupted = &Error{Msg: "interrupted"}
+
+// Poll panics with ErrInterrupted when the source's Interrupt hook reports
+// true. It is cheap enough to call once per token or AST node: the hook is
+// only consulted every 1024 calls.
+func (s *Source) Poll() {
+	s.polls++
+	if s.polls&0x3ff == 0 && s.Interrupt != nil && s.Interrupt() {
+		panic(ErrInterrupted)
+	}
 }
 
 // NewSource creates a Source.
@@ -951,6 +972,7 @@ func (l *Lexer) scanNumber(t *Token) {
 			if l.pos < len(l.s) && l.s[l.pos] == 'n' {
 				l.pos++
 				t.Type = TBigInt
+				l.checkBigIntDigits(start, d, base)
 				bi, _ := new(big.Int).SetString(d, base)
 				t.Value = bi.String()
 			} else {
@@ -995,6 +1017,7 @@ func (l *Lexer) scanNumber(t *Token) {
 	if l.pos < len(l.s) && l.s[l.pos] == 'n' {
 		l.pos++
 		t.Type = TBigInt
+		l.checkBigIntDigits(start, intPart, 10)
 		bi, _ := new(big.Int).SetString(intPart, 10)
 		t.Value = bi.String()
 		l.checkAfterNumber()
@@ -1041,6 +1064,27 @@ func (l *Lexer) checkAfterNumber() {
 		if IsIDStart(r) || (r >= '0' && r <= '9') || r == '\\' {
 			l.errorf(l.pos, "identifier starts immediately after numeric literal")
 		}
+	}
+}
+
+// maxBigIntLiteralBits bounds BigInt literals (the engine's BigInt size
+// limit). Converting longer decimal literals is quadratic and would stall
+// the lexer on hostile input.
+const maxBigIntLiteralBits = 1 << 20
+
+func (l *Lexer) checkBigIntDigits(start int, d string, base int) {
+	n := len(strings.TrimLeft(d, "0"))
+	bits := n
+	switch base {
+	case 8:
+		bits = n * 3
+	case 16:
+		bits = n * 4
+	case 10:
+		bits = n * 1000 / 301
+	}
+	if bits > maxBigIntLiteralBits {
+		l.errorf(start, "BigInt literal too large")
 	}
 }
 

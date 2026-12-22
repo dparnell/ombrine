@@ -2,6 +2,7 @@ package js
 
 import (
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -200,11 +201,19 @@ func (ins *inspector) object(o *Object, depth int) {
 			b.WriteString("Set(" + strconv.Itoa(m.size) + ") {")
 		}
 		first := true
+		shown := 0
 		for e := m.head.next; e != nil; e = e.next {
+			if e.deleted {
+				continue
+			}
 			if !first {
 				b.WriteString(",")
 			}
 			first = false
+			if shown++; shown > 100 {
+				b.WriteString(" ... " + strconv.Itoa(m.size-100) + " more items")
+				break
+			}
 			b.WriteString(" ")
 			ins.value(e.key, depth+1)
 			if o.class == classMap {
@@ -220,20 +229,40 @@ func (ins *inspector) object(o *Object, depth int) {
 	}
 
 	var keys []PropertyKey
-	if o.ex == nil {
+	if o.ex == nil && o.class != classArray {
 		keys = o.ordinaryOwnKeys()
 	}
 	if o.class == classArray {
+		// An array can be 2^32-1 long and nearly empty, or hold 2^27
+		// elements: never visit every index, and never build its key list.
 		b.WriteString("[")
-		n := int(o.alen)
-		holes := 0
+		n := int64(o.alen)
+		var holes int64
 		count := 0
+		var sparse []uint32 // indices stored outside the dense part, ascending
+		if o.ex == nil {
+			for _, p := range o.shape.props {
+				if p.flags&pDeleted == 0 && p.key.sym == nil {
+					if i, ok := arrayIndex(p.key.name); ok {
+						sparse = append(sparse, i)
+					} else {
+						keys = append(keys, p.key)
+					}
+				}
+			}
+			for _, p := range o.shape.props {
+				if p.flags&pDeleted == 0 && p.key.sym != nil {
+					keys = append(keys, p.key)
+				}
+			}
+			sort.Slice(sparse, func(a, b int) bool { return sparse[a] < sparse[b] })
+		}
 		flushHoles := func() {
 			if holes > 0 {
 				if count > 0 {
 					b.WriteString(",")
 				}
-				b.WriteString(" <" + strconv.Itoa(holes) + " empty item")
+				b.WriteString(" <" + strconv.FormatInt(holes, 10) + " empty item")
 				if holes > 1 {
 					b.WriteString("s")
 				}
@@ -242,10 +271,27 @@ func (ins *inspector) object(o *Object, depth int) {
 				holes = 0
 			}
 		}
-		for i := 0; i < n; i++ {
-			if count >= 100 {
-				b.WriteString(", ... " + strconv.Itoa(n-i) + " more items")
+		dense := int64(len(o.elems))
+		si, scanned := 0, 0
+		for i := int64(0); i < n; i++ {
+			if scanned++; count >= 100 || scanned > 1<<16 {
+				flushHoles()
+				b.WriteString(", ... " + strconv.FormatInt(n-i, 10) + " more items")
 				break
+			}
+			if i >= dense {
+				// past the dense part only the sparse indices can be present
+				for si < len(sparse) && int64(sparse[si]) < i {
+					si++
+				}
+				if si == len(sparse) {
+					holes += n - i
+					break
+				}
+				if j := int64(sparse[si]); j > i {
+					holes += j - i
+					i = j
+				}
 			}
 			v, ok := o.getOwnDataNoSide(idxKey(uint32(i)))
 			if !ok {
@@ -262,8 +308,9 @@ func (ins *inspector) object(o *Object, depth int) {
 		}
 		flushHoles()
 		for _, k := range keys {
-			if _, isIdx := arrayIndex(k.name); (isIdx && k.sym == nil) || k.name == "length" && k.sym == nil {
-				continue
+			if count >= 200 {
+				b.WriteString(", ...")
+				break
 			}
 			if count > 0 {
 				b.WriteString(",")

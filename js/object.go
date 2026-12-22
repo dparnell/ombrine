@@ -356,10 +356,19 @@ func (o *Object) Host() any {
 }
 
 // SetHost attaches a Go value to the object.
-func (o *Object) SetHost(h any) { o.host = h }
+func (o *Object) SetHost(h any) {
+	if o != nil {
+		o.host = h
+	}
+}
 
 // Prototype returns the [[Prototype]] (ordinary objects).
-func (o *Object) Prototype() *Object { return o.proto }
+func (o *Object) Prototype() *Object {
+	if o == nil {
+		return nil
+	}
+	return o.proto
+}
 
 // ---------------------------------------------------------------------------
 // Raw storage helpers (ordinary objects)

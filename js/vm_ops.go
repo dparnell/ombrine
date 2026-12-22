@@ -880,11 +880,21 @@ func (vm *vm) spreadInto(a *Object, v Value) error {
 	if v.kind == KindObject {
 		src := v.obj()
 		if rt.isPlainArray(src) && src.shape.idxKeys == 0 {
-			n := int(src.alen)
-			if err := rt.chargeMem(n * 32); err != nil {
+			// (the length is re-read every iteration: a getter reached
+			// through a hole may shrink or grow the source)
+			if int64(len(a.elems))+int64(src.alen) > maxDenseElems {
+				return rt.rangeError("Invalid array length")
+			}
+			if err := rt.chargeMem(int(src.alen) * 16); err != nil {
 				return err
 			}
-			for i := 0; i < n; i++ {
+			for i := 0; i < int(src.alen); i++ {
+				if err := rt.tick(int64(i)); err != nil {
+					return err
+				}
+				if len(a.elems) >= maxDenseElems {
+					return rt.rangeError("Invalid array length")
+				}
 				if i < len(src.elems) && src.elems[i].kind != kindEmpty {
 					a.elems = append(a.elems, src.elems[i])
 				} else {
@@ -894,8 +904,8 @@ func (vm *vm) spreadInto(a *Object, v Value) error {
 					}
 					a.elems = append(a.elems, ev)
 				}
+				a.alen = uint32(len(a.elems))
 			}
-			a.alen = uint32(len(a.elems))
 			return nil
 		}
 	}
@@ -949,7 +959,10 @@ func (rt *Runtime) copyDataProperties(target *Object, src Value, excl []Property
 		return err
 	}
 outer:
-	for _, k := range keys {
+	for i, k := range keys {
+		if err := rt.tick(int64(i)); err != nil {
+			return err
+		}
 		for _, e := range excl {
 			if e == k {
 				continue outer
@@ -1190,13 +1203,32 @@ func (rt *Runtime) unaryArith(op int32, a Value) (Value, error) {
 	return Undefined, nil
 }
 
+// maxBigIntBits bounds the magnitude of BigInt values. Every operation
+// that can grow a BigInt checks it, so the cost of any single BigInt
+// operation (including decimal conversion) stays small.
+const maxBigIntBits = 1 << 20
+
+// bigDigitsFit reports whether n significant digits in the given base are
+// guaranteed to stay within maxBigIntBits.
+func bigDigitsFit(n int, base int) bool {
+	switch base {
+	case 2:
+		return n <= maxBigIntBits
+	case 8:
+		return n <= maxBigIntBits/3
+	case 16:
+		return n <= maxBigIntBits/4
+	}
+	return n <= maxBigIntBits*301/1000 // log10(2) = 0.30103
+}
+
 func (rt *Runtime) bigBinop(op int32, a, b *big.Int) (Value, error) {
 	r := new(big.Int)
 	switch op {
 	case opSub:
 		r.Sub(a, b)
 	case opMul:
-		if a.BitLen()+b.BitLen() > 1<<20 {
+		if a.BitLen()+b.BitLen() > maxBigIntBits {
 			return Undefined, rt.rangeError("Maximum BigInt size exceeded")
 		}
 		r.Mul(a, b)
@@ -1214,7 +1246,7 @@ func (rt *Runtime) bigBinop(op int32, a, b *big.Int) (Value, error) {
 		if b.Sign() < 0 {
 			return Undefined, rt.rangeError("Exponent must be non-negative")
 		}
-		if !b.IsInt64() || int64(a.BitLen())*b.Int64() > 1<<20 {
+		if !b.IsInt64() || int64(a.BitLen())*b.Int64() > maxBigIntBits {
 			if a.BitLen() <= 1 {
 				// 0, 1, -1
 				if a.Sign() == 0 {
@@ -1235,7 +1267,7 @@ func (rt *Runtime) bigBinop(op int32, a, b *big.Int) (Value, error) {
 	case opBitXor:
 		r.Xor(a, b)
 	case opShl, opSar:
-		if !b.IsInt64() || b.Int64() > 1<<20 || b.Int64() < -(1<<20) {
+		if !b.IsInt64() || b.Int64() > maxBigIntBits || b.Int64() < -maxBigIntBits {
 			return Undefined, rt.rangeError("Maximum BigInt size exceeded")
 		}
 		s := b.Int64()
@@ -1243,6 +1275,11 @@ func (rt *Runtime) bigBinop(op int32, a, b *big.Int) (Value, error) {
 			s = -s
 		}
 		if s >= 0 {
+			// bound the result, not just the shift count: repeated shifts
+			// would otherwise grow a value without limit
+			if a.Sign() != 0 && int64(a.BitLen())+s > maxBigIntBits {
+				return Undefined, rt.rangeError("Maximum BigInt size exceeded")
+			}
 			r.Lsh(a, uint(s))
 		} else {
 			r.Rsh(a, uint(-s))
@@ -1517,7 +1554,10 @@ func (vm *vm) forInStart(v Value) (Value, error) {
 		if err != nil {
 			return Undefined, err
 		}
-		for _, k := range keys {
+		for i, k := range keys {
+			if err := rt.tick(int64(i)); err != nil {
+				return Undefined, err
+			}
 			if k.sym != nil || seen[k] {
 				continue
 			}

@@ -180,6 +180,23 @@ func (rt *Runtime) enterCall() error {
 	return nil
 }
 
+// enterNative charges one level of Go recursion inside a native (a walker
+// descending into a nested value, as JSON.stringify and flat do) to the
+// call depth; leaveNative must follow on every path. A walker's own depth
+// limit is not enough: script called from deep inside the walk (toJSON, a
+// getter, a reviver) can start another walk, and so on for every level of
+// re-entry the VM allows, multiplying the limits until the Go stack
+// overflows, which is fatal. The call depth is the one budget they share.
+func (rt *Runtime) enterNative() error {
+	if rt.callDepth >= rt.maxCallDepth {
+		return rt.rangeError("Maximum call stack size exceeded")
+	}
+	rt.callDepth++
+	return nil
+}
+
+func (rt *Runtime) leaveNative() { rt.callDepth-- }
+
 // call implements Call(F, this, args).
 func (rt *Runtime) call(fn *Object, this Value, args []Value) (Value, error) {
 	fd := fn.fn

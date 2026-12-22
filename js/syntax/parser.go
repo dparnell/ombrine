@@ -122,6 +122,12 @@ func (p *Parser) recoverErr(err *error) {
 // Function constructor, validating each independently, and returns the
 // resulting function.
 func ParseFunctionParts(name, params, body string, async, generator bool) (f *Function, err error) {
+	return ParseFunctionPartsInterruptible(name, params, body, async, generator, nil)
+}
+
+// ParseFunctionPartsInterruptible is ParseFunctionParts with an interrupt
+// hook (see Source.Interrupt) installed on every source it parses.
+func ParseFunctionPartsInterruptible(name, params, body string, async, generator bool, interrupt func() bool) (f *Function, err error) {
 	// validate params alone
 	prefix := "function"
 	if async {
@@ -133,6 +139,7 @@ func ParseFunctionParts(name, params, body string, async, generator bool) (f *Fu
 	// validate pieces separately to prevent injection
 	{
 		ps := NewSource(name, "("+params+"\n)")
+		ps.Interrupt = interrupt
 		p := newParser(ps, ParseOptions{})
 		p.fn = &fnState{async: async, generator: generator, inFunc: true, awaitPos: -1, yieldPos: -1}
 		var perr error
@@ -150,6 +157,7 @@ func ParseFunctionParts(name, params, body string, async, generator bool) (f *Fu
 			return nil, perr
 		}
 		bs := NewSource(name, body)
+		bs.Interrupt = interrupt
 		p2 := newParser(bs, ParseOptions{AllowReturn: true, AllowNewTarget: true, InAsync: async, InGenerator: generator})
 		func() {
 			defer p2.recoverErr(&perr)
@@ -162,6 +170,7 @@ func ParseFunctionParts(name, params, body string, async, generator bool) (f *Fu
 	}
 	text := prefix + " anonymous(" + params + "\n) {\n" + body + "\n}"
 	src := NewSource(name, text)
+	src.Interrupt = interrupt
 	p := newParser(src, ParseOptions{})
 	defer p.recoverErr(&err)
 	p.next()
@@ -186,6 +195,7 @@ func ParseFunctionParts(name, params, body string, async, generator bool) (f *Fu
 // ---- token helpers ----
 
 func (p *Parser) next() {
+	p.src.Poll()
 	p.prevEnd = p.tok.End
 	p.tok = p.lex.Next()
 }
@@ -1036,6 +1046,11 @@ func (p *Parser) parseFunctionExpr(async bool, start int) Expr {
 
 // parseFunctionRest parses parameters and body starting at '('.
 func (p *Parser) parseFunctionRest(start int, name *Identifier, kind FuncKind, async, gen bool, isExpr bool) *Function {
+	// Declarations reach here from parseStatementListItem without passing
+	// through parseStatement, so nested function and class declarations
+	// must be counted here or they recurse without bound.
+	p.enter()
+	defer p.leave()
 	f := &Function{Name: name, Kind: kind, Async: async, Generator: gen, Source: p.src, IsExpr: isExpr}
 	saved := p.fn
 	savedStrict := p.strict
@@ -1648,7 +1663,10 @@ func (p *Parser) parseBinary(minPrec int, ref *coverRef) Expr {
 		p.next()
 		var right Expr
 		if op == "**" {
+			// right-associative: a**b**c... recurses once per operator
+			p.enter()
 			right = p.parseBinary(prec-1, nil)
+			p.leave()
 		} else {
 			right = p.parseBinary(prec, nil)
 		}
@@ -1876,6 +1894,8 @@ func (p *Parser) parseMemberName(start int, obj Expr, optional bool) Expr {
 }
 
 func (p *Parser) parseNew() Expr {
+	p.enter() // "new new new ..." recurses here directly
+	defer p.leave()
 	start := p.tok.Pos
 	p.next()
 	if p.isP(PDot) {
@@ -2316,6 +2336,8 @@ func (p *Parser) usePrivate(pn *PrivateName) {
 }
 
 func (p *Parser) parseClass(isExpr bool) *Class {
+	p.enter() // see parseFunctionRest
+	defer p.leave()
 	start := p.tok.Pos
 	p.next()
 	savedStrict := p.strict

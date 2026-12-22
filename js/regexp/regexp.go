@@ -15,6 +15,9 @@ var DefaultStepLimit int64 = 200_000_000
 // DefaultStackLimit bounds the backtrack stack (in entries of 16 bytes).
 var DefaultStackLimit = 1 << 23
 
+// MaxPatternLength is the longest pattern (in code units) Compile accepts.
+const MaxPatternLength = 1 << 18
+
 // MaxInputLength is the longest input Exec accepts.
 const MaxInputLength = 1<<31 - 2
 
@@ -55,6 +58,11 @@ type Match struct {
 func Compile(pattern []uint16, flags Flags) (*Regexp, error) {
 	if flags.Unicode && flags.UnicodeSets {
 		return nil, &SyntaxError{Message: "Invalid regular expression flags", Pattern: ToString(pattern), Flags: flags.String()}
+	}
+	if len(pattern) > MaxPatternLength {
+		// Parsing is linear but not interruptible; refuse absurd patterns
+		// (the source is not echoed back, it would only bloat the error).
+		return nil, &SyntaxError{Message: "Regular expression too large", Flags: flags.String()}
 	}
 	res, err := parse(pattern, flags)
 	if err != nil {
@@ -211,6 +219,7 @@ func (re *Regexp) exec(ctx context.Context, input []uint16, start int) (*Match, 
 	defer re.putMachine(m)
 	m.input = input
 	m.steps = 0
+	m.nextCheck = checkEvery
 	m.limit = re.stepLimit
 	m.maxStack = re.stackLim
 	m.interrupt = re.interrupt
@@ -259,7 +268,7 @@ func (re *Regexp) exec(ctx context.Context, input []uint16, start int) (*Match, 
 			pos++
 		}
 		m.steps++
-		if m.steps&(checkEvery-1) == 0 && !m.check() {
+		if m.steps >= m.nextCheck && !m.poll() {
 			return nil, m.err
 		}
 	}

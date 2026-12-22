@@ -78,3 +78,52 @@ hardening tests in `hardening_test.go`.
   - give `Map`/`Set` string keys a cheaper hash than flattening ropes;
   - add a fast path for `"str" + number`;
   - call setters through the inline cache.
+
+## Hardening: limits, and what is left (see `review_test.go`)
+A hostile script must not crash or hang the process. The limits that
+enforce this:
+- **Go recursion.** A Go stack overflow is fatal, so every recursion that
+  script controls is counted.
+  - The parser counts nesting (`syntax.MaxDepth`, 1000), including nested
+    function and class declarations, `new new …` and `a ** b ** …`.
+  - The analyzer and compiler refuse trees deeper than `maxCompileDepth`
+    (1200; the analyzer allows 4x). Operator, member and call chains are
+    built in a loop by the parser, so this is what bounds them.
+    **Compatibility gap:** `a + b + …` with more than about 1200 terms, or
+    `else if` chains longer than 1000, are a SyntaxError. Real code rarely
+    has them, but generated code can. Fixing it needs an iterative walk of
+    left-deep chains in the analyzer and compiler.
+  - Natives that walk nested values (JSON, `flat`, nested `join`, proxy
+    chains) charge each level to the call depth (`enterNative`), so nesting
+    walks inside callbacks cannot multiply their limits.
+    `SetMaxCallDepth` is clamped to `MaxCallDepthLimit`.
+  - `TestReviewRecursion` runs all of this with a 64 MB Go stack.
+- **Memory.** One hostile Runtime can get the scripts of the *other*
+  Runtimes in the process terminated, because the limit measures the
+  process heap. Per-runtime accounting would be a large change.
+  - The resident size can reach about twice the limit (garbage that the
+    collector has not yet freed), and a single native call can overshoot by
+    the size of its own result before the 25 ms sampler notices.
+- **Regular expressions** are limited to 2^18 code units of source, 65535
+  capturing groups and 1024 groups sharing one name.
+- **BigInt** values are limited to 2^20 bits.
+- Still slow but interruptible: `s = "x" + s` in a loop is quadratic (the
+  rope is flattened on each prepend), as are thousands of labels on one
+  statement.
+
+Conformance bugs noticed during the review (no safety impact):
+- `(function () { let x; { eval("var x") } })()` must be a SyntaxError.
+- `%TypedArray%.prototype.slice` with a species result on the same buffer
+  must copy byte by byte, front to back (overlap is observable).
+- The completion value of `try { class B extends F {} }` leaks `null` when
+  `F.prototype` is null.
+- `toLowerCase` on strings longer than 64 KiB uses the streaming x/text
+  transformer, whose handling of final sigma is correct; the whole-string
+  `cases.Lower(...).String` used for short strings loses the context once
+  its buffer grows (an x/text inconsistency), so the two can differ at
+  position 513 of a long run of capital sigmas.
+
+Cross-package (webapi): `console.*` goes through `js.Inspect`, which is now
+bounded per value, but the console keeps no limit on the number or size of
+messages: `for (;;) console.log("x".repeat(1e5))` is only stopped by the
+time limit, and a top-level string argument is passed through whole.

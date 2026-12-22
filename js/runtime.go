@@ -6,6 +6,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/text/collate"
 )
 
 // Default limits.
@@ -75,6 +77,7 @@ type Runtime struct {
 	interruptFlag   atomic.Int32
 	interruptMu     sync.Mutex
 	interruptReason any
+	entryEpoch      uint64 // guarded by interruptMu; bumped at every outermost entry and exit
 	maxCallDepth    int
 	callDepth       int
 	timeLimit       time.Duration
@@ -95,6 +98,7 @@ type Runtime struct {
 	regexpStepLimit    int
 	dateNow            func() time.Time
 	location           *time.Location
+	collator           *collate.Collator // lazily created by localeCompare
 }
 
 // New creates a runtime with a fresh global environment.
@@ -119,8 +123,17 @@ func (rt *Runtime) SetMaxCallDepth(n int) {
 	if n < 10 {
 		n = 10
 	}
+	// Natives that recurse in Go (nested joins, proxy chains, JSON) are
+	// bounded by this depth too, so it must stay well below what the Go
+	// stack can take: a Go stack overflow cannot be recovered.
+	if n > MaxCallDepthLimit {
+		n = MaxCallDepthLimit
+	}
 	rt.maxCallDepth = n
 }
+
+// MaxCallDepthLimit is the largest depth SetMaxCallDepth accepts.
+const MaxCallDepthLimit = 100000
 
 // SetMemoryLimit sets an approximate heap budget in bytes for large
 // allocations made by scripts (0 disables). Exceeding it terminates the
@@ -184,15 +197,57 @@ func (rt *Runtime) chargeMem(n int) error {
 	if rt.memCounter <= rt.memLimit {
 		return nil
 	}
+	// A single request larger than the whole budget can never be satisfied;
+	// refuse it without paying for a collection.
+	if int64(n) > rt.memLimit {
+		rt.memCounter -= int64(n)
+		return &InterruptedError{Reason: "out of memory: heap limit exceeded"}
+	}
 	// reconcile with the actual live heap
 	runtime.GC()
 	live := liveHeapBytes()
 	rt.memCounter = live
-	if live > rt.memLimit {
+	// Requests of at least chargeUpFront bytes are charged before the
+	// allocation is made, so they must fit on top of what is already live.
+	// (Smaller periodic charges account for memory that is already part of
+	// the live heap.)
+	if live > rt.memLimit || (n >= chargeUpFront && live+int64(n) > rt.memLimit) {
 		rt.memCounter = 0
 		return &InterruptedError{Reason: "out of memory: heap limit exceeded"}
 	}
+	if n >= chargeUpFront {
+		rt.memCounter += int64(n)
+	}
 	return nil
+}
+
+// chargeUpFront is the request size from which chargeMem treats a charge as
+// a reservation for an allocation that has not happened yet.
+const chargeUpFront = 8 << 20
+
+// chargeKeys accounts for an own-key list of n integer-indexed keys (the
+// key slice plus the index strings) before it is built.
+func (rt *Runtime) chargeKeys(n int) error {
+	if n < 1<<12 {
+		return nil
+	}
+	if rt.memLimit > 0 && int64(n)*40 > rt.memLimit/2 {
+		// catchable: listing the indices of a huge typed array or string
+		// is a script error, not a reason to kill the script
+		return rt.rangeError("Too many properties to enumerate")
+	}
+	return rt.chargeMem(n * 40)
+}
+
+// heapObjectBytes is the memory currently occupied by heap objects, live or
+// not yet collected.
+func heapObjectBytes() int64 {
+	s := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+	metrics.Read(s)
+	if s[0].Value.Kind() == metrics.KindUint64 {
+		return int64(s[0].Value.Uint64())
+	}
+	return 0
 }
 
 func liveHeapBytes() int64 {
@@ -214,12 +269,16 @@ func (rt *Runtime) Global() *Object { return rt.global }
 // enterAPI is called at every public entry point.
 func (rt *Runtime) enterAPI() {
 	if rt.apiDepth == 0 {
+		rt.interruptMu.Lock()
+		rt.entryEpoch++
+		epoch := rt.entryEpoch
+		rt.interruptMu.Unlock()
 		if rt.timeLimit > 0 {
 			d := rt.timeLimit
-			rt.timer = time.AfterFunc(d, func() { rt.Interrupt("time limit exceeded") })
+			rt.timer = time.AfterFunc(d, func() { rt.interruptEntry(epoch, "time limit exceeded") })
 		}
 		if rt.memLimit > 0 {
-			rt.startMemWatch()
+			rt.startMemWatch(epoch)
 		}
 	}
 	rt.apiDepth++
@@ -236,9 +295,22 @@ type memWatch struct {
 
 const memWatchInterval = 25 * time.Millisecond
 
-func (rt *Runtime) startMemWatch() {
+// interruptEntry interrupts the engine entry identified by epoch. The limit
+// timers use it so that a timer firing just as its entry returns cannot
+// terminate the next, unrelated entry.
+func (rt *Runtime) interruptEntry(epoch uint64, reason any) {
+	rt.interruptMu.Lock()
+	if rt.entryEpoch == epoch {
+		rt.interruptReason = reason
+		rt.interruptFlag.Store(1)
+	}
+	rt.interruptMu.Unlock()
+}
+
+func (rt *Runtime) startMemWatch(epoch uint64) {
 	w := &memWatch{}
 	limit := rt.memLimit
+	var lastForced time.Time
 	var tick func()
 	tick = func() {
 		w.mu.Lock()
@@ -246,16 +318,30 @@ func (rt *Runtime) startMemWatch() {
 		if w.stopped {
 			return
 		}
-		if liveHeapBytes() > limit {
+		// The live-heap figure is only refreshed by a collection, and the
+		// collector lets the heap double first. So a collection is also
+		// forced (at most every few ticks) when the bytes allocated since
+		// then push the heap well past the limit: a script that allocates
+		// without pause is stopped near the limit, not at twice the limit.
+		force := false
+		if heapObjectBytes() > limit+limit/4 && time.Since(lastForced) > 8*memWatchInterval {
+			force = true
+			lastForced = time.Now()
+		}
+		if force || liveHeapBytes() > limit {
 			runtime.GC()
 			if liveHeapBytes() > limit {
-				rt.Interrupt("out of memory: heap limit exceeded")
+				rt.interruptEntry(epoch, "out of memory: heap limit exceeded")
 				return
 			}
 		}
 		w.t = time.AfterFunc(memWatchInterval, tick)
 	}
+	// (tick also assigns w.t, from the timer goroutine, and may already be
+	// running by the time AfterFunc returns)
+	w.mu.Lock()
 	w.t = time.AfterFunc(memWatchInterval, tick)
+	w.mu.Unlock()
 	rt.memWatch = w
 }
 
@@ -279,7 +365,10 @@ func (rt *Runtime) exitAPI() {
 			rt.memWatch.stop()
 			rt.memWatch = nil
 		}
+		rt.interruptMu.Lock()
+		rt.entryEpoch++ // limit timers of this entry are now void
 		rt.interruptFlag.Store(0)
+		rt.interruptMu.Unlock()
 		rt.vm.resetIfIdle()
 	}
 }
@@ -526,8 +615,14 @@ func (e stringExotic) del(rt *Runtime, o *Object, k PropertyKey) (bool, error) {
 
 func (e stringExotic) keys(rt *Runtime, o *Object) ([]PropertyKey, error) {
 	s := o.primitive.str()
+	if err := rt.chargeKeys(s.n); err != nil {
+		return nil, err
+	}
 	keys := make([]PropertyKey, 0, s.n+4)
 	for i := 0; i < s.n; i++ {
+		if err := rt.tick(int64(i)); err != nil {
+			return nil, err
+		}
 		keys = append(keys, idxKey(uint32(i)))
 	}
 	keys = append(keys, o.ordinaryOwnKeys()...)

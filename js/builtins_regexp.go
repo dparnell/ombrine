@@ -13,10 +13,21 @@ type regexpObj struct {
 	flags  string
 }
 
+// regexpBytesPerUnit estimates the memory used while compiling a pattern,
+// per code unit of its source.
+const regexpBytesPerUnit = 1024
+
 func (rt *Runtime) compileRegexp(pattern *jsString, flags string) (*regexp.Regexp, error) {
 	fl, err := regexp.ParseFlags(flags)
 	if err != nil {
 		return nil, rt.NewError(SyntaxErrorKind, "Invalid regular expression flags '%s'", flags)
+	}
+	// A compiled pattern is far larger than its source (several hundred
+	// bytes of syntax tree and program per atom); account for big ones.
+	if n := pattern.Len(); n > 1<<12 && n <= regexp.MaxPatternLength {
+		if err := rt.chargeMem(n * regexpBytesPerUnit); err != nil {
+			return nil, err
+		}
 	}
 	re, err := regexp.Compile(pattern.units(), fl)
 	if err != nil {

@@ -296,6 +296,9 @@ func (rt *Runtime) toBigInt(v Value) (*big.Int, error) {
 		return big.NewInt(0), nil
 	case KindString:
 		b, ok := stringToBigInt(p.str().GoString())
+		if !ok && b == bigTooLarge {
+			return nil, rt.rangeError("Maximum BigInt size exceeded")
+		}
 		if !ok {
 			return nil, rt.NewError(SyntaxErrorKind, "Cannot convert %s to a BigInt", p.str().GoString())
 		}
@@ -348,7 +351,7 @@ func (rt *Runtime) initBigInt() {
 			if err != nil {
 				return Undefined, err
 			}
-			if bitsN > 1<<20 {
+			if bitsN > maxBigIntBits {
 				if !signed && b.Sign() < 0 {
 					return Undefined, rt.rangeError("Maximum BigInt size exceeded")
 				}

@@ -41,6 +41,9 @@ func (c *compiler) expr(e syntax.Expr) {
 		}
 		re, err := regexp.Compile(newFlatString(x.Pattern).units(), fl)
 		if err != nil {
+			if len(x.Pattern) > regexp.MaxPatternLength {
+				c.errorf(x.Start, "Invalid regular expression: "+err.Error())
+			}
 			c.errorf(x.Start, "Invalid regular expression: /"+x.Pattern+"/: "+err.Error())
 		}
 		site.compiled = re

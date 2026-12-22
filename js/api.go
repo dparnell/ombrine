@@ -24,7 +24,12 @@ func (rt *Runtime) Construct(fn Value, args ...Value) (Value, error) {
 	})
 }
 
-// ToObjectSafe is like ToObject but recovers from panics.
+// nilObjectError is the error for API calls made on a nil *Object.
+func (rt *Runtime) nilObjectError() error {
+	return rt.typeError("Cannot use a nil object")
+}
+
+// guardErr is guard for functions that only return an error.
 func (rt *Runtime) guardErr(f func() error) error {
 	_, err := rt.guard(func() (Value, error) { return Undefined, f() })
 	return err
@@ -33,6 +38,9 @@ func (rt *Runtime) guardErr(f func() error) error {
 // Get reads a property (invoking getters / proxy traps).
 func (o *Object) Get(rt *Runtime, key string) (Value, error) {
 	return rt.guard(func() (Value, error) {
+		if o == nil {
+			return Undefined, rt.nilObjectError()
+		}
 		return o.get(rt, StrKey(key), o.Value())
 	})
 }
@@ -40,24 +48,40 @@ func (o *Object) Get(rt *Runtime, key string) (Value, error) {
 // GetKey reads a property by PropertyKey.
 func (o *Object) GetKey(rt *Runtime, key PropertyKey) (Value, error) {
 	return rt.guard(func() (Value, error) {
+		if o == nil {
+			return Undefined, rt.nilObjectError()
+		}
 		return o.get(rt, key, o.Value())
 	})
 }
 
 // Set writes a property like a strict-mode assignment.
 func (o *Object) Set(rt *Runtime, key string, v Value) error {
-	return rt.guardErr(func() error { return rt.setProp(o, StrKey(key), v) })
+	return rt.guardErr(func() error {
+		if o == nil {
+			return rt.nilObjectError()
+		}
+		return rt.setProp(o, StrKey(key), v)
+	})
 }
 
 // SetKey writes a property by PropertyKey.
 func (o *Object) SetKey(rt *Runtime, key PropertyKey, v Value) error {
-	return rt.guardErr(func() error { return rt.setProp(o, key, v) })
+	return rt.guardErr(func() error {
+		if o == nil {
+			return rt.nilObjectError()
+		}
+		return rt.setProp(o, key, v)
+	})
 }
 
 // Delete removes a property; reports whether it was deleted.
 func (o *Object) Delete(rt *Runtime, key string) (bool, error) {
 	var ok bool
 	err := rt.guardErr(func() error {
+		if o == nil {
+			return rt.nilObjectError()
+		}
 		var err error
 		ok, err = o.deleteProp(rt, StrKey(key))
 		return err
@@ -69,6 +93,9 @@ func (o *Object) Delete(rt *Runtime, key string) (bool, error) {
 func (o *Object) Has(rt *Runtime, key string) (bool, error) {
 	var ok bool
 	err := rt.guardErr(func() error {
+		if o == nil {
+			return rt.nilObjectError()
+		}
 		var err error
 		ok, err = o.hasProperty(rt, StrKey(key))
 		return err
@@ -80,6 +107,9 @@ func (o *Object) Has(rt *Runtime, key string) (bool, error) {
 func (o *Object) Keys(rt *Runtime) ([]string, error) {
 	var out []string
 	err := rt.guardErr(func() error {
+		if o == nil {
+			return rt.nilObjectError()
+		}
 		l, err := rt.enumerableOwn(o, 0)
 		if err != nil {
 			return err
@@ -95,6 +125,9 @@ func (o *Object) Keys(rt *Runtime) ([]string, error) {
 // DefineDataProperty defines (or redefines) an own data property without
 // invoking user code. Failures (non-configurable conflicts) are ignored.
 func (o *Object) DefineDataProperty(key string, v Value, writable, enumerable, configurable bool) {
+	if o == nil {
+		return
+	}
 	k := StrKey(key)
 	d := dataDesc(v, writable, enumerable, configurable)
 	if o.ex == nil {
@@ -115,6 +148,9 @@ func (o *Object) DefineDataProperty(key string, v Value, writable, enumerable, c
 
 // DefineAccessor defines an own accessor property.
 func (o *Object) DefineAccessor(key string, get, set *Object, enumerable, configurable bool) {
+	if o == nil {
+		return
+	}
 	d := PropertyDescriptor{HasGet: true, HasSet: true, Enumerable: enumerable, HasEnumerable: true, Configurable: configurable, HasConfigurable: true}
 	if get != nil {
 		d.Get = get.Value()
@@ -141,17 +177,17 @@ func (o *Object) storeNewPropNoCheck(k PropertyKey, f propFlags, v Value) {
 }
 
 // SetPrototype sets o's prototype without invoking user code.
-func (o *Object) SetPrototype(p *Object) bool { return o.ordinarySetPrototypeOf(p) }
+func (o *Object) SetPrototype(p *Object) bool { return o != nil && o.ordinarySetPrototypeOf(p) }
 
 // IsArray reports whether o is an Array.
-func (o *Object) IsArray() bool { return o.class == classArray }
+func (o *Object) IsArray() bool { return o != nil && o.class == classArray }
 
 // IsFunction reports whether o is callable.
-func (o *Object) IsFunction() bool { return o.isCallable() }
+func (o *Object) IsFunction() bool { return o != nil && o.isCallable() }
 
 // Len returns the length of an array (0 for other objects).
 func (o *Object) Len() int {
-	if o.class == classArray {
+	if o != nil && o.class == classArray {
 		return int(o.alen)
 	}
 	return 0
@@ -159,7 +195,12 @@ func (o *Object) Len() int {
 
 // Index returns element i of an array-like object.
 func (o *Object) Index(rt *Runtime, i int) (Value, error) {
-	return rt.guard(func() (Value, error) { return rt.getIdx(o, int64(i)) })
+	return rt.guard(func() (Value, error) {
+		if o == nil {
+			return Undefined, rt.nilObjectError()
+		}
+		return rt.getIdx(o, int64(i))
+	})
 }
 
 // ---- strings ----
@@ -319,6 +360,9 @@ func (c *Class) Constant(name string, v Value) {
 
 // InstanceOf reports whether o is an instance of class c (prototype chain).
 func (c *Class) InstanceOf(o *Object) bool {
+	if c == nil || o == nil {
+		return false
+	}
 	for p := o.proto; p != nil; p = p.proto {
 		if p == c.proto {
 			return true
@@ -503,7 +547,12 @@ func (h *hostExotic) keys(rt *Runtime, o *Object) (keys []PropertyKey, err error
 func NewSymbol(desc string) *Symbol { return &Symbol{desc: newStringFromGo(desc)} }
 
 // SymbolValue wraps a symbol as a Value.
-func SymbolValue(s *Symbol) Value { return symVal(s) }
+func SymbolValue(s *Symbol) Value {
+	if s == nil {
+		return Undefined
+	}
+	return symVal(s)
+}
 
 // Symbol returns the symbol held by v (nil otherwise).
 func (v Value) Symbol() *Symbol {

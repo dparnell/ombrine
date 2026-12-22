@@ -173,6 +173,9 @@ func (rt *Runtime) NewError(kind ErrorKind, format string, args ...any) error {
 	if len(args) > 0 {
 		msg = fmt.Sprintf(format, args...)
 	}
+	if kind < 0 || kind >= numErrorKinds {
+		kind = GenericError
+	}
 	o := rt.newErrorObject(kind, msg)
 	return rt.makeException(o.Value())
 }
@@ -233,6 +236,9 @@ func (rt *Runtime) syntaxErrorFrom(e *syntax.Error) *SyntaxError {
 func (rt *Runtime) syntaxErrorException(err error) error {
 	switch e := err.(type) {
 	case *syntax.Error:
+		if e == syntax.ErrInterrupted {
+			return rt.compileInterrupted()
+		}
 		msg := e.Msg
 		return rt.NewError(SyntaxErrorKind, "%s", msg)
 	case *SyntaxError:

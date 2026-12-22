@@ -190,7 +190,7 @@ func (rt *Runtime) moduleFromSource(url, src string, depth int) (*moduleRecord, 
 	if err := rt.checkInterrupt(); err != nil {
 		return nil, err
 	}
-	source := syntax.NewSource(url, src)
+	source := rt.newSource(url, src)
 	prog, err := syntax.ParseModule(source)
 	if err != nil {
 		return nil, rt.convertCompileError(err)

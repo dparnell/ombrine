@@ -288,6 +288,10 @@ func (rt *Runtime) internalize(holder *Object, k PropertyKey, reviver *Object, d
 	if depth > maxJSONDepth {
 		return Undefined, rt.rangeError("Maximum call stack size exceeded")
 	}
+	if err := rt.enterNative(); err != nil {
+		return Undefined, err
+	}
+	defer rt.leaveNative()
 	val, err := holder.get(rt, k, holder.Value())
 	if err != nil {
 		return Undefined, err
@@ -354,16 +358,39 @@ type jsonStringifier struct {
 	steps    int
 }
 
-func quoteJSON(b *stringBuilder, s *jsString) {
+// jsonCtlEscape holds the \u00XX escapes of the control characters.
+var jsonCtlEscape = func() (t [32]string) {
+	const hex = "0123456789abcdef"
+	for c := range t {
+		t[c] = "\\u00" + string(hex[c>>4]) + string(hex[c&15])
+	}
+	return
+}()
+
+// quoteJSON appends the JSON quoting of s to b. A string of control
+// characters grows sixfold, so the work is bounded by MaxStringLength and
+// polls for interrupts.
+func quoteJSON(rt *Runtime, b *stringBuilder, s *jsString) error {
 	const hex = "0123456789abcdef"
 	b.appendUnit('"')
 	f := s.flat()
 	if s.ascii {
 		start := 0
+		escapes := 0
 		for i := 0; i < len(f); i++ {
 			c := f[i]
 			if c >= 0x20 && c != '"' && c != '\\' {
 				continue
+			}
+			if b.len() > MaxStringLength {
+				// the result is already too long: the caller's length
+				// check rejects it, so stop expanding escapes
+				return nil
+			}
+			if escapes++; escapes&0xffff == 0 {
+				if err := rt.checkInterrupt(); err != nil {
+					return err
+				}
 			}
 			b.appendASCII(f[start:i])
 			switch c {
@@ -382,15 +409,25 @@ func quoteJSON(b *stringBuilder, s *jsString) {
 			case '\t':
 				b.appendASCII("\\t")
 			default:
-				b.appendASCII("\\u00" + string(hex[c>>4]) + string(hex[c&15]))
+				b.appendASCII(jsonCtlEscape[c])
 			}
 			start = i + 1
 		}
 		b.appendASCII(f[start:])
 		b.appendUnit('"')
-		return
+		return nil
 	}
 	for i := 0; i < len(f); {
+		if i&0xfff < 4 {
+			if b.len() > MaxStringLength {
+				return nil // too long already; rejected by the caller's length check
+			}
+			if i&0xfffff < 4 {
+				if err := rt.checkInterrupt(); err != nil {
+					return err
+				}
+			}
+		}
 		r, size := wtf8.DecodeRune(f[i:])
 		switch {
 		case r == '"':
@@ -415,6 +452,7 @@ func quoteJSON(b *stringBuilder, s *jsString) {
 		i += size
 	}
 	b.appendUnit('"')
+	return nil
 }
 
 // serialize writes the value; returns false if the value is undefined
@@ -485,7 +523,12 @@ func (js *jsonStringifier) serialize(holder *Object, k PropertyKey, val Value) (
 		}
 		return true, nil
 	case KindString:
-		quoteJSON(js.b, val.str())
+		if err := quoteJSON(rt, js.b, val.str()); err != nil {
+			return false, err
+		}
+		if js.b.len() > MaxStringLength {
+			return false, rt.rangeError("Invalid string length")
+		}
 		return true, nil
 	case KindNumber:
 		if math.IsInf(val.num, 0) || val.num != val.num {
@@ -527,6 +570,10 @@ func (js *jsonStringifier) push(o *Object) error {
 
 func (js *jsonStringifier) object(o *Object) error {
 	rt := js.rt
+	if err := rt.enterNative(); err != nil {
+		return err
+	}
+	defer rt.leaveNative()
 	if err := js.push(o); err != nil {
 		return err
 	}
@@ -574,7 +621,12 @@ func (js *jsonStringifier) object(o *Object) error {
 			js.b.appendASCII("\n")
 			js.b.appendWTF8(js.indent)
 		}
-		quoteJSON(js.b, newFlatString(k.name))
+		if err := quoteJSON(rt, js.b, newFlatString(k.name)); err != nil {
+			return err
+		}
+		if js.b.len() > MaxStringLength {
+			return rt.rangeError("Invalid string length")
+		}
 		js.b.appendUnit(':')
 		if js.gap != "" {
 			js.b.appendUnit(' ')
@@ -601,6 +653,10 @@ func (js *jsonStringifier) object(o *Object) error {
 
 func (js *jsonStringifier) array(o *Object) error {
 	rt := js.rt
+	if err := rt.enterNative(); err != nil {
+		return err
+	}
+	defer rt.leaveNative()
 	if err := js.push(o); err != nil {
 		return err
 	}

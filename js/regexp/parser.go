@@ -14,7 +14,23 @@ const maxQuant = 1<<31 - 1
 
 type parseError struct{ msg string }
 
-type pathStep struct{ disj, alt int }
+// maxCaptures bounds the number of capturing groups, and maxSameName the
+// number of groups that may share one name (in different alternatives).
+// Both keep the parser's bookkeeping, and every match result, bounded.
+const (
+	maxCaptures = 1<<16 - 1
+	maxSameName = 1024
+)
+
+// pathNode records that parsing is inside alternative alt of disjunction
+// disj; parent is the enclosing step. The steps from the root to a group
+// say which alternatives must be taken to reach it. The list is shared and
+// immutable: a group keeps a pointer, not a copy of its path (a copy per
+// group made a 2 MB pattern of groups nested 250 deep allocate gigabytes).
+type pathNode struct {
+	disj, alt, depth int
+	parent           *pathNode
+}
 
 type classVal struct {
 	set  charSet
@@ -38,9 +54,11 @@ type parser struct {
 	dotAll    bool
 	ncap      int
 	totalCaps int
-	names     []string // names[i] for group i (index 0 unused)
-	paths     [][]pathStep
-	path      []pathStep
+	names     []string          // names[i] for group i (index 0 unused)
+	byName    map[string][]int  // group indices per name
+	paths     map[int]*pathNode // path of each named group
+	path      *pathNode         // current position; tracked only if the pattern has named groups
+	trackPath bool
 	disjCount int
 	namedRefs []*node
 	depth     int
@@ -142,10 +160,15 @@ func parse(src []uint16, f Flags) (res *parseResult, err error) {
 	p := &parser{src: src, u: f.Unicode || f.UnicodeSets, v: f.UnicodeSets,
 		ic: f.IgnoreCase, ml: f.Multiline, dotAll: f.DotAll}
 	caps, named := prescan(src, p.v)
+	if caps > maxCaptures {
+		return nil, &SyntaxError{Message: "Too many capturing groups"}
+	}
 	p.totalCaps = caps
 	p.n = p.u || named
 	p.names = []string{""}
-	p.paths = [][]pathStep{nil}
+	p.trackPath = named
+	p.byName = map[string][]int{}
+	p.paths = map[int]*pathNode{}
 	defer func() {
 		if r := recover(); r != nil {
 			if pe, ok := r.(*parseError); ok {
@@ -164,11 +187,8 @@ func parse(src []uint16, f Flags) (res *parseResult, err error) {
 		p.fail("Unexpected character")
 	}
 	for _, r := range p.namedRefs {
-		for i, nm := range p.names {
-			if i > 0 && nm == r.name {
-				r.refs = append(r.refs, i)
-			}
-		}
+		// all references to a name share one (read-only) list
+		r.refs = p.byName[r.name]
 		if len(r.refs) == 0 {
 			p.fail("Invalid named capture referenced")
 		}
@@ -180,10 +200,17 @@ func (p *parser) parseDisjunction() *node {
 	disj := p.disjCount
 	p.disjCount++
 	var alts []*node
+	outer := p.path
 	for alt := 0; ; alt++ {
-		p.path = append(p.path, pathStep{disj, alt})
+		if p.trackPath {
+			step := &pathNode{disj: disj, alt: alt, parent: outer}
+			if outer != nil {
+				step.depth = outer.depth + 1
+			}
+			p.path = step
+		}
 		alts = append(alts, p.parseAlternative())
-		p.path = p.path[:len(p.path)-1]
+		p.path = outer
 		if p.cur() != '|' {
 			break
 		}
@@ -426,11 +453,17 @@ func (p *parser) parseGroup() *node {
 			name = p.parseGroupName()
 			p.ncap++
 			idx = p.ncap
-			for i, other := range p.names {
-				if i > 0 && other == name && mightBothParticipate(p.paths[i], p.path) {
+			same := p.byName[name]
+			if len(same) >= maxSameName {
+				p.fail("Duplicate capture group name")
+			}
+			for _, i := range same {
+				if mightBothParticipate(p.paths[i], p.path) {
 					p.fail("Duplicate capture group name")
 				}
 			}
+			p.byName[name] = append(same, idx)
+			p.paths[idx] = p.path
 		default:
 			p.pos++
 			p.parseModifiers()
@@ -441,7 +474,6 @@ func (p *parser) parseGroup() *node {
 	}
 	if idx > 0 {
 		p.names = append(p.names, name)
-		p.paths = append(p.paths, append([]pathStep(nil), p.path...))
 	}
 	p.enter()
 	body := p.parseDisjunction()
@@ -510,16 +542,26 @@ func (p *parser) setMod(c rune, on bool) {
 	}
 }
 
-func mightBothParticipate(a, b []pathStep) bool {
-	for i := 0; i < len(a) && i < len(b); i++ {
-		if a[i].disj != b[i].disj {
-			return true
-		}
-		if a[i].alt != b[i].alt {
-			return false
-		}
+// mightBothParticipate reports whether two groups, given the paths to
+// them, can both take part in one match: they cannot only if, at the first
+// step where the paths differ, they are in different alternatives of the
+// same disjunction.
+func mightBothParticipate(a, b *pathNode) bool {
+	for a != nil && b != nil && a.depth > b.depth {
+		a = a.parent
 	}
-	return true
+	for a != nil && b != nil && b.depth > a.depth {
+		b = b.parent
+	}
+	var da, db *pathNode // the differing steps closest to the root
+	for a != b && a != nil && b != nil {
+		da, db = a, b
+		a, b = a.parent, b.parent
+	}
+	if da == nil {
+		return true // one path is a prefix of the other: nested groups
+	}
+	return da.disj != db.disj
 }
 
 // parseGroupName parses RegExpIdentifierName '>' (after '<').

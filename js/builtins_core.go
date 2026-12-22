@@ -165,8 +165,14 @@ func (rt *Runtime) createListFromArrayLike(v Value) ([]Value, error) {
 	if n > 1<<24 {
 		return nil, rt.rangeError("Too many arguments in function call")
 	}
+	if err := rt.chargeMem(int(n) * 16); err != nil {
+		return nil, err
+	}
 	out := make([]Value, n)
 	for i := int64(0); i < n; i++ {
+		if err := rt.tick(i); err != nil {
+			return nil, err
+		}
 		out[i], err = o.get(rt, idxKey(uint32(i)), v)
 		if err != nil {
 			return nil, err

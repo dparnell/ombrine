@@ -3,11 +3,12 @@ package js
 import (
 	"math"
 	"strings"
-	"sync"
+	"unicode/utf8"
 
 	"golang.org/x/text/cases"
 	"golang.org/x/text/collate"
 	"golang.org/x/text/language"
+	"golang.org/x/text/transform"
 	"golang.org/x/text/unicode/norm"
 
 	"browser/js/internal/wtf8"
@@ -185,27 +186,108 @@ func (rt *Runtime) getSubstitution(matched, str *jsString, pos int, captures []V
 	return b.String(), nil
 }
 
-var (
-	collatorOnce sync.Once
-	collatorMu   sync.Mutex
-	collator     *collate.Collator
-)
+// collateWindow is the longest run (in bytes) handed to the collator in one
+// call: collation cannot be interrupted, so its input is bounded.
+const collateWindow = 1 << 16
 
-func localeCompare(a, b string) int {
-	collatorOnce.Do(func() { collator = collate.New(language.Und) })
-	collatorMu.Lock()
-	defer collatorMu.Unlock()
-	return collator.CompareString(a, b)
+// localeCompare compares with the root-locale collator. Each Runtime owns
+// its collator (a Collator is not safe for concurrent use, and a shared one
+// would let one runtime stall the others).
+func (rt *Runtime) localeCompare(a, b string) int {
+	if a == b {
+		return 0
+	}
+	if rt.collator == nil {
+		rt.collator = collate.New(language.Und)
+	}
+	if len(a) > collateWindow || len(b) > collateWindow {
+		// Skip the common prefix (backing up to a safe distance so that
+		// combining sequences and contractions stay intact) and collate a
+		// bounded window; beyond it fall back to code point order.
+		i, n := 0, min(len(a), len(b))
+		for i < n && a[i] == b[i] {
+			i++
+		}
+		i = max(0, i-64)
+		for i > 0 && !utf8.RuneStart(a[i]) {
+			i--
+		}
+		a, b = a[i:], b[i:]
+		wa, wb := collateCut(a), collateCut(b)
+		if c := rt.collator.CompareString(a[:wa], b[:wb]); c != 0 {
+			return c
+		}
+		return strings.Compare(a[wa:], b[wb:])
+	}
+	return rt.collator.CompareString(a, b)
+}
+
+// collateCut returns a rune-aligned cut point at most collateWindow in.
+func collateCut(s string) int {
+	if len(s) <= collateWindow {
+		return len(s)
+	}
+	i := collateWindow
+	for i > 0 && !utf8.RuneStart(s[i]) {
+		i--
+	}
+	return i
+}
+
+// transformChunk is the amount of input handed to a text transformer
+// between interrupt checks.
+const transformChunk = 32 << 10
+
+// transformText applies t (case mapping, normalization) to well-formed
+// UTF-8. Long inputs are streamed in chunks so the work can be interrupted.
+func (rt *Runtime) transformText(t transform.Transformer, s string, whole func(string) string) (string, error) {
+	if len(s) <= 2*transformChunk {
+		return whole(s), nil
+	}
+	if err := rt.chargeMem(len(s)); err != nil {
+		return "", err
+	}
+	t.Reset()
+	out := make([]byte, 0, len(s)+len(s)/16)
+	dst := make([]byte, 2*transformChunk)
+	src := make([]byte, 0, 2*transformChunk)
+	pos := 0
+	for {
+		// refill the source window
+		take := min(len(s)-pos, cap(src)-len(src))
+		src = append(src, s[pos:pos+take]...)
+		pos += take
+		atEOF := pos == len(s)
+		nDst, nSrc, err := t.Transform(dst, src, atEOF)
+		out = append(out, dst[:nDst]...)
+		src = src[:copy(src, src[nSrc:])]
+		if len(out) > 4*MaxStringLength {
+			return "", rt.rangeError("Invalid string length")
+		}
+		if err == nil && atEOF {
+			return string(out), nil
+		}
+		if err != nil && err != transform.ErrShortDst && err != transform.ErrShortSrc {
+			return whole(s), nil
+		}
+		if nDst == 0 && nSrc == 0 && take == 0 {
+			// no progress is possible with this window: do it in one go
+			return whole(s), nil
+		}
+		if err := rt.checkInterrupt(); err != nil {
+			return "", err
+		}
+	}
 }
 
 // mapCase applies a Unicode case mapping, keeping lone surrogates.
-func mapCase(s *jsString, upper bool) *jsString {
+func (rt *Runtime) mapCase(s *jsString, upper bool) (*jsString, error) {
 	f := s.flat()
 	if s.ascii {
 		if upper {
-			return newFlatStringKnown(strings.ToUpper(f), s.n, true)
+			return newFlatStringKnown(strings.ToUpper(f), s.n, true), nil
 		}
-		return newFlatStringKnown(strings.ToLower(f), s.n, true)
+		return newFlatStringKnown(strings.ToLower(f), s.n, true), nil
 	}
 	var c cases.Caser
 	if upper {
@@ -214,22 +296,39 @@ func mapCase(s *jsString, upper bool) *jsString {
 		c = cases.Lower(language.Und)
 	}
 	if wtf8.IsWellFormed(f) {
-		return newFlatString(c.String(f))
+		r, err := rt.transformText(c, f, c.String)
+		if err != nil {
+			return nil, err
+		}
+		return newFlatString(r), nil
 	}
 	// process valid runs separately
 	b := newStringBuilder()
 	start := 0
+	surrogates := int64(0)
 	for i := 0; i < len(f); {
 		r, size := wtf8.DecodeRune(f[i:])
 		if r >= 0xD800 && r <= 0xDFFF {
-			b.appendWTF8(c.String(f[start:i]))
+			t, err := rt.transformText(c, f[start:i], c.String)
+			if err != nil {
+				return nil, err
+			}
+			b.appendWTF8(t)
 			b.appendWTF8(f[i : i+size])
 			start = i + size
+			surrogates++
+			if err := rt.tick(surrogates); err != nil {
+				return nil, err
+			}
 		}
 		i += size
 	}
-	b.appendWTF8(c.String(f[start:]))
-	return b.String()
+	t, err := rt.transformText(c, f[start:], c.String)
+	if err != nil {
+		return nil, err
+	}
+	b.appendWTF8(t)
+	return b.String(), nil
 }
 
 func isTrimSpace(c uint16) bool {
@@ -285,24 +384,33 @@ func (rt *Runtime) stringPad(s *jsString, args []Value, atStart bool) (Value, er
 	return strVal(concatStrings(s, pad)), nil
 }
 
-func (rt *Runtime) splitString(s, sep *jsString, lim uint32) Value {
+func (rt *Runtime) splitString(s, sep *jsString, lim uint32) (Value, error) {
 	var out []Value
 	if lim == 0 {
-		return rt.NewArray().Value()
+		return rt.NewArray().Value(), nil
 	}
 	if sep.n == 0 {
 		n := s.n
 		if int64(n) > int64(lim) {
 			n = int(lim)
 		}
+		if n > maxDenseElems {
+			return Undefined, rt.rangeError("Invalid array length")
+		}
+		if err := rt.chargeMem(n * 32); err != nil {
+			return Undefined, err
+		}
 		out = make([]Value, n)
 		for i := 0; i < n; i++ {
+			if err := rt.tick(int64(i)); err != nil {
+				return Undefined, err
+			}
 			out[i] = strVal(unitString(s.At(i)))
 		}
-		return rt.newArrayFromSlice(out).Value()
+		return rt.newArrayFromSlice(out).Value(), nil
 	}
 	if s.n == 0 {
-		return rt.NewArray(strVal(s)).Value()
+		return rt.NewArray(strVal(s)).Value(), nil
 	}
 	p := 0
 	for {
@@ -312,12 +420,24 @@ func (rt *Runtime) splitString(s, sep *jsString, lim uint32) Value {
 		}
 		out = append(out, strVal(s.Substring(p, q)))
 		if uint32(len(out)) >= lim {
-			return rt.newArrayFromSlice(out).Value()
+			return rt.newArrayFromSlice(out).Value(), nil
+		}
+		if len(out)&0xfff == 0 {
+			// each piece costs a slot plus a string header
+			if err := rt.checkInterrupt(); err != nil {
+				return Undefined, err
+			}
+			if err := rt.chargeMem(0x1000 * 96); err != nil {
+				return Undefined, err
+			}
+			if len(out) >= maxDenseElems {
+				return Undefined, rt.rangeError("Invalid array length")
+			}
 		}
 		p = q + sep.n
 	}
 	out = append(out, strVal(s.Substring(p, s.n)))
-	return rt.newArrayFromSlice(out).Value()
+	return rt.newArrayFromSlice(out).Value(), nil
 }
 
 func (rt *Runtime) initString() {
@@ -394,6 +514,9 @@ func (rt *Runtime) initString() {
 		}
 		b := newStringBuilder()
 		for i := int64(0); i < n; i++ {
+			if err := rt.tick(i); err != nil {
+				return Undefined, err
+			}
 			v, err := rt.getIdx(raw, i)
 			if err != nil {
 				return Undefined, err
@@ -643,7 +766,7 @@ func (rt *Runtime) initString() {
 		if err := rt.checkLocales(arg(args, 1)); err != nil {
 			return Undefined, err
 		}
-		return Int(localeCompare(s.GoString(), t.GoString())), nil
+		return Int(rt.localeCompare(s.GoString(), t.GoString())), nil
 	})
 	m("normalize", 0, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
 		s, err := rt.thisStr(this, "normalize")
@@ -676,20 +799,37 @@ func (rt *Runtime) initString() {
 		}
 		f := s.flat()
 		if wtf8.IsWellFormed(f) {
-			return strVal(newFlatString(nf.String(f))), nil
+			r, err := rt.transformText(nf, f, nf.String)
+			if err != nil {
+				return Undefined, err
+			}
+			return strVal(newFlatString(r)), nil
 		}
 		b := newStringBuilder()
 		start := 0
+		surrogates := int64(0)
 		for i := 0; i < len(f); {
 			r, size := wtf8.DecodeRune(f[i:])
 			if r >= 0xD800 && r <= 0xDFFF {
-				b.appendWTF8(nf.String(f[start:i]))
+				t, err := rt.transformText(nf, f[start:i], nf.String)
+				if err != nil {
+					return Undefined, err
+				}
+				b.appendWTF8(t)
 				b.appendWTF8(f[i : i+size])
 				start = i + size
+				surrogates++
+				if err := rt.tick(surrogates); err != nil {
+					return Undefined, err
+				}
 			}
 			i += size
 		}
-		b.appendWTF8(nf.String(f[start:]))
+		t, err := rt.transformText(nf, f[start:], nf.String)
+		if err != nil {
+			return Undefined, err
+		}
+		b.appendWTF8(t)
 		return strVal(b.String()), nil
 	})
 	m("padStart", 1, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
@@ -942,7 +1082,7 @@ func (rt *Runtime) initString() {
 			}
 			return rt.NewArray(strVal(s)).Value(), nil
 		}
-		return rt.splitString(s, sep, lim), nil
+		return rt.splitString(s, sep, lim)
 	})
 	m("substring", 2, func(rt *Runtime, this Value, args []Value, _ *Object) (Value, error) {
 		s, err := rt.thisStr(this, "substring")
@@ -1001,7 +1141,11 @@ func (rt *Runtime) initString() {
 					return Undefined, err
 				}
 			}
-			return strVal(mapCase(s, upper)), nil
+			r, err := rt.mapCase(s, upper)
+			if err != nil {
+				return Undefined, err
+			}
+			return strVal(r), nil
 		})
 	}
 	caseFn("toLowerCase", false)

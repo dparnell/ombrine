@@ -161,6 +161,9 @@ func (rt *Runtime) initGlobals() {
 		const ok = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789@*_+-./"
 		const hex = "0123456789ABCDEF"
 		for i := 0; i < s.n; i++ {
+			if err := rt.tickBuilder(i, b); err != nil {
+				return nil, err
+			}
 			c := s.At(i)
 			switch {
 			case c < 128 && strings.IndexByte(ok, byte(c)) >= 0:
@@ -171,12 +174,18 @@ func (rt *Runtime) initGlobals() {
 				b.appendASCII("%u" + string(hex[c>>12]) + string(hex[(c>>8)&15]) + string(hex[(c>>4)&15]) + string(hex[c&15]))
 			}
 		}
+		if b.len() > MaxStringLength {
+			return nil, rt.rangeError("Invalid string length")
+		}
 		return b.String(), nil
 	})
 	uriFn("unescape", func(rt *Runtime, s *jsString) (*jsString, error) {
 		b := newStringBuilder()
 		n := s.n
 		for i := 0; i < n; i++ {
+			if err := rt.tickBuilder(i, b); err != nil {
+				return nil, err
+			}
 			c := s.At(i)
 			if c == '%' {
 				if i+6 <= n && s.At(i+1) == 'u' {
@@ -221,6 +230,9 @@ func (rt *Runtime) uriEncode(s *jsString, unescaped string) (*jsString, error) {
 	const hex = "0123456789ABCDEF"
 	n := s.n
 	for k := 0; k < n; k++ {
+		if err := rt.tickBuilder(k, b); err != nil {
+			return nil, err
+		}
 		c := s.At(k)
 		if c < 128 && (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte(unescaped, byte(c)) >= 0) {
 			b.appendUnit(c)
@@ -248,13 +260,23 @@ func (rt *Runtime) uriEncode(s *jsString, unescaped string) (*jsString, error) {
 		for _, x := range buf[:m] {
 			b.appendASCII("%" + string(hex[x>>4]) + string(hex[x&15]))
 		}
-		if k&0xffff == 0 {
-			if err := rt.checkInterrupt(); err != nil {
-				return nil, err
-			}
-		}
+	}
+	if b.len() > MaxStringLength {
+		return nil, rt.rangeError("Invalid string length")
 	}
 	return b.String(), nil
+}
+
+// tickBuilder is the per-iteration check of the string transcoding loops:
+// every 64K iterations it polls for interrupts and bounds the output.
+func (rt *Runtime) tickBuilder(i int, b *stringBuilder) error {
+	if i&0xffff != 0xffff {
+		return nil
+	}
+	if b.len() > MaxStringLength {
+		return rt.rangeError("Invalid string length")
+	}
+	return rt.checkInterrupt()
 }
 
 func encodeRuneUTF8(p []byte, r rune) int {
@@ -285,6 +307,12 @@ func (rt *Runtime) uriDecode(s *jsString, reserved string) (*jsString, error) {
 	n := s.n
 	bad := func() (*jsString, error) { return nil, rt.NewError(URIError, "URI malformed") }
 	for k := 0; k < n; k++ {
+		if k&0xffff == 0xffff || k&0xffff == 0xfffe || k&0xffff == 0xfffd {
+			// (k advances by up to 3 per iteration)
+			if err := rt.checkInterrupt(); err != nil {
+				return nil, err
+			}
+		}
 		c := s.At(k)
 		if c != '%' {
 			b.appendUnit(c)

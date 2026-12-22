@@ -37,6 +37,24 @@ type machine struct {
 	interrupt func() bool
 	ctx       context.Context
 	err       error
+	// nextCheck is the step count at which the limits are next polled.
+	// (Steps are also added in bulk by the star loops, so testing
+	// steps&mask == 0 would miss almost every poll.)
+	nextCheck int64
+}
+
+// poll checks the step limit, the interrupt hook and the backtrack stack
+// bound; it reports false (with m.err set) when matching must stop.
+func (m *machine) poll() bool {
+	m.nextCheck = m.steps + checkEvery
+	if !m.check() {
+		return false
+	}
+	if len(m.stack) > m.maxStack {
+		m.err = ErrBacktrackLimit
+		return false
+	}
+	return true
 }
 
 const checkEvery = 1 << 12
@@ -264,14 +282,8 @@ func (m *machine) run(start int) int {
 	n := len(inp)
 	for {
 		m.steps++
-		if m.steps&(checkEvery-1) == 0 {
-			if !m.check() {
-				return -1
-			}
-			if len(m.stack) > m.maxStack {
-				m.err = ErrBacktrackLimit
-				return -1
-			}
+		if m.steps >= m.nextCheck && !m.poll() {
+			return -1
 		}
 		in := &prog[pc]
 		ok := true
@@ -405,6 +417,9 @@ func (m *machine) run(start int) int {
 				p = np
 				cnt++
 				m.steps++
+				if m.steps >= m.nextCheck && !m.poll() {
+					return -1
+				}
 			}
 			if cnt < in.min {
 				ok = false
@@ -420,6 +435,9 @@ func (m *machine) run(start int) int {
 					p = np
 					cnt++
 					m.steps++
+					if m.steps >= m.nextCheck && !m.poll() {
+						return -1
+					}
 				}
 				if p != minPos {
 					m.push(bt{kind: btStar, pc: int32(pc), a: int32(p), b: int32(minPos)})
@@ -520,6 +538,9 @@ func (m *machine) run(start int) int {
 						break
 					}
 					m.steps++
+					if m.steps >= m.nextCheck && !m.poll() {
+						return -1
+					}
 				}
 				pc = int(e.pc) + 1
 				pos = p

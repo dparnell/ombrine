@@ -285,6 +285,14 @@ func parseIntDigits(s string, base int, strict bool) float64 {
 		v, _ := strconv.ParseUint(s, base, 64)
 		return float64(v)
 	}
+	// Anything with more than 1100 significant bits overflows a float64;
+	// do not hand unbounded digit strings to big.Int (its conversion is
+	// quadratic for radices that are not powers of two).
+	if sig := strings.TrimLeft(s, "0"); len(sig) > 1100 {
+		return math.Inf(1)
+	} else if sig == "" {
+		return 0
+	}
 	bi, ok := new(big.Int).SetString(s, base)
 	if !ok {
 		return math.NaN()

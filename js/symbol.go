@@ -8,7 +8,7 @@ type Symbol struct {
 
 // Description returns the symbol's description ("" if undefined).
 func (s *Symbol) Description() string {
-	if s.desc == nil {
+	if s == nil || s.desc == nil {
 		return ""
 	}
 	return s.desc.GoString()

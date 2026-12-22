@@ -126,12 +126,21 @@ func (v Value) isEmpty() bool { return v.kind == kindEmpty }
 
 // Export returns a best-effort Go representation: nil (undefined/null),
 // bool, float64, string, map[string]any (objects), []any (arrays), or the
-// *Object for functions.
+// *Object for functions. The copy is bounded: objects nested deeper than 64
+// levels, and everything after about a million values, are returned as
+// their *Object instead of being copied.
 func (v Value) Export() any {
-	return exportValue(v, 0, map[*Object]bool{})
+	budget := exportBudget
+	return exportValue(v, 0, map[*Object]bool{}, &budget)
 }
 
-func exportValue(v Value, depth int, seen map[*Object]bool) any {
+// exportBudget bounds the number of values one Export call copies. Without
+// it a small graph with shared children ([b, b] where b = [c, c], ...)
+// unfolds into an exponentially large tree.
+const exportBudget = 1 << 20
+
+func exportValue(v Value, depth int, seen map[*Object]bool, budget *int) any {
+	*budget--
 	switch v.kind {
 	case KindUndefined, KindNull:
 		return nil
@@ -150,7 +159,7 @@ func exportValue(v Value, depth int, seen map[*Object]bool) any {
 		if o.host != nil {
 			return o.host
 		}
-		if o.isCallable() || seen[o] || depth > 64 {
+		if o.isCallable() || seen[o] || depth > 64 || *budget <= 0 {
 			return o
 		}
 		seen[o] = true
@@ -160,16 +169,19 @@ func exportValue(v Value, depth int, seen map[*Object]bool) any {
 			if n > 1<<20 {
 				n = 1 << 20
 			}
+			if int(n) > *budget {
+				n = uint32(*budget)
+			}
 			out := make([]any, n)
 			for i := uint32(0); i < n; i++ {
 				ev, _ := o.getOwnDataNoSide(idxKey(i))
-				out[i] = exportValue(ev, depth+1, seen)
+				out[i] = exportValue(ev, depth+1, seen, budget)
 			}
 			return out
 		}
 		switch o.class {
 		case classNumber, classString, classBoolean:
-			return exportValue(o.primitive, depth, seen)
+			return exportValue(o.primitive, depth, seen, budget)
 		}
 		m := map[string]any{}
 		for _, k := range o.ordinaryOwnKeys() {
@@ -178,7 +190,7 @@ func exportValue(v Value, depth int, seen map[*Object]bool) any {
 			}
 			ev, ok := o.getOwnDataNoSide(k)
 			if ok {
-				m[k.GoString()] = exportValue(ev, depth+1, seen)
+				m[k.GoString()] = exportValue(ev, depth+1, seen, budget)
 			}
 		}
 		return m

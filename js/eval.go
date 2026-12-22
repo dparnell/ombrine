@@ -1,6 +1,7 @@
 package js
 
 import (
+	"errors"
 	"math/big"
 	"strings"
 
@@ -19,14 +20,36 @@ func parseBigIntLiteral(digits string) *big.Int {
 
 func (rt *Runtime) convertCompileError(err error) error {
 	if se, ok := err.(*syntax.Error); ok {
+		if se == syntax.ErrInterrupted {
+			return rt.compileInterrupted()
+		}
 		return rt.syntaxErrorFrom(se)
 	}
 	return err
 }
 
+// newSource creates a source whose parsing and compilation stop when the
+// runtime is interrupted (Interrupt, time limit, memory limit).
+func (rt *Runtime) newSource(name, src string) *syntax.Source {
+	source := syntax.NewSource(name, src)
+	source.Interrupt = rt.interruptPending
+	return source
+}
+
+func (rt *Runtime) interruptPending() bool { return rt.interruptFlag.Load() != 0 }
+
+// compileInterrupted is the error for a parse or compile that was stopped
+// through the source's interrupt hook.
+func (rt *Runtime) compileInterrupted() error {
+	if err := rt.checkInterrupt(); err != nil {
+		return err
+	}
+	return &InterruptedError{Reason: "interrupted"}
+}
+
 // compileScript parses and compiles a classic script.
 func (rt *Runtime) compileScript(name, src string) (*FuncCode, error) {
-	source := syntax.NewSource(name, src)
+	source := rt.newSource(name, src)
 	prog, err := syntax.ParseScript(source, syntax.ParseOptions{})
 	if err != nil {
 		return nil, rt.convertCompileError(err)
@@ -72,6 +95,9 @@ func (rt *Runtime) Compile(name, src string) (s *Script, err error) {
 
 // Run executes a compiled script.
 func (s *Script) Run() (Value, error) {
+	if s == nil || s.rt == nil || s.code == nil {
+		return Undefined, errors.New("js: Run called on a nil Script")
+	}
 	rt := s.rt
 	return rt.guard(func() (Value, error) {
 		return rt.vm.runCode(s.code, nil, rt.global.Value(), nil, Undefined)
@@ -80,7 +106,7 @@ func (s *Script) Run() (Value, error) {
 
 // compileEval compiles eval code. Errors are thrown as SyntaxError.
 func (rt *Runtime) compileEval(src string, ctx *evalContext) (*FuncCode, error) {
-	source := syntax.NewSource("eval", src)
+	source := rt.newSource("eval", src)
 	opts := syntax.ParseOptions{
 		Strict:             ctx.strict,
 		IsEval:             true,
@@ -129,7 +155,7 @@ func (rt *Runtime) createDynamicFunction(args []Value, nt *Object, async, gen bo
 			params = append(params, s.GoString())
 		}
 	}
-	fn, err := syntax.ParseFunctionParts("anonymous", strings.Join(params, ","), body, async, gen)
+	fn, err := syntax.ParseFunctionPartsInterruptible("anonymous", strings.Join(params, ","), body, async, gen, rt.interruptPending)
 	if err != nil {
 		return Undefined, rt.syntaxErrorException(err)
 	}

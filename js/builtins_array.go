@@ -270,6 +270,9 @@ func (rt *Runtime) sortValues(vals []Value, cmp Value) error {
 		if !allNum {
 			keys := make([]*jsString, len(vals))
 			for i, v := range vals {
+				if err := rt.tick(int64(i)); err != nil {
+					return err
+				}
 				s, err := rt.toString(v)
 				if err != nil {
 					return err
@@ -322,6 +325,11 @@ func mergeSortIdx(rt *Runtime, a []int, less func(x, y int) (bool, error)) error
 	const run = 16
 	var steps int64
 	for lo := 0; lo < n; lo += run {
+		if lo&0xffff == 0 {
+			if err := rt.checkInterrupt(); err != nil {
+				return err
+			}
+		}
 		hi := lo + run
 		if hi > n {
 			hi = n
@@ -596,34 +604,54 @@ func (rt *Runtime) initArray() {
 			if n+l > maxSafeInt {
 				return Undefined, rt.typeError("Invalid array length")
 			}
+			k := int64(0)
 			if fastArray(a) && int64(len(a.elems)) == n && eo.class == classArray && eo.ex == nil && n+l < maxDenseElems {
 				if err := rt.chargeMem(int(l) * 32); err != nil {
 					return Undefined, err
 				}
-				for k := int64(0); k < l; k++ {
+				base := n
+				for ; k < l; k++ {
+					if err := rt.tick(k); err != nil {
+						return Undefined, err
+					}
 					if k < int64(len(eo.elems)) && eo.elems[k].kind != kindEmpty {
 						a.elems = append(a.elems, eo.elems[k])
-					} else {
-						has, err := eo.hasProperty(rt, idxKey64(k))
+						a.alen = uint32(len(a.elems))
+						continue
+					}
+					// A hole: the lookup can reach a getter or proxy on the
+					// prototype chain, i.e. run script.
+					has, err := eo.hasProperty(rt, idxKey64(k))
+					if err != nil {
+						return Undefined, err
+					}
+					v := empty
+					if has {
+						v, err = eo.get(rt, idxKey64(k), e)
 						if err != nil {
 							return Undefined, err
 						}
+					}
+					if !fastArray(a) || int64(len(a.elems)) != base+k {
+						// that script changed the result array (reachable
+						// through Symbol.species): finish on the generic path
 						if has {
-							v, err := eo.get(rt, idxKey64(k), e)
-							if err != nil {
+							if err := rt.createDataPropertyOrThrow(a, idxKey64(base+k), v); err != nil {
 								return Undefined, err
 							}
-							a.elems = append(a.elems, v)
-						} else {
-							a.elems = append(a.elems, empty)
 						}
+						k++
+						break
 					}
+					a.elems = append(a.elems, v)
+					a.alen = uint32(len(a.elems))
 				}
-				n += l
-				a.alen = uint32(n)
-				continue
+				n = base + k
+				if k == l {
+					continue
+				}
 			}
-			for k := int64(0); k < l; k++ {
+			for ; k < l; k++ {
 				has, err := rt.hasIdx(eo, k)
 				if err != nil {
 					return Undefined, err
@@ -742,6 +770,11 @@ func (rt *Runtime) initArray() {
 			to := int64(0)
 			argv := make([]Value, 3)
 			for k := int64(0); k < n; k++ {
+				// holes are skipped without calling back into script, so
+				// the loop itself must notice interrupts
+				if err := rt.tick(k); err != nil {
+					return Undefined, err
+				}
 				has, err := rt.hasIdx(o, k)
 				if err != nil {
 					return Undefined, err
@@ -870,8 +903,15 @@ func (rt *Runtime) initArray() {
 		if level > 1000 {
 			return 0, rt.rangeError("Maximum call stack size exceeded")
 		}
+		if err := rt.enterNative(); err != nil {
+			return 0, err
+		}
+		defer rt.leaveNative()
 		idx := start
 		for k := int64(0); k < srcLen; k++ {
+			if err := rt.tick(k); err != nil {
+				return 0, err
+			}
 			has, err := rt.hasIdx(src, k)
 			if err != nil {
 				return 0, err
@@ -913,9 +953,6 @@ func (rt *Runtime) initArray() {
 					return 0, err
 				}
 				idx++
-			}
-			if err := rt.tick(idx); err != nil {
-				return 0, err
 			}
 		}
 		return idx, nil
@@ -1179,6 +1216,9 @@ func (rt *Runtime) initArray() {
 			} else {
 				found := false
 				for ; k != end; k += step {
+					if err := rt.tick(k); err != nil {
+						return Undefined, err
+					}
 					has, err := rt.hasIdx(o, k)
 					if err != nil {
 						return Undefined, err
@@ -1199,6 +1239,9 @@ func (rt *Runtime) initArray() {
 			}
 			argv := make([]Value, 4)
 			for ; k != end; k += step {
+				if err := rt.tick(k); err != nil {
+					return Undefined, err
+				}
 				has, err := rt.hasIdx(o, k)
 				if err != nil {
 					return Undefined, err
@@ -1391,7 +1434,9 @@ func (rt *Runtime) initArray() {
 			return Undefined, err
 		}
 		count := max(final-k, 0)
-		if fastArray(o) && o.proto == rt.arrayProto && noHoles(o) {
+		// (converting the arguments may have run script that resized the
+		// array, so the fast path re-checks the length it captured)
+		if fastArray(o) && int64(len(o.elems)) == n && o.proto == rt.arrayProto && noHoles(o) {
 			if c, ok := o.getOwnDataNoSide(wkey("constructor")); !ok || c.kind == KindUndefined {
 				if err := rt.chargeMem(int(count) * 32); err != nil {
 					return Undefined, err
@@ -1432,6 +1477,9 @@ func (rt *Runtime) initArray() {
 			return nil, 0, rt.rangeError("Invalid array length")
 		}
 		for k := int64(0); k < n; k++ {
+			if err := rt.tick(k); err != nil {
+				return nil, 0, err
+			}
 			if skipHoles {
 				has, err := rt.hasIdx(o, k)
 				if err != nil {
@@ -1448,10 +1496,12 @@ func (rt *Runtime) initArray() {
 			if v.kind == KindUndefined {
 				undefs++
 			} else {
+				if len(vals) == cap(vals) && len(vals) >= 1<<16 {
+					if err := rt.chargeMem(len(vals) * 16); err != nil {
+						return nil, 0, err
+					}
+				}
 				vals = append(vals, v)
-			}
-			if err := rt.tick(k); err != nil {
-				return nil, 0, err
 			}
 		}
 		return vals, undefs, nil
@@ -1564,6 +1614,9 @@ func (rt *Runtime) initArray() {
 		}
 		out := make([]Value, n)
 		for k := int64(0); k < n; k++ {
+			if err := rt.tick(k); err != nil {
+				return Undefined, err
+			}
 			if k == int64(idx) {
 				out[k] = arg(args, 1)
 				continue
@@ -1603,16 +1656,18 @@ func (rt *Runtime) initArray() {
 		if n+ic-delCount > maxSafeInt {
 			return Undefined, rt.typeError("Invalid array length")
 		}
-		if fastArray(o) && noHoles(o) && o.proto == rt.arrayProto && n+ic < maxDenseElems {
+		// (converting the arguments may have run script that resized the
+		// array, so the fast path re-checks the length it captured)
+		if fastArray(o) && int64(len(o.elems)) == n && noHoles(o) && o.proto == rt.arrayProto && n+ic < maxDenseElems {
 			if _, ok := o.getOwnDataNoSide(wkey("constructor")); !ok {
+				if err := rt.chargeMem(int(n+ic) * 16); err != nil {
+					return Undefined, err
+				}
 				removed := rt.NewArray(o.elems[start : start+delCount]...)
 				ne := make([]Value, 0, n-delCount+ic)
 				ne = append(ne, o.elems[:start]...)
 				ne = append(ne, items...)
 				ne = append(ne, o.elems[start+delCount:]...)
-				if err := rt.chargeMem(len(ne) * 16); err != nil {
-					return Undefined, err
-				}
 				o.elems = ne
 				o.alen = uint32(len(ne))
 				return removed.Value(), nil
@@ -1623,6 +1678,9 @@ func (rt *Runtime) initArray() {
 			return Undefined, err
 		}
 		for k := int64(0); k < delCount; k++ {
+			if err := rt.tick(k); err != nil {
+				return Undefined, err
+			}
 			has, err := rt.hasIdx(o, start+k)
 			if err != nil {
 				return Undefined, err
@@ -1665,6 +1723,9 @@ func (rt *Runtime) initArray() {
 			}
 			for k := n; k > n-delCount+ic; k-- {
 				if err := rt.delIdx(o, k-1); err != nil {
+					return Undefined, err
+				}
+				if err := rt.tick(k); err != nil {
 					return Undefined, err
 				}
 			}
@@ -1720,6 +1781,9 @@ func (rt *Runtime) initArray() {
 		}
 		out := make([]Value, 0, newLen)
 		for k := int64(0); k < start; k++ {
+			if err := rt.tick(k); err != nil {
+				return Undefined, err
+			}
 			v, err := rt.getIdx(o, k)
 			if err != nil {
 				return Undefined, err
@@ -1728,6 +1792,9 @@ func (rt *Runtime) initArray() {
 		}
 		out = append(out, items...)
 		for k := start + skip; k < n; k++ {
+			if err := rt.tick(k); err != nil {
+				return Undefined, err
+			}
 			v, err := rt.getIdx(o, k)
 			if err != nil {
 				return Undefined, err

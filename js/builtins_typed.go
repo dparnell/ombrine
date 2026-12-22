@@ -502,8 +502,14 @@ func (taExotic) keys(rt *Runtime, o *Object) ([]PropertyKey, error) {
 	ta := taOf(o)
 	n := ta.length()
 	own := o.ordinaryOwnKeys()
+	if err := rt.chargeKeys(n); err != nil {
+		return nil, err
+	}
 	keys := make([]PropertyKey, 0, n+len(own))
 	for i := 0; i < n; i++ {
+		if err := rt.tick(int64(i)); err != nil {
+			return nil, err
+		}
 		keys = append(keys, idxKey(uint32(i)))
 	}
 	return append(keys, own...), nil
@@ -840,6 +846,11 @@ func taMergeSort(vals []Value, less func(a, b Value) (bool, error), rt *Runtime)
 	// insertion sort small runs
 	const run = 16
 	for lo := 0; lo < n; lo += run {
+		if lo&0xffff == 0 {
+			if err := rt.checkInterrupt(); err != nil {
+				return err
+			}
+		}
 		hi := lo + run
 		if hi > n {
 			hi = n
@@ -1620,6 +1631,9 @@ func (rt *Runtime) initTypedArrayIntrinsic() {
 			return Undefined, err
 		}
 		for i, v := range kept {
+			if err := taTick(rt, i); err != nil {
+				return Undefined, err
+			}
 			if err := ata.set(rt, i, v); err != nil {
 				return Undefined, err
 			}
@@ -1728,6 +1742,9 @@ func (rt *Runtime) initTypedArrayIntrinsic() {
 		}
 		b := newStringBuilder()
 		for i := 0; i < n; i++ {
+			if err := taTick(rt, i); err != nil {
+				return Undefined, err
+			}
 			if i > 0 {
 				b.appendStr(sep)
 			}
@@ -1820,6 +1837,9 @@ func (rt *Runtime) initTypedArrayIntrinsic() {
 		d := ta.ab.data[ta.offset : ta.offset+n*sz]
 		var tmp [8]byte
 		for lo, hi := 0, n-1; lo < hi; lo, hi = lo+1, hi-1 {
+			if err := taTick(rt, lo); err != nil {
+				return Undefined, err
+			}
 			a, b := d[lo*sz:lo*sz+sz], d[hi*sz:hi*sz+sz]
 			copy(tmp[:sz], a)
 			copy(a, b)
@@ -1862,6 +1882,9 @@ func (rt *Runtime) initTypedArrayIntrinsic() {
 		}
 		o := int(off)
 		for i := 0; i < int(slen); i++ {
+			if err := taTick(rt, i); err != nil {
+				return Undefined, err
+			}
 			v, err := so.get(rt, idxKey(uint32(i)), so.Value())
 			if err != nil {
 				return Undefined, err
@@ -1921,6 +1944,9 @@ func (rt *Runtime) initTypedArrayIntrinsic() {
 				}
 			} else {
 				for i := 0; i < count; i++ {
+					if err := taTick(rt, i); err != nil {
+						return Undefined, err
+					}
 					if err := ata.set(rt, i, ta.getOr(start+i)); err != nil {
 						return Undefined, err
 					}
@@ -1943,12 +1969,18 @@ func (rt *Runtime) initTypedArrayIntrinsic() {
 		}
 		vals := make([]Value, n)
 		for i := range vals {
+			if err := taTick(rt, i); err != nil {
+				return Undefined, err
+			}
 			vals[i] = ta.get(i)
 		}
 		if err := rt.taSortValues(vals, cmp); err != nil {
 			return Undefined, err
 		}
 		for i, v := range vals {
+			if err := taTick(rt, i); err != nil {
+				return Undefined, err
+			}
 			ta.putNumeric(i, v)
 		}
 		return o.Value(), nil
@@ -2025,6 +2057,9 @@ func (rt *Runtime) initTypedArrayIntrinsic() {
 			return Undefined, err
 		}
 		for i := 0; i < n; i++ {
+			if err := taTick(rt, i); err != nil {
+				return Undefined, err
+			}
 			ata.putNumeric(i, ta.get(n-1-i))
 		}
 		return a.Value(), nil
@@ -2047,12 +2082,18 @@ func (rt *Runtime) initTypedArrayIntrinsic() {
 		}
 		vals := make([]Value, n)
 		for i := range vals {
+			if err := taTick(rt, i); err != nil {
+				return Undefined, err
+			}
 			vals[i] = ta.get(i)
 		}
 		if err := rt.taSortValues(vals, cmp); err != nil {
 			return Undefined, err
 		}
 		for i, v := range vals {
+			if err := taTick(rt, i); err != nil {
+				return Undefined, err
+			}
 			ata.putNumeric(i, v)
 		}
 		return a.Value(), nil
@@ -2082,6 +2123,9 @@ func (rt *Runtime) initTypedArrayIntrinsic() {
 			return Undefined, err
 		}
 		for i := 0; i < n; i++ {
+			if err := taTick(rt, i); err != nil {
+				return Undefined, err
+			}
 			if float64(i) == idx {
 				ata.putNumeric(i, nv)
 			} else {
@@ -2131,6 +2175,9 @@ func (rt *Runtime) taSetFromTA(ta, sta *typedArray, off float64) error {
 		sbytes = append([]byte(nil), sbytes...)
 	}
 	for i := 0; i < slen; i++ {
+		if err := taTick(rt, i); err != nil {
+			return err
+		}
 		v := taRawGet(sta.kind, sbytes[i*ssz:i*ssz+ssz], true)
 		ta.putNumeric(o+i, v)
 	}

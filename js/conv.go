@@ -92,6 +92,18 @@ func (rt *Runtime) ToNumber(v Value) (float64, error) {
 	case KindBigInt:
 		return 0, rt.typeError("Cannot convert a BigInt value to a number")
 	}
+	if rt.apiDepth == 0 && v.kind == KindObject {
+		// Called by the host outside any engine entry: converting an object
+		// runs script (valueOf/toString), which needs the panic guard and
+		// the time/memory limits of a proper entry.
+		var f float64
+		err := rt.guardErr(func() error {
+			var err error
+			f, err = rt.ToNumber(v)
+			return err
+		})
+		return f, err
+	}
 	p, err := rt.toPrimitive(v, "number")
 	if err != nil {
 		return 0, err
@@ -117,6 +129,16 @@ func (rt *Runtime) toNumeric(v Value) (Value, error) {
 
 // ToString implements ToString, returning a Go string.
 func (rt *Runtime) ToString(v Value) (string, error) {
+	if rt.apiDepth == 0 && v.kind == KindObject {
+		// see ToNumber
+		var s string
+		err := rt.guardErr(func() error {
+			var err error
+			s, err = rt.ToString(v)
+			return err
+		})
+		return s, err
+	}
 	s, err := rt.toString(v)
 	if err != nil {
 		return "", err
@@ -166,6 +188,25 @@ var smallIntStrings [1024]*jsString
 func init() {
 	for i := range smallIntStrings {
 		smallIntStrings[i] = newFlatString(numberToString(float64(i)))
+	}
+	primeSharedStrings()
+}
+
+// primeSharedStrings computes the lazily cached UTF-16 view of every string
+// that is shared by all runtimes. Runtimes run on different goroutines, so
+// a shared string must never be written after package initialization.
+func primeSharedStrings() {
+	shared := []*jsString{emptyString, strUndefined, strNull, strTrue, strFalse, strNaN, strObjectObj,
+		strObject, strBoolean, strNumber, strString, strSymbol, strBigint, strFunction}
+	shared = append(shared, strCache[:]...)
+	shared = append(shared, smallIntStrings[:]...)
+	for _, w := range wellKnownSymbols {
+		shared = append(shared, w.sym.desc)
+	}
+	for _, s := range shared {
+		if s != nil {
+			s.units()
+		}
 	}
 }
 
@@ -507,9 +548,19 @@ func stringToBigInt(s string) (*big.Int, bool) {
 			return nil, false
 		}
 	}
+	// Reject values beyond the BigInt size limit before converting:
+	// decimal conversion is quadratic in the number of digits.
+	digits := strings.TrimLeft(strings.TrimLeft(s, "+-"), "0")
+	if !bigDigitsFit(len(digits), base) {
+		return bigTooLarge, false
+	}
 	b, ok := new(big.Int).SetString(s, base)
 	return b, ok
 }
+
+// bigTooLarge is returned (with ok == false) by stringToBigInt for digit
+// strings that exceed the BigInt size limit.
+var bigTooLarge = new(big.Int)
 
 // getMethod implements GetMethod: returns nil for undefined/null.
 func (rt *Runtime) getMethod(v Value, k PropertyKey) (*Object, error) {

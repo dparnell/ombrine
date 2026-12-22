@@ -115,6 +115,11 @@ type funcScope struct {
 	globalClasses []string
 	evalVars      []string // sloppy eval: vars declared into caller
 	evalFuncs     []*syntax.Function
+	// membership sets for the slices above (large scripts declare tens of
+	// thousands of globals; linear scans made hoisting quadratic)
+	globalVarSet  map[string]struct{}
+	globalLexKind map[string]bool // let/class (false) or const (true)
+	evalVarSet    map[string]struct{}
 	fieldInit     bool // synthetic class field initializer / static block
 	class         *syntax.Class
 }
@@ -151,6 +156,7 @@ type analyzer struct {
 	a     *analysis
 	scope *scope
 	fs    *funcScope
+	depth int // recursion depth of stmt/expr/pattern, see enter
 	// module analysis: the synthetic function wrapping the module body
 	moduleFunc *syntax.Function
 	moduleInfo *syntax.ModuleInfo
@@ -272,9 +278,9 @@ func (an *analyzer) hoistDeclarations(body []syntax.Stmt, s *scope, isTop bool) 
 	for _, id := range vars {
 		if globalLevel {
 			if s.kind == scScript {
-				fs.globalVars = appendUnique(fs.globalVars, id.Name)
+				fs.addGlobalVar(id.Name)
 			} else {
-				fs.evalVars = appendUnique(fs.evalVars, id.Name)
+				fs.addEvalVar(id.Name)
 			}
 			continue
 		}
@@ -287,16 +293,14 @@ func (an *analyzer) hoistDeclarations(body []syntax.Stmt, s *scope, isTop bool) 
 			name := d.Func.Name.Name
 			if globalLevel {
 				if s.kind == scScript {
-					for _, l := range fs.globalLets {
-						if l == name {
-							an.errorf(d.Func.Name.Start, "Identifier '"+name+"' has already been declared")
-						}
+					if isConst, ok := fs.globalLexKind[name]; ok && !isConst {
+						an.errorf(d.Func.Name.Start, "Identifier '"+name+"' has already been declared")
 					}
 					fs.globalFuncs = append(fs.globalFuncs, d.Func)
-					fs.globalVars = appendUnique(fs.globalVars, name)
+					fs.addGlobalVar(name)
 				} else {
 					fs.evalFuncs = append(fs.evalFuncs, d.Func)
-					fs.evalVars = appendUnique(fs.evalVars, name)
+					fs.addEvalVar(name)
 				}
 				continue
 			}
@@ -333,14 +337,9 @@ func (an *analyzer) hoistDeclarations(body []syntax.Stmt, s *scope, isTop bool) 
 	}
 	if s.kind == scScript {
 		// lexical vs var conflicts
-		for _, v := range fs.globalVars {
-			for _, l := range fs.globalLets {
-				if v == l {
-					an.errorf(0, "Identifier '"+v+"' has already been declared")
-				}
-			}
-			for _, l := range fs.globalConsts {
-				if v == l {
+		if len(fs.globalLexKind) > 0 {
+			for _, v := range fs.globalVars {
+				if _, ok := fs.globalLexKind[v]; ok {
 					an.errorf(0, "Identifier '"+v+"' has already been declared")
 				}
 			}
@@ -350,16 +349,13 @@ func (an *analyzer) hoistDeclarations(body []syntax.Stmt, s *scope, isTop bool) 
 
 func (an *analyzer) declareGlobalLex(id *syntax.Identifier, isConst bool) {
 	fs := an.fs
-	for _, n := range fs.globalLets {
-		if n == id.Name {
-			an.errorf(id.Start, "Identifier '"+id.Name+"' has already been declared")
-		}
+	if _, ok := fs.globalLexKind[id.Name]; ok {
+		an.errorf(id.Start, "Identifier '"+id.Name+"' has already been declared")
 	}
-	for _, n := range fs.globalConsts {
-		if n == id.Name {
-			an.errorf(id.Start, "Identifier '"+id.Name+"' has already been declared")
-		}
+	if fs.globalLexKind == nil {
+		fs.globalLexKind = map[string]bool{}
 	}
+	fs.globalLexKind[id.Name] = isConst
 	if isConst {
 		fs.globalConsts = append(fs.globalConsts, id.Name)
 	} else {
@@ -367,13 +363,28 @@ func (an *analyzer) declareGlobalLex(id *syntax.Identifier, isConst bool) {
 	}
 }
 
-func appendUnique(list []string, s string) []string {
-	for _, x := range list {
-		if x == s {
-			return list
-		}
+// addGlobalVar records a script-level var/function name once.
+func (fs *funcScope) addGlobalVar(name string) {
+	if _, ok := fs.globalVarSet[name]; ok {
+		return
 	}
-	return append(list, s)
+	if fs.globalVarSet == nil {
+		fs.globalVarSet = map[string]struct{}{}
+	}
+	fs.globalVarSet[name] = struct{}{}
+	fs.globalVars = append(fs.globalVars, name)
+}
+
+// addEvalVar records a sloppy-eval var/function name once.
+func (fs *funcScope) addEvalVar(name string) {
+	if _, ok := fs.evalVarSet[name]; ok {
+		return
+	}
+	if fs.evalVarSet == nil {
+		fs.evalVarSet = map[string]struct{}{}
+	}
+	fs.evalVarSet[name] = struct{}{}
+	fs.evalVars = append(fs.evalVars, name)
 }
 
 // collectVars collects var-declared names (not entering functions).
@@ -461,9 +472,9 @@ func (an *analyzer) hoistBlockStmt(st syntax.Stmt, s *scope) {
 			if an.annexBAllowed(name, s) {
 				vs := an.varScope()
 				if vs.kind == scScript {
-					an.fs.globalVars = appendUnique(an.fs.globalVars, name)
+					an.fs.addGlobalVar(name)
 				} else if vs.kind == scEval && !an.fs.strict {
-					an.fs.evalVars = appendUnique(an.fs.evalVars, name)
+					an.fs.addEvalVar(name)
 				} else if _, ok := vs.names[name]; !ok {
 					an.declare(vs, name, bVar, d.Func.Name.Start)
 				}
@@ -509,15 +520,8 @@ func (an *analyzer) annexBAllowed(name string, block *scope) bool {
 		}
 		if s.kind == scFunction || s.kind == scScript || s.kind == scEval {
 			if s.kind == scScript {
-				for _, l := range an.fs.globalLets {
-					if l == name {
-						return false
-					}
-				}
-				for _, l := range an.fs.globalConsts {
-					if l == name {
-						return false
-					}
+				if _, ok := an.fs.globalLexKind[name]; ok {
+					return false
 				}
 			}
 			return true
@@ -625,7 +629,26 @@ func (an *analyzer) stmts(list []syntax.Stmt) {
 	}
 }
 
+// maxAnalyzeDepth bounds the analyzer's recursion. The parser bounds the
+// nesting of the source, but it builds operator, member and call chains
+// (a+a+a..., a.x.x.x..., f()()()...) in a loop, so the tree can be millions
+// of nodes deep on its left spine; walking that recursively overflows the Go
+// stack, which is fatal. The compiler refuses such trees (maxCompileDepth);
+// the analyzer runs first and must refuse them too. The limit is looser
+// than the compiler's so that nothing the compiler accepts is rejected here.
+const maxAnalyzeDepth = 4 * maxCompileDepth
+
+func (an *analyzer) enter() {
+	an.a.src.Poll()
+	an.depth++
+	if an.depth > maxAnalyzeDepth {
+		an.errorf(0, "code too deeply nested")
+	}
+}
+
 func (an *analyzer) stmt(st syntax.Stmt) {
+	an.enter()
+	defer func() { an.depth-- }()
 	switch s := st.(type) {
 	case *syntax.VarDecl:
 		for _, d := range s.Decls {
@@ -764,6 +787,8 @@ func (an *analyzer) forInOf(node syntax.Node, left syntax.Node, right syntax.Exp
 }
 
 func (an *analyzer) pattern(p syntax.Pattern) {
+	an.enter()
+	defer func() { an.depth-- }()
 	switch x := p.(type) {
 	case *syntax.Identifier:
 		an.ref(x.Name)
@@ -805,6 +830,8 @@ func (an *analyzer) exprs(list []syntax.Expr) {
 }
 
 func (an *analyzer) expr(e syntax.Expr) {
+	an.enter()
+	defer func() { an.depth-- }()
 	switch x := e.(type) {
 	case nil:
 	case *syntax.Identifier:
