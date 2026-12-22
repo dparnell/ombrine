@@ -70,7 +70,7 @@ All of these are configurable through `ParseOptions.Limits` and
 
 ## Site-compat findings
 
-- **Content lost when a `Write` chunk ends inside a quoted attribute value.**
+- **FIXED** (tokenizer.go sAttrValueDQ/SQ now suspends instead of emitting EOF when the fast loop exhausts buffered input; TestWriteSplitAnywhere checks every split point). Was: **Content lost when a `Write` chunk ends inside a quoted attribute value.**
   Repro (see `engine/parsechunk_test.go` TestParseSplitAttribute):
   ```go
   p := html.NewParser(html.ParseOptions{Document: doc})

@@ -1115,6 +1115,11 @@ func (t *tokenizer) step() bool {
 			t.err("unexpected-null-character")
 			t.appendAttrValue(0xFFFD)
 		case eof:
+			if !t.atEOF() {
+				// The fast loop above ran out of buffered input: suspend
+				// until the next Write instead of treating it as EOF.
+				return true
+			}
 			t.err("eof-in-tag")
 			t.emitEOF()
 		default:
