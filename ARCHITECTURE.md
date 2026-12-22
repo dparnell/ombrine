@@ -30,7 +30,8 @@ images, fonts, network data) is parsed by memory-safe Go code.
 | `dom` | 1 | DOM tree: Node, Document, Element, Text, Comment, attributes, events (Go-side) |
 | `html` | 1 | HTML5 tokenizer + tree builder (WHATWG), fragment parsing, serialization |
 | `css` | 1 | CSS syntax, parser, selectors L4, cascade, computed values, media queries |
-| `gfx` | 1 | 2D vector rasterizer (paths, AA fill, stroke, gradients, patterns, clip, compositing), images |
+| `gfx` | 1 | 2D vector rasterizer (paths, AA fill, stroke, gradients, patterns, clip, compositing); DecodeImage wraps imagecodec |
+| `imagecodec` | 1 | Our own PNG/APNG, JPEG, GIF, WebP, BMP, ICO decoders + own inflate (no stdlib/x decoders); strict limits, fuzzed |
 | `gfx/text` | 1 | Font loading (sfnt via x/image), glyph outlines → gfx paths, shaping basics, line metrics |
 | `netload` | 1 | Resource loading: http(s), file, data:, about:; cookies; charset sniffing |
 | `platform` | 1 | Window abstraction; `platform/x11` (pure-Go X11 wire protocol), `platform/headless` |

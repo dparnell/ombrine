@@ -7,3 +7,4 @@ Pure-Go web browser. Read ARCHITECTURE.md first: it defines package ownership an
 - Untrusted input must never panic or hang the process; bound recursion, allocations and loops.
 - Only edit the package(s) you own; record cross-package needs in that package's TODO.md.
 - Scratch files go in /tmp/claude-1000/s/968943146601/scratchpad, not the repo.
+- Do NOT run `rm` (each one needs manual approval by the user). Don't delete files at all: overwrite in place, and leave temp files in the scratchpad. Don't work around this with find -delete/unlink/mv either.
