@@ -62,7 +62,9 @@ func (l *Loader) protectedRoots() []string {
 	return roots
 }
 
-func foldPaths() bool { return runtime.GOOS == "windows" || runtime.GOOS == "rs2" || runtime.GOOS == "darwin" }
+func foldPaths() bool {
+	return runtime.GOOS == "windows" || runtime.GOOS == "rs2" || runtime.GOOS == "darwin"
+}
 
 // underRoot reports whether path p is root or inside it (both cleaned,
 // absolute).
