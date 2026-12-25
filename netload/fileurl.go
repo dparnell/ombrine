@@ -22,7 +22,7 @@ var ErrDevicePath = errors.New("netload: file: URL names a device or stream, not
 // filePathFor converts a file: URL to a local path using the path rules
 // of goos. u.Path is already percent-decoded by net/url.
 func filePathFor(u *url.URL, goos string) (string, error) {
-	if goos == "windows" {
+	if dosPaths(goos) {
 		return windowsFilePath(u)
 	}
 	if h := strings.ToLower(u.Host); h != "" && h != "localhost" {
@@ -37,6 +37,10 @@ func filePathFor(u *url.URL, goos string) (string, error) {
 	}
 	return p, nil
 }
+
+// dosPaths reports whether goos has drive letters and backslashes: OS/2
+// (rs2) has Windows' rules, reserved device names included.
+func dosPaths(goos string) bool { return goos == "windows" || goos == "rs2" }
 
 func isDriveLetter(s string) bool {
 	return len(s) == 2 && isASCIIAlpha(s[0]) && (s[1] == ':' || s[1] == '|')
@@ -174,7 +178,7 @@ func FilePathToURL(path string) string {
 	if path == "" || strings.ContainsRune(path, 0) {
 		return ""
 	}
-	if !filepath.IsAbs(path) && !(runtime.GOOS == "windows" && strings.HasPrefix(strings.ReplaceAll(path, "/", `\`), `\\`)) {
+	if !filepath.IsAbs(path) && !(dosPaths(runtime.GOOS) && strings.HasPrefix(strings.ReplaceAll(path, "/", `\`), `\\`)) {
 		if abs, err := filepath.Abs(path); err == nil {
 			path = abs
 		}
@@ -188,7 +192,7 @@ func filePathToURLFor(p, goos string) string {
 	if p == "" || strings.ContainsRune(p, 0) {
 		return ""
 	}
-	if goos != "windows" {
+	if !dosPaths(goos) {
 		if !strings.HasPrefix(p, "/") {
 			return ""
 		}
@@ -251,7 +255,7 @@ func escapeFilePath(p string) string {
 // initiator (typed URLs, command line) or from a document on the same
 // server.
 func uncAllowed(p string, initiator *url.URL, goos string) bool {
-	if goos != "windows" || !strings.HasPrefix(p, `\\`) || initiator == nil {
+	if !dosPaths(goos) || !strings.HasPrefix(p, `\\`) || initiator == nil {
 		return true
 	}
 	if !strings.EqualFold(initiator.Scheme, "file") {

@@ -631,7 +631,7 @@ func TestAgentSettingsLive(t *testing.T) {
 	if !strings.Contains(html, `placeholder="`+uploadDirExample()+`"`) {
 		t.Error("upload folder placeholder missing")
 	}
-	if runtime.GOOS == "windows" && !strings.HasPrefix(uploadDirExample(), `C:\`) {
+	if (runtime.GOOS == "windows" || runtime.GOOS == "rs2") && !strings.HasPrefix(uploadDirExample(), `C:\`) {
 		t.Errorf("windows placeholder %q", uploadDirExample())
 	}
 	s.Close()

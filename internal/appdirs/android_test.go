@@ -2,6 +2,7 @@ package appdirs
 
 import (
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 )
@@ -11,6 +12,9 @@ import (
 // say; the cache directory (socket, TMPDIR) and the shell's own data
 // are protected.
 func TestAndroidDirs(t *testing.T) {
+	if runtime.GOOS == "rs2" {
+		t.Skip("Unix paths are not absolute on OS/2")
+	}
 	const files, cache = "/data/user/0/org.ombrine.browser/files", "/data/user/0/org.ombrine.browser/cache"
 	for _, goos := range []string{"android", "linux"} { // the x86_64 build is GOOS=linux
 		e := testEnv(goos, "/data/local/tmp", map[string]string{"XDG_DATA_HOME": "/x/data"})

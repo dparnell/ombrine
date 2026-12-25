@@ -29,7 +29,7 @@ func TestWriteSavedFilesStaysInFolder(t *testing.T) {
 	os.MkdirAll(filepath.Join(dir, folder), 0o755)
 	outside := filepath.Join(dir, "outside")
 	os.WriteFile(outside, []byte("keep"), 0o644)
-	if runtime.GOOS != "windows" {
+	if runtime.GOOS != "windows" && runtime.GOOS != "rs2" {
 		os.Symlink(outside, filepath.Join(dir, folder, "link.png"))
 	}
 	n, err := writeSavedFiles(path, folder, sp)

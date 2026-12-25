@@ -169,6 +169,8 @@ func agentSettingsLive(prof *profile.Profile) uint64 {
 // the style of the OS.
 func uploadDirExample() string {
 	switch runtime.GOOS {
+	case "rs2":
+		return `C:\HOME\DEFAULT\agent-uploads`
 	case "windows":
 		return `C:\Users\me\agent-uploads`
 	case "darwin":

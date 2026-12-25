@@ -357,10 +357,10 @@ func TestBucketSurvivesReopen(t *testing.T) {
 		t.Fatalf("bucket.json: %s", raw)
 	}
 	// (Windows has no POSIX modes: the profile directory's ACL protects it)
-	if st, err := os.Stat(bdir); err != nil || st.Mode().Perm() != 0o700 && runtime.GOOS != "windows" {
+	if st, err := os.Stat(bdir); err != nil || st.Mode().Perm() != 0o700 && runtime.GOOS != "windows" && runtime.GOOS != "rs2" {
 		t.Fatalf("bucket dir: %v %v", st.Mode(), err)
 	}
-	if st, err := os.Stat(filepath.Join(bdir, bucketMetaName)); err != nil || st.Mode().Perm() != 0o600 && runtime.GOOS != "windows" {
+	if st, err := os.Stat(filepath.Join(bdir, bucketMetaName)); err != nil || st.Mode().Perm() != 0o600 && runtime.GOOS != "windows" && runtime.GOOS != "rs2" {
 		t.Fatalf("bucket.json mode: %v", err)
 	}
 

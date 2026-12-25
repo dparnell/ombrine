@@ -12,7 +12,7 @@ func TestFixupURLPaths(t *testing.T) {
 			t.Errorf("isWindowsPathInput(%q) = %v", in, got)
 		}
 	}
-	if runtime.GOOS != "windows" {
+	if runtime.GOOS != "windows" && runtime.GOOS != "rs2" {
 		if got := FixupURL("/tmp/a b#c.html"); got != "file:///tmp/a%20b%23c.html" {
 			t.Errorf("FixupURL unix path: %q", got)
 		}

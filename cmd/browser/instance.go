@@ -68,7 +68,8 @@ func instanceSocketPath(dir string) string {
 // handoffSupported: the platforms where a second launch hands over
 // (Android's shell owns its single process; no sockets in a web page).
 func handoffSupported() bool {
-	return runtime.GOOS != "android" && runtime.GOOS != "ios" && runtime.GOOS != "js"
+	return runtime.GOOS != "android" && runtime.GOOS != "ios" && runtime.GOOS != "js" &&
+		runtime.GOOS != "rs2" // (no Unix sockets)
 }
 
 // parseHandoff decodes a hand-off message strictly.

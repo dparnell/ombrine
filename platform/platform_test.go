@@ -3,6 +3,7 @@
 package platform_test
 
 import (
+	"runtime"
 	"testing"
 
 	"browser/platform"
@@ -19,6 +20,9 @@ var (
 // noDisplays clears every variable that could make Open reach a real
 // display: tests must never open windows on the user's session.
 func noDisplays(t *testing.T) {
+	if runtime.GOOS == "rs2" {
+		t.Skip("Presentation Manager needs no display variable")
+	}
 	t.Setenv("DISPLAY", "")
 	t.Setenv("WAYLAND_DISPLAY", "")
 	t.Setenv("BROWSER_PLATFORM", "")

@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -647,7 +648,7 @@ func TestDataAboutFileSchemes(t *testing.T) {
 	if _, err := get(t, l2, fileURL); !errors.Is(err, ErrFileNotAllowed) {
 		t.Errorf("custom policy: %v", err)
 	}
-	if _, err := get(t, l, "file:///dev/null"); !errors.Is(err, ErrNotRegularFile) {
+	if _, err := get(t, l, "file:///dev/null"); !errors.Is(err, ErrNotRegularFile) && runtime.GOOS != "rs2" {
 		t.Errorf("/dev/null: %v", err)
 	}
 	if _, err := get(t, l, "file://remotehost/etc/passwd"); err == nil {

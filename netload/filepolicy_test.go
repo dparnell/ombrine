@@ -63,7 +63,7 @@ func TestFileProtectedPaths(t *testing.T) {
 	l := &Loader{ProtectedPaths: []string{prof}}
 	page := func(r *Request) { r.Initiator = doc; r.Dest = DestImage }
 
-	symlinks := runtime.GOOS != "windows"
+	symlinks := runtime.GOOS != "windows" && runtime.GOOS != "rs2"
 	if symlinks {
 		os.Symlink(prof, filepath.Join(dir, "plink"))                                // dir link
 		os.Symlink(filepath.Join(prof, "cookies.json"), filepath.Join(dir, "c.png")) // file link
@@ -160,7 +160,7 @@ func TestFileNativeProfileAndCacheProtected(t *testing.T) {
 // post-open os.Stat(real) followed the swapped link too and compared the
 // protected file with itself).
 func TestFileProtectedSwap(t *testing.T) {
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "rs2" {
 		t.Skip("symlinks need privileges on Windows")
 	}
 	dir := t.TempDir()

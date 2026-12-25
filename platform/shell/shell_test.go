@@ -27,7 +27,7 @@ func TestFileURI(t *testing.T) {
 func TestCheckPath(t *testing.T) {
 	bad := []string{"", "relative/x", "x", "/a/../b", "/a/./b", "/a//b", "/a/b/", "/a\x00b", "/" + strings.Repeat("a", maxPathLen)}
 	good := []string{"/", "/a", "/home/me/Downloads/x y.pdf"}
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "rs2" {
 		bad = []string{"", `a\b`, `C:a`, `C:\a\..\b`, `C:/a`, `\\?\C:\a`, `\\.\pipe\x`, "C:\\a\x00"}
 		good = []string{`C:\a`, `C:\Users\me\Downloads\x y.pdf`, `\\server\share\a.txt`}
 	}

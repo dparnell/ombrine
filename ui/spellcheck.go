@@ -96,7 +96,7 @@ var spellOSLanguages = netload.SystemLanguages
 
 func systemDictDirs() []string {
 	switch runtime.GOOS {
-	case "windows", "android", "ios":
+	case "windows", "rs2", "android", "ios":
 		return nil
 	case "darwin":
 		ds := []string{"/Library/Spelling"}

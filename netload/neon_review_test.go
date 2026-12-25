@@ -186,7 +186,7 @@ func TestNeonNumericIPv4Hosts(t *testing.T) {
 // followed a symlink swapped in between to the same protected file. The
 // race must never deliver the protected file now.
 func TestNeonFileTOCTOURace(t *testing.T) {
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "rs2" {
 		t.Skip("unix symlinks only")
 	}
 	dir := t.TempDir()

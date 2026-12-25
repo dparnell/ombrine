@@ -59,10 +59,10 @@ func TestLocalPathInputWindowsRules(t *testing.T) {
 
 func TestResolveInputPaths(t *testing.T) {
 	ctx := context.Background()
-	if got := ResolveInput(ctx, "/tmp/a b#c.html", "", nil, time.Second); runtime.GOOS != "windows" && got != "file:///tmp/a%20b%23c.html" {
+	if got := ResolveInput(ctx, "/tmp/a b#c.html", "", nil, time.Second); runtime.GOOS != "windows" && runtime.GOOS != "rs2" && got != "file:///tmp/a%20b%23c.html" {
 		t.Errorf("unix path: %q", got)
 	}
-	if runtime.GOOS != "windows" {
+	if runtime.GOOS != "windows" && runtime.GOOS != "rs2" {
 		return
 	}
 	for in, want := range map[string]string{

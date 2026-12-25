@@ -29,7 +29,7 @@ var ErrProtectedPath = errors.New("netload: file: access to a protected path not
 // systemProtectedRoots are always protected (pseudo file systems).
 func systemProtectedRoots(goos string) []string {
 	switch goos {
-	case "windows", "plan9", "js", "wasip1":
+	case "windows", "rs2", "plan9", "js", "wasip1":
 		return nil
 	case "linux", "android":
 		return []string{"/proc", "/sys", "/dev"}
@@ -62,7 +62,7 @@ func (l *Loader) protectedRoots() []string {
 	return roots
 }
 
-func foldPaths() bool { return runtime.GOOS == "windows" || runtime.GOOS == "darwin" }
+func foldPaths() bool { return runtime.GOOS == "windows" || runtime.GOOS == "rs2" || runtime.GOOS == "darwin" }
 
 // underRoot reports whether path p is root or inside it (both cleaned,
 // absolute).

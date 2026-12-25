@@ -121,7 +121,7 @@ func TestMigrateLegacySkips(t *testing.T) {
 	if dir, _, err := migrateLegacy(nd, ""); err != nil || dir != nd {
 		t.Errorf("no legacy dir: %q %v", dir, err)
 	}
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "rs2" {
 		return
 	}
 	// a symlinked old profile is not followed
@@ -153,7 +153,7 @@ func TestCopyProfile(t *testing.T) {
 	src := filepath.Join(tmp, "src")
 	writeTree(t, src, legacyFiles)
 	writeTree(t, src, map[string]string{"lock": "", "sub/cache/keep": "K"})
-	if runtime.GOOS != "windows" {
+	if runtime.GOOS != "windows" && runtime.GOOS != "rs2" {
 		if err := os.Symlink("/etc/passwd", filepath.Join(src, "localstorage", "evil")); err != nil {
 			t.Fatal(err)
 		}

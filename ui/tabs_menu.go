@@ -222,7 +222,7 @@ func (b *Browser) tabShortcut(e platform.KeyEvent) bool {
 // characters), Windows or Android.
 func altTabDigits(e platform.KeyEvent) bool {
 	switch runtime.GOOS {
-	case "darwin", "ios", "windows", "android", "js":
+	case "darwin", "ios", "windows", "rs2", "android", "js":
 		return false
 	}
 	m := e.Mods

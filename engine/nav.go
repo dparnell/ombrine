@@ -169,7 +169,7 @@ func FixupURL(s string) string {
 			return u
 		}
 	}
-	if fixupGOOS == "windows" && isWindowsPathInput(s) {
+	if (fixupGOOS == "windows" || fixupGOOS == "rs2") && isWindowsPathInput(s) {
 		// before the scheme rule: "C:" looks like a scheme
 		if u := netload.FilePathToURL(s); u != "" {
 			return u

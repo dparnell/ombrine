@@ -103,7 +103,7 @@ func boolFlag(name string) bool {
 // wantAutoText reports whether the GUI should fall back to the TUI: no
 // display server to talk to and a terminal on stdin and stdout.
 func wantAutoText() bool {
-	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" || runtime.GOOS == "android" || runtime.GOOS == "ios" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "rs2" || runtime.GOOS == "darwin" || runtime.GOOS == "android" || runtime.GOOS == "ios" {
 		return false
 	}
 	if os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "" {

@@ -34,7 +34,7 @@ const partialExt = ".crdownload"
 // pathKey identifies a path for reservations (case-insensitive file
 // systems on Windows and macOS).
 func pathKey(p string) string {
-	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "rs2" || runtime.GOOS == "darwin" {
 		return strings.ToLower(p)
 	}
 	return p

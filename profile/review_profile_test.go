@@ -530,7 +530,7 @@ func TestReviewFaviconsTimestampPoisonAndNonLRU(t *testing.T) {
 // Review finding 10: defaultDirForRead() follows a symlinked legacy profile directory
 // that migrateLegacy explicitly refuses to follow.
 func TestReviewDefaultDirForReadFollowsSymlink(t *testing.T) {
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "rs2" {
 		t.Skip("unix symlink test")
 	}
 	tmp := t.TempDir()

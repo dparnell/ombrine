@@ -1,4 +1,4 @@
-//go:build !(linux || darwin || freebsd || openbsd || netbsd || dragonfly || windows)
+//go:build !(linux || darwin || freebsd || openbsd || netbsd || dragonfly || windows || rs2)
 
 package profile
 

@@ -59,6 +59,7 @@ HTTPS-Only mode in new profiles, and sends no telemetry.
 | Linux | X11 or Wayland, amd64 and arm64 | The standard build uses VA-API (libva) for hardware video and needs glibc. A static build runs anywhere but has no H.264 or GPU WebGL. |
 | Windows | 10 and later, amd64 and arm64 | |
 | macOS | 12 and later, Apple silicon and Intel | One universal `Ombrine.app`, not notarized (allow it once with Open Anyway). |
+| rs2 (OS/2) | amd64 | From source, with rs2's Go: [Building](docs/building.md#rs2-os2). |
 
 From source, Ombrine also builds for other architectures.
 Android is an early preview: an APK you install yourself (see

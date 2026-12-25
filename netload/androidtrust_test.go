@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -36,8 +37,12 @@ func TestLoadCADir(t *testing.T) {
 	os.WriteFile(filepath.Join(d, "junk.0"), []byte("not a certificate"), 0o644)
 	os.Mkdir(filepath.Join(d, "sub.0"), 0o755)
 	os.Symlink(filepath.Join(d, "bbbb.0"), filepath.Join(d, "link.0"))
+	want := 3
+	if runtime.GOOS == "rs2" {
+		want = 2 // no symbolic links
+	}
 	pool, n := loadCADir(d)
-	if n != 3 || pool == nil { // A, B and B again through the link
+	if n != want || pool == nil { // A, B and B again through the link
 		t.Fatalf("loaded %d certificates", n)
 	}
 	if _, n := loadCADir(filepath.Join(d, "missing")); n != 0 {

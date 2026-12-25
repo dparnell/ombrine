@@ -13,7 +13,7 @@ import (
 
 // writePrintFile never writes through a symlink at the target path.
 func TestWritePrintFileRefusesSymlink(t *testing.T) {
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "rs2" {
 		t.Skip("symlinks need privileges")
 	}
 	dir := t.TempDir()
@@ -43,7 +43,7 @@ func TestWritePrintFileRefusesSymlink(t *testing.T) {
 // A resource folder that is a symlink is refused (nothing is written
 // where it points).
 func TestWriteSavedFilesFolderSymlink(t *testing.T) {
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "rs2" {
 		t.Skip("symlinks need privileges")
 	}
 	dir := t.TempDir()

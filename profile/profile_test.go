@@ -113,7 +113,7 @@ func TestPersistenceRoundTrip(t *testing.T) {
 }
 
 func TestPermissions(t *testing.T) {
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "rs2" {
 		t.Skip("no POSIX modes: the profile directory's ACL (user-only under %LOCALAPPDATA%) protects it")
 	}
 	dir := filepath.Join(t.TempDir(), "a", "prof")
@@ -469,6 +469,12 @@ func TestDefaultDir(t *testing.T) {
 	case "windows":
 		t.Setenv("LOCALAPPDATA", `C:\u\AppData\Local`)
 		if d, _ := DefaultDir(); d != `C:\u\AppData\Local\Ombrine\User Data` {
+			t.Errorf("default dir %q", d)
+		}
+		return
+	case "rs2":
+		t.Setenv("HOME", `C:\HOME\u`)
+		if d, _ := DefaultDir(); d != `C:\HOME\u\Ombrine\profile` {
 			t.Errorf("default dir %q", d)
 		}
 		return

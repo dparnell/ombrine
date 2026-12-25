@@ -3,6 +3,7 @@ package appdirs
 import (
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 
 	"browser/internal/brand"
@@ -47,6 +48,11 @@ func TestDirs(t *testing.T) {
 			j("/Users/u", "Library", "Caches", L, "cache"),
 			[]string{j("/Users/u", "Library", "Application Support", M), j("/Users/u", "Library", "Caches", M),
 				j("/Users/u", "Library", "Application Support", L), j("/Users/u", "Library", "Caches", L), j("/x/data", L), j("/Users/u", ".local", "share", L)}},
+		{"rs2", testEnv("rs2", rs2Home, nil),
+			j(rs2Home, M, "profile"), j(rs2Home, M, "cache"),
+			[]string{j(rs2Home, L, "profile"), j(rs2Home, ".local", "share", L, "profile")},
+			j(rs2Home, L, "cache"),
+			[]string{j(rs2Home, M), j(rs2Home, L), j(rs2Home, ".local", "share", L)}},
 		{"windows", testEnv("windows", "/C/Users/u", map[string]string{"LOCALAPPDATA": "/C/Users/u/AppData/Local", "USERPROFILE": "/C/Users/u"}),
 			j("/C/Users/u/AppData/Local", M, "User Data"), j("/C/Users/u/AppData/Local", M, "Cache"),
 			[]string{j("/C/Users/u/AppData/Local", L, "User Data"), j("/C/Users/u", ".local", "share", L, "profile")},
@@ -58,6 +64,9 @@ func TestDirs(t *testing.T) {
 			j("/D/profile", "AppData", "Local", L, "Cache"),
 			[]string{j("/D/profile", "AppData", "Local", M), j("/D/profile", "AppData", "Local", L), j("/C/Users/u", ".local", "share", L)}},
 	} {
+		if runtime.GOOS == "rs2" && c.e.goos != "rs2" {
+			continue // Unix paths are not absolute on OS/2
+		}
 		p, err := c.e.profileDir()
 		if err != nil || p != c.profile {
 			t.Errorf("%s: profileDir = %q, %v; want %q", c.name, p, err, c.profile)
@@ -86,9 +95,20 @@ func TestNoHome(t *testing.T) {
 	if got := e.protectedRoots(); len(got) != 0 {
 		t.Errorf("protectedRoots without a home = %q", got)
 	}
+	if runtime.GOOS == "rs2" {
+		return // Unix paths are not absolute on OS/2
+	}
 	// Linux with absolute XDG variables needs no home
 	e = testEnv("linux", "", map[string]string{"XDG_DATA_HOME": "/d", "XDG_CACHE_HOME": "/c"})
 	if p, err := e.profileDir(); err != nil || p != filepath.Join("/d", Name, "profile") {
 		t.Errorf("profileDir = %q, %v", p, err)
 	}
 }
+
+// rs2Home is an absolute path both on OS/2 and elsewhere.
+var rs2Home = func() string {
+	if runtime.GOOS == "rs2" {
+		return `C:\HOME\DEFAULT`
+	}
+	return "/C/HOME/DEFAULT"
+}()

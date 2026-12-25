@@ -103,7 +103,7 @@ func isLocalPathInput(s, goos string) bool {
 	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") || strings.HasPrefix(s, "~/") {
 		return true
 	}
-	if goos != "windows" {
+	if goos != "windows" && goos != "rs2" {
 		return false
 	}
 	if len(s) >= 3 && (s[0]|0x20 >= 'a' && s[0]|0x20 <= 'z') && s[1] == ':' && (s[2] == '\\' || s[2] == '/') {

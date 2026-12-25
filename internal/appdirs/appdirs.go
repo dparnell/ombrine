@@ -93,7 +93,7 @@ func (e env) windowsLocal() (string, error) {
 
 func (e env) nativeLayout() bool {
 	switch e.goos {
-	case "darwin", "ios", "windows":
+	case "darwin", "ios", "windows", "rs2":
 		return true
 	}
 	return false
@@ -118,6 +118,8 @@ func (e env) dataRoot(n string) (string, error) {
 	case "windows":
 		l, err := e.windowsLocal()
 		return filepath.Join(l, n), err
+	case "rs2":
+		return e.homeJoin(n)
 	}
 	return e.xdgDataRoot(n)
 }
@@ -141,6 +143,8 @@ func (e env) cacheRoot(n string) (string, error) {
 	case "windows":
 		l, err := e.windowsLocal()
 		return filepath.Join(l, n), err
+	case "rs2":
+		return e.homeJoin(n)
 	}
 	if x := e.absEnv("XDG_CACHE_HOME"); x != "" {
 		return filepath.Join(x, n), nil

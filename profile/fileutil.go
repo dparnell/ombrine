@@ -307,6 +307,6 @@ func (s *saver) close() error {
 	return nil
 }
 
-// renameNeedsClose: Windows does not rename over (or away) a file that
+// renameNeedsClose: Windows (and OS/2) does not rename over (or away) a file that
 // is open, so a journal kept open is closed for its rewrite.
-const renameNeedsClose = runtime.GOOS == "windows"
+const renameNeedsClose = runtime.GOOS == "windows" || runtime.GOOS == "rs2"

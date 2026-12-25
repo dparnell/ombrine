@@ -34,7 +34,7 @@ func checkPath(path string) error {
 	case filepath.Clean(path) != path:
 		return errors.New("shell: path is not clean")
 	}
-	if runtime.GOOS == "windows" && (strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\\.\`)) {
+	if (runtime.GOOS == "windows" || runtime.GOOS == "rs2") && (strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\\.\`)) {
 		return errors.New("shell: device namespace paths are not accepted")
 	}
 	return nil

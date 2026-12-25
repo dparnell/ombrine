@@ -200,7 +200,7 @@ func TestSignalSavesProfile(t *testing.T) {
 		time.Sleep(time.Minute)
 		os.Exit(4)
 	}
-	if runtime.GOOS == "windows" || runtime.GOOS == "js" || runtime.GOOS == "android" || runtime.GOOS == "ios" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "rs2" || runtime.GOOS == "js" || runtime.GOOS == "android" || runtime.GOOS == "ios" {
 		t.Skip("no SIGTERM to a child process here")
 	}
 	dir := t.TempDir()
@@ -306,7 +306,7 @@ func TestSignalQuitsWindows(t *testing.T) {
 		p.Close()
 		os.Exit(signalExitCode(s))
 	}
-	if runtime.GOOS == "windows" || runtime.GOOS == "js" || runtime.GOOS == "android" || runtime.GOOS == "ios" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "rs2" || runtime.GOOS == "js" || runtime.GOOS == "android" || runtime.GOOS == "ios" {
 		t.Skip("no SIGTERM to a child process here")
 	}
 	dir := t.TempDir()
@@ -392,7 +392,7 @@ func TestSignalFastShutdownManyTabs(t *testing.T) {
 		_ = p.Close()
 		os.Exit(signalExitCode(s))
 	}
-	if runtime.GOOS == "windows" || runtime.GOOS == "js" || runtime.GOOS == "android" || runtime.GOOS == "ios" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "rs2" || runtime.GOOS == "js" || runtime.GOOS == "android" || runtime.GOOS == "ios" {
 		t.Skip("no SIGTERM to a child process here")
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

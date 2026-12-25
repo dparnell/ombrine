@@ -9,6 +9,9 @@ import (
 )
 
 func TestParseUserDirsDownload(t *testing.T) {
+	if runtime.GOOS == "rs2" {
+		t.Skip("Unix paths")
+	}
 	const home = "/home/u"
 	tests := []struct{ data, want string }{
 		{"", ""},
@@ -50,7 +53,7 @@ func TestDefaultDir(t *testing.T) {
 	if d != "" && !filepath.IsAbs(d) {
 		t.Errorf("DefaultDir() = %q, not absolute", d)
 	}
-	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" || runtime.GOOS == "plan9" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "rs2" || runtime.GOOS == "darwin" || runtime.GOOS == "plan9" {
 		return
 	}
 	home := t.TempDir()

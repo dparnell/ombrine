@@ -65,6 +65,15 @@ func fontDirsFor(goos string, getenv func(string) string, home string) []string 
 		dirs = append(dirs, "/System/Library/AssetsV2/com_apple_MobileAsset_Font*")
 	case "android": // also the GOOS=linux build under the Android shell (hostFontOS)
 		dirs = append(dirs, "/system/fonts", "/product/fonts", "/system_ext/fonts", "/vendor/fonts")
+	case "rs2": // OS/2's font folder, on the boot drive
+		drive := "C:"
+		if c := getenv("COMSPEC"); len(c) > 2 && c[1] == ':' {
+			drive = c[:2]
+		}
+		dirs = append(dirs, drive+`\PSFONTS`)
+		if home != "" {
+			dirs = append(dirs, filepath.Join(home, "Fonts"))
+		}
 	default: // Linux, BSDs, ...
 		dirs = append(dirs, "/usr/share/fonts", "/usr/local/share/fonts")
 		if home != "" {

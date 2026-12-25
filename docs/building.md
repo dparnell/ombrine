@@ -156,6 +156,29 @@ later, and macOS 12 and later. The tree also compiles for `linux/386`,
   go run ./cmd/mkicons -check ombrine.exe
   ```
 
+### rs2 (OS/2)
+
+[rs2](https://github.com/dparnell/rs-2) is OS/2 Warp written anew in Rust,
+with 64-bit programs. Its Go has the system `GOOS=rs2`; the Go of go.dev
+does not know it. Build that Go with rs2's `userland64/go/build.sh` and use
+its `go` command:
+
+```sh
+GOOS=rs2 GOARCH=amd64 go build -ldflags=-H=rs2pm -o ombrine.exe ./cmd/browser
+```
+
+- `-H=rs2pm` makes a Presentation Manager program, which the desktop
+  starts without a text window. Without it you get the same browser as a
+  text program, for `-dump` and the like; it cannot open windows.
+- Put `cacert.pem` (rs2's Go has one in `lib`) next to `ombrine.exe` or
+  into the folder `ETC` names: OS/2 has no root certificates of its own.
+- The profile is in `Ombrine` in the home directory (`HOME`, else
+  `\HOME\DEFAULT` on the boot drive).
+- Not there: `-text`, a camera and microphone, screen readers, system
+  notifications and password store, opening downloads with other programs,
+  drag and drop from the desktop, input methods, helper processes (so no
+  H.264 and only the software WebGL).
+
 ### macOS
 
 The macOS backend calls the system frameworks (AppKit, CoreGraphics,

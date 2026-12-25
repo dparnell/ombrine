@@ -1,4 +1,4 @@
-//go:build !windows && !darwin && !(js && wasm)
+//go:build !windows && !darwin && !(js && wasm) && !rs2
 
 package download
 

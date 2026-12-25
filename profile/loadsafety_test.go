@@ -46,7 +46,7 @@ func quietLogf(t *testing.T) *[]string {
 // apply: Windows, root).
 func unreadable(t *testing.T, path string) {
 	t.Helper()
-	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+	if runtime.GOOS == "windows" || runtime.GOOS == "rs2" || os.Getuid() == 0 {
 		t.Skip("file permissions do not stop this user")
 	}
 	if err := os.Chmod(path, 0); err != nil {
@@ -205,7 +205,7 @@ func TestLocalStorageItemsOverQuotaKeptAside(t *testing.T) {
 // TestLocalStorageFailedSaveRetried: an area whose save failed stays
 // dirty and is written by the next flush (it was dropped before).
 func TestLocalStorageFailedSaveRetried(t *testing.T) {
-	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+	if runtime.GOOS == "windows" || runtime.GOOS == "rs2" || os.Getuid() == 0 {
 		t.Skip("directory permissions do not stop this user")
 	}
 	dir := t.TempDir()

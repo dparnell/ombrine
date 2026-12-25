@@ -260,6 +260,7 @@ their own `js.Runtime`.
 | `platform` | 1 | OS abstraction used by ui/tui: `Window` and its optional interfaces (clipboard, scale, fullscreen, IME, file dialogs, ...), `Open` (per-OS backend), `RunMain`, audio output and capture, camera/screen capture, accessibility bridges, colour scheme and accessibility preferences, locale; `platform/headless` is the in-memory Window for tests and screenshots |
 | `platform/x11`, `platform/wayland` | 1 | Pure-Go X11 wire protocol client (MIT-SHM, core keymaps, XDND, clipboard and PRIMARY, RandR) and pure-Go Wayland client (wl_shm, xdg-shell, xdg-decoration, fractional scale, data device, primary selection, toplevel icon; XKB keymaps via platform/internal/xkb); `$BROWSER_PLATFORM` picks one, else Wayland when available |
 | `platform/windows` | win | Win32 backend through syscall (user32/gdi32/imm32): window, input and IME, DPI, clipboard, drag and drop, file dialogs, UI Automation (uia_*.go), WASAPI audio, Media Foundation capture |
+| `platform/rs2`, `internal/os2` | rs2 | OS/2 backend for rs2's 64-bit programs (GOOS=rs2) through syscall (PMWIN, DOSCALLS, RS2API): one Presentation Manager thread per window, input, clipboard (text and Mozilla's `text/unicode`), PM's file dialog, pointers, full screen, the mixer's sound; everything PM is pointed to lies below 4 GB (`low`), text is in the process code page. `internal/os2`: exclusive open, rename without replacing, disk space and memory |
 | `platform/darwin`, `platform/darwin/vt` | mac | macOS backend over purego: Cocoa window on the main thread (`RunMain`), input and IME, menus, NSAccessibility, AudioQueue, AVFoundation/ScreenCaptureKit capture, Keychain, notifications; `vt` binds VideoToolbox |
 | `platform/term` | text | The terminal the process runs in (raw mode, size and resize, byte I/O; termios or the Windows console), used by `tui` |
 | `platform/pulse`, `platform/pipewire`, `platform/v4l2` | audio, capture | Linux media I/O in pure Go: PulseAudio native protocol (also pipewire-pulse) for audio out and in, PipeWire video consumer (portal screen capture, sandboxed cameras), Video4Linux2 camera capture |
@@ -947,7 +948,7 @@ func RunMain(fn func())                               // call from main(): runs 
 (`x11` or `wayland`) forces one; otherwise Wayland when `$WAYLAND_DISPLAY`
 is set and the compositor accepts the connection, else X11 when `$DISPLAY`
 is set (on Wayland, w and h are logical pixels). Windows: `platform/windows`
-(device pixels). macOS: `platform/darwin` (points; must run inside
+(device pixels). rs2: `platform/rs2` (pels). macOS: `platform/darwin` (points; must run inside
 `RunMain`). js/wasm: `platform/web` (the page's canvas). Android: `platform/android`
 (the Java shell's surface, selected by `$OMBRINE_ANDROID_SOCK`; one window,
 so a second `Open` fails). Mobile events (ptypes/mobile.go): `TouchEvent`

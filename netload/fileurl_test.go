@@ -201,7 +201,7 @@ func TestFilePathToURLFetch(t *testing.T) {
 	if err != nil || string(resp.Body) != "<p>ok" {
 		t.Fatalf("fetch %q: %v", s, err)
 	}
-	if runtime.GOOS != "windows" {
+	if runtime.GOOS != "windows" && runtime.GOOS != "rs2" {
 		wd, err := os.Getwd()
 		if err != nil {
 			t.Fatal(err)
